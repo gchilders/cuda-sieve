@@ -1,7 +1,7 @@
 /* cofac_arith.cuh -- the L-limb Montgomery arithmetic of the cofactoriser:
  * mz<L>, the generic templates (host builds and any L), and the PTX
- * specialisations for the two widths that run, L = 3 and L = 4, including the
- * even/odd products (finding 153).
+ * specialisations for the three widths that run, L = 2, 3 and 4, including
+ * the even/odd products (finding 153).
  *
  * Split out of cofac.cuh, unchanged, so that mulcheck.cu can test exactly the
  * code k_cofac runs without the rest of that header. cofac.cuh includes it
@@ -215,7 +215,7 @@ template <int W> CF_HD uint32_t cf_top_over(uint32_t top)
         return 0;
 }
 
-/* ---- PTX carry chains for the two widths that run: L = 3 and L = 4 ------ *
+/* ---- PTX carry chains for the widths that run: L = 2, 3 and 4 ---------- *
  *
  * Specialisations of mz_mul, mz_add_mod, mz_sub_mod and mz_dbl_mod above, bit
  * for bit the same results FOR REDUCED OPERANDS, a, b < n (and n < 2^127 for
@@ -230,9 +230,11 @@ template <int W> CF_HD uint32_t cf_top_over(uint32_t top)
  * 125: work/gpuecm-probe/mul/arithcheck.cu, 262,144 random moduli per width
  * from 2 to 32L bits, 256 chained steps, identical to the generic code, and an
  * injected borrow bug and madc->mad bug each make them differ. The products
- * are finding 153's, and their gate is in the tree: mulcheck.cu (`make
- * mulcheck`) runs these very functions against an independent bit-serial
- * reference.
+ * are finding 153's. BOTH gates are in the tree now: multest.cu (`make
+ * mulcheck`) runs these very functions against an independent reference --
+ * the products against a bit-serial one, and add_mod, sub_mod, dbl_mod,
+ * half_mod and sub_fast against word-level references written from their own
+ * definitions. Every width the build carries is covered.
  *
  * WHY. The generic add/sub end in mz_cmp, a loop with an early return. Inlined
  * into every x_add/x_dbl of the ECM ladder and unrolled, that is one divergent
@@ -270,14 +272,15 @@ template <int W> CF_HD uint32_t cf_top_over(uint32_t top)
  * and keeps the vectors work/eomul/search.cu found; with them it catches all
  * ten. Run its mutants again after any change to these chains.
  *
- * THE BOUND, and why the two widths differ. With a < n, every T after a row
+ * THE BOUND, and why the widths differ. With a < n, every T after a row
  * is < a + n, so every sum before a division is < (a + n) W. If n < R/2 that
  * is < R W and no chain ever carries out of position L: the L = 4 product
  * relies on this, so it REQUIRES n < 2^127 -- cf_width_bits(4) is 127 and
  * mfb 128 is refused upstream (no job is near it; 3*lpb at lpb 37 is 111).
- * The L = 3 product does not: it keeps one carry word h for position 4, so it
- * takes any odd n < 2^96, and mfb 96 -- the I16 NFS@Home job's mfba -- stays
- * on 3 limbs. h costs 6 instructions a product (40 without it), against
+ * The L = 3 and L = 2 products do not: each keeps one carry word h for
+ * position L + 1, so L = 3 takes any odd n < 2^96 -- mfb 96, the I16
+ * NFS@Home job's mfba, stays on 3 limbs -- and L = 2 any odd n < 2^64, so
+ * an mfb of exactly 64 derives two limbs rather than three. h costs 6 instructions a product (40 without it), against
  * moving mfb 96 to the 4-limb kernel.
  *
  * OUTPUTS ARE "=r", NOT "=&r". Most blocks write an output before their last
@@ -292,6 +295,163 @@ template <int W> CF_HD uint32_t cf_top_over(uint32_t top)
  * block template, are all caught). Rerun it after adding or changing a block
  * here. */
 #if defined(__CUDACC__)
+/* L = 2. Same shape as mz_mul<3>: the even accumulator holds the products of
+ * a's even limbs (here only a0, at positions 0 and 1), the odd accumulator
+ * a's odd limbs (only a1, at positions 1 and 2), and h is the one carry word
+ * at position 3. Two limbs leave each accumulator with a single product, so
+ * the roles of the two chains swap against L = 3: THERE the even chain spans
+ * positions 0..3 and its carry lands on h at the top, while the odd chain's
+ * carry has to be walked up through e3; HERE the ODD chain is the one that
+ * reaches the top (position 3 = h, so its carry needs no propagation) and the
+ * even chain's carry out of position 1 is the one walked up, through o1 at
+ * position 2 and then into h. The even chain therefore runs SECOND.
+ *
+ * It keeps h for the same reason mz_mul<3> does and mz_mul<4> does not: with
+ * n < 2^64 = R, the pre-division sum is < (a + n) W < R W, which is one word
+ * past position L. Narrowing cf_width_bits(2) to 63 would retire h, and is
+ * not worth refusing an mfb of 64 for. */
+template <>
+CF_FN void mz_mul<2>(mz<2> *r, const mz<2> *a, const mz<2> *b,
+                      const mz<2> *n, uint32_t n0inv)
+{
+    const uint32_t a0 = a->v[0], a1 = a->v[1];
+    const uint32_t n0 = n->v[0], n1 = n->v[1];
+    const uint32_t z = 0;
+    uint32_t e0, e1, o0, o1, h, m;
+
+    {
+        const uint32_t x = b->v[0];
+        asm("mul.lo.u32 %0, %4, %6;\n\t"
+            "mul.hi.u32 %1, %4, %6;\n\t"
+            "mul.lo.u32 %2, %5, %6;\n\t"
+            "mul.hi.u32 %3, %5, %6;"
+            : "=r"(e0), "=r"(e1), "=r"(o0), "=r"(o1)
+            : "r"(a0), "r"(a1), "r"(x));
+    }
+    m = e0 * n0inv;
+    asm("mad.lo.cc.u32  %2, %5, %7, %2;\n\t"     /* odd chain: m*n1 at 1, 2 */
+        "madc.hi.cc.u32 %3, %5, %7, %3;\n\t"
+        "addc.u32       %4, 0, 0;\n\t"           /* position 3, the top */
+        "mad.lo.cc.u32  %0, %5, %6, %0;\n\t"     /* even chain: m*n0 at 0, 1 */
+        "madc.hi.cc.u32 %1, %5, %6, %1;\n\t"
+        "addc.cc.u32    %3, %3, 0;\n\t"          /* its carry, position 2 */
+        "addc.u32       %4, %4, 0;"
+        : "+r"(e0), "+r"(e1), "+r"(o0), "+r"(o1), "=r"(h)
+        : "r"(m), "r"(n0), "r"(n1));
+
+    #pragma unroll
+    for (int i = 1; i < 2; i++) {
+        const uint32_t x = b->v[i];
+        uint32_t E0, E1, O0, O1, H;
+        /* dividing by W moves each position down one: the old position 1
+         * (e1 + o0) becomes the new 0, the old o1 the new 1, old h the new 2 */
+        asm("add.cc.u32     %0, %5, %6;\n\t"            /* position 0: o0 + e1 */
+            "madc.lo.cc.u32 %2, %9, %11, %7;\n\t"       /* 1: lo(a1*x) + o1 */
+            "madc.hi.cc.u32 %3, %9, %11, %8;\n\t"       /* 2: hi(a1*x) + h */
+            "addc.u32       %4, 0, 0;\n\t"              /* position 3 */
+            "mad.lo.cc.u32  %0, %10, %11, %0;\n\t"      /* 0 += lo(a0*x) */
+            "madc.hi.cc.u32 %1, %10, %11, %12;\n\t"     /* 1: hi(a0*x) */
+            "addc.cc.u32    %3, %3, 0;\n\t"             /* its carry, position 2 */
+            "addc.u32       %4, %4, 0;"
+            : "=r"(E0), "=r"(E1), "=r"(O0), "=r"(O1), "=r"(H)
+            : "r"(o0), "r"(e1), "r"(o1), "r"(h),
+              "r"(a1), "r"(a0), "r"(x), "r"(z));
+        m = E0 * n0inv;
+        asm("mad.lo.cc.u32  %2, %5, %7, %2;\n\t"
+            "madc.hi.cc.u32 %3, %5, %7, %3;\n\t"
+            "addc.u32       %4, %4, 0;\n\t"
+            "mad.lo.cc.u32  %0, %5, %6, %0;\n\t"
+            "madc.hi.cc.u32 %1, %5, %6, %1;\n\t"
+            "addc.cc.u32    %3, %3, 0;\n\t"
+            "addc.u32       %4, %4, 0;"
+            : "+r"(E0), "+r"(E1), "+r"(O0), "+r"(O1), "+r"(H)
+            : "r"(m), "r"(n0), "r"(n1));
+        e1 = E1; o0 = O0; o1 = O1; h = H;
+    }
+
+    {
+        uint32_t t0, t1, t2, s0, s1, bw;
+        asm("add.cc.u32  %0, %3, %4;\n\t"
+            "addc.cc.u32 %1, %5, 0;\n\t"
+            "addc.u32    %2, %6, 0;"
+            : "=r"(t0), "=r"(t1), "=r"(t2)
+            : "r"(o0), "r"(e1), "r"(o1), "r"(h));
+        asm("sub.cc.u32  %0, %3, %5;\n\t"
+            "subc.cc.u32 %1, %4, %6;\n\t"
+            "subc.u32    %2, %7, 0;"                /* t2 is 0 or 1 */
+            : "=r"(s0), "=r"(s1), "=r"(bw)
+            : "r"(t0), "r"(t1), "r"(n0), "r"(n1), "r"(t2));
+        const bool keep = bw != 0;
+        r->v[0] = keep ? t0 : s0; r->v[1] = keep ? t1 : s1;
+    }
+}
+
+template <>
+CF_FN void mz_sub_mod<2>(mz<2> *a, const mz<2> *b, const mz<2> *n)
+{
+    uint32_t d0, d1, m;
+    asm("sub.cc.u32  %0, %3, %5;\n\t"
+        "subc.cc.u32 %1, %4, %6;\n\t"
+        "subc.u32    %2, 0, 0;"            /* m = 0 or 0xffffffff (borrow) */
+        : "=r"(d0), "=r"(d1), "=r"(m)
+        : "r"(a->v[0]), "r"(a->v[1]), "r"(b->v[0]), "r"(b->v[1]));
+    asm("add.cc.u32  %0, %0, %2;\n\t"
+        "addc.u32    %1, %1, %3;"
+        : "+r"(d0), "+r"(d1)
+        : "r"(n->v[0] & m), "r"(n->v[1] & m));
+    a->v[0] = d0; a->v[1] = d1;
+}
+
+template <>
+CF_FN void mz_add_mod<2>(mz<2> *a, const mz<2> *b, const mz<2> *n)
+{
+    uint32_t s0, s1, s2, r0, r1, bw;
+    asm("add.cc.u32  %0, %3, %5;\n\t"
+        "addc.cc.u32 %1, %4, %6;\n\t"
+        "addc.u32    %2, 0, 0;"
+        : "=r"(s0), "=r"(s1), "=r"(s2)
+        : "r"(a->v[0]), "r"(a->v[1]), "r"(b->v[0]), "r"(b->v[1]));
+    asm("sub.cc.u32  %0, %3, %5;\n\t"
+        "subc.cc.u32 %1, %4, %6;\n\t"
+        "subc.u32    %2, %7, 0;"           /* borrow out of (s2:s) - n */
+        : "=r"(r0), "=r"(r1), "=r"(bw)
+        : "r"(s0), "r"(s1), "r"(n->v[0]), "r"(n->v[1]), "r"(s2));
+    const bool keep = bw != 0;              /* s < n: keep the sum */
+    a->v[0] = keep ? s0 : r0; a->v[1] = keep ? s1 : r1;
+}
+
+template <>
+CF_FN void mz_dbl_mod<2>(mz<2> *a, const mz<2> *n)
+{
+    const mz<2> b = *a;
+    mz_add_mod<2>(a, &b, n);
+}
+
+template <>
+CF_FN void mz_sub_fast<2>(mz<2> *a, const mz<2> *b)
+{
+    uint32_t d0, d1;
+    asm("sub.cc.u32  %0, %2, %4;\n\t"
+        "subc.u32    %1, %3, %5;"
+        : "=r"(d0), "=r"(d1)
+        : "r"(a->v[0]), "r"(a->v[1]), "r"(b->v[0]), "r"(b->v[1]));
+    a->v[0] = d0; a->v[1] = d1;
+}
+
+template <>
+CF_FN void mz_half_mod<2>(mz<2> *x, const mz<2> *n)
+{
+    const uint32_t m = 0u - (x->v[0] & 1u);
+    uint32_t s0, s1, c;
+    asm("add.cc.u32  %0, %3, %5;\n\t"
+        "addc.cc.u32 %1, %4, %6;\n\t"
+        "addc.u32    %2, 0, 0;"
+        : "=r"(s0), "=r"(s1), "=r"(c)
+        : "r"(x->v[0]), "r"(x->v[1]), "r"(n->v[0] & m), "r"(n->v[1] & m));
+    x->v[0] = (s0 >> 1) | (s1 << 31);
+    x->v[1] = (s1 >> 1) | (c  << 31);
+}
+
 template <>
 CF_FN void mz_mul<3>(mz<3> *r, const mz<3> *a, const mz<3> *b,
                       const mz<3> *n, uint32_t n0inv)
@@ -544,6 +704,7 @@ CF_FN void mz_mul<4>(mz<4> *r, const mz<4> *a, const mz<4> *b,
 
 /* The fit tests and mfb bounds (CF_WIDTH_BITS, bench.h) and these products
  * must agree on what each width takes; changing either alone fails here. */
+static_assert(CF_WIDTH_BITS(2) == 64u,  "mz_mul<2> takes any n < 2^64 (its carry word h)");
 static_assert(CF_WIDTH_BITS(3) == 96u,  "mz_mul<3> takes any n < 2^96 (its carry word h)");
 static_assert(CF_WIDTH_BITS(4) == 127u, "mz_mul<4> needs n < 2^127 (THE BOUND)");
 
