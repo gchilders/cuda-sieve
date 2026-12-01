@@ -1,7 +1,7 @@
-/* multest -- the gate for cofac_arith.cuh's PTX products (finding 153).
+/* multest -- the gate for cofac_arith.cuh's PTX specialisations (finding 153).
  *
- * mz_mul<3> and mz_mul<4> as k_cofac runs them, against an independent
- * reference: the full product a*b, then 32L halvings mod n (add n when odd,
+ * mz_mul<2>, mz_mul<3> and mz_mul<4> as k_cofac runs them, against an
+ * independent reference: the full product a*b, then 32L halvings mod n (add n when odd,
  * shift right), then one conditional subtract. It shares nothing with the
  * word-level CIOS under test but the operands, and it is checked on the host
  * against itself as compiled for the device.
@@ -22,8 +22,14 @@
  * With all of it, every one of mutants.py's ten mutants fails here: rerun them
  * after any change to the chains.
  *
- * The limits are CF_WIDTH_BITS: 96 at 3 limbs, 127 at 4. Exit 0 only if every
- * check ran and matched. Needs a CUDA device.
+ * The other five specialisations ride along on the same operands, each
+ * against a word-level reference written from its own definition rather than
+ * from the chain under test: half_mod, sub_fast, add_mod, sub_mod and
+ * dbl_mod. Before 2026-12 only the products, half_mod and sub_fast were
+ * checked here; the three modular steps had no in-tree gate at any width.
+ *
+ * The limits are CF_WIDTH_BITS: 64 at 2 limbs, 96 at 3, 127 at 4. Exit 0 only
+ * if every check ran and matched. Needs a CUDA device.
  *
  *   make mulcheck        (builds multest, runs it)
  */
@@ -99,6 +105,31 @@ __host__ __device__ void ref_half_mod(mz<L> *r, const mz<L> *x, const mz<L> *n)
     for (int k = 0; k < L; k++) r->v[k] = (t[k] >> 1) | (t[k + 1] << 31);
 }
 
+/* Independent reference for mz_add_mod and mz_dbl_mod (a, b < n). */
+template <int L>
+__host__ __device__ void ref_add_mod(mz<L> *r, const mz<L> *a, const mz<L> *b, const mz<L> *n)
+{
+    uint32_t t[L]; uint64_t c = 0;
+    for (int k = 0; k < L; k++) { c += (uint64_t)a->v[k] + b->v[k]; t[k] = (uint32_t)c; c >>= 32; }
+    uint32_t d[L]; int64_t bw = 0;
+    for (int k = 0; k < L; k++) { int64_t x = (int64_t)t[k] - n->v[k] - bw; d[k] = (uint32_t)x; bw = x < 0; }
+    const bool ge = c != 0 || !bw;        /* carried out, or t - n did not borrow */
+    for (int k = 0; k < L; k++) r->v[k] = ge ? d[k] : t[k];
+}
+
+/* Independent reference for mz_sub_mod (a, b < n). */
+template <int L>
+__host__ __device__ void ref_sub_mod(mz<L> *r, const mz<L> *a, const mz<L> *b, const mz<L> *n)
+{
+    uint32_t d[L]; int64_t bw = 0;
+    for (int k = 0; k < L; k++) { int64_t x = (int64_t)a->v[k] - b->v[k] - bw; d[k] = (uint32_t)x; bw = x < 0; }
+    if (bw) {
+        uint64_t c = 0;
+        for (int k = 0; k < L; k++) { c += (uint64_t)d[k] + n->v[k]; d[k] = (uint32_t)c; c >>= 32; }
+    }
+    for (int k = 0; k < L; k++) r->v[k] = d[k];
+}
+
 /* Independent reference for mz_sub_fast (a >= b). */
 template <int L>
 __host__ __device__ void ref_sub(mz<L> *r, const mz<L> *a, const mz<L> *b)
@@ -126,8 +157,9 @@ __device__ void edges(mz<L> *e, const mz<L> &n, const mz<L> &x)
 
 /* out: per modulus, NE*NE products, then 2 chain results, then NE halvings,
  * then NE subtractions (e[i] >= e[j] -> e[i] - e[j], else e[j] - e[i] for
- * j = (i+1)%NE); the REF arm writes the same layout from ref_* */
-#define PER_MOD (NE * NE + 2 + 2 * NE)
+ * j = (i+1)%NE), then NE each of add_mod, sub_mod and dbl_mod over the same
+ * pairs; the REF arm writes the same layout from ref_* */
+#define PER_MOD (NE * NE + 2 + 5 * NE)
 template <int L, bool REF>
 __global__ void k_run(const mz<L> *nn, const mz<L> *xx, mz<L> *out)
 {
@@ -160,6 +192,20 @@ __global__ void k_run(const mz<L> *nn, const mz<L> *xx, mz<L> *out)
         mz<L> d = *hi;
         if (REF) ref_sub<L>(&o[NE * NE + 2 + NE + i], hi, lo);
         else     { mz_sub_fast<L>(&d, lo); o[NE * NE + 2 + NE + i] = d; }
+    }
+    /* add_mod, sub_mod and dbl_mod: every e[] is < n, which is all they take */
+    for (int i = 0; i < NE; i++) {
+        const mz<L> *bb = &e[(i + 1) % NE];
+        mz<L> t;
+        t = e[i];
+        if (REF) ref_add_mod<L>(&o[NE * NE + 2 + 2 * NE + i], &e[i], bb, &n);
+        else     { mz_add_mod<L>(&t, bb, &n); o[NE * NE + 2 + 2 * NE + i] = t; }
+        t = e[i];
+        if (REF) ref_sub_mod<L>(&o[NE * NE + 2 + 3 * NE + i], &e[i], bb, &n);
+        else     { mz_sub_mod<L>(&t, bb, &n); o[NE * NE + 2 + 3 * NE + i] = t; }
+        t = e[i];
+        if (REF) ref_add_mod<L>(&o[NE * NE + 2 + 4 * NE + i], &e[i], &e[i], &n);
+        else     { mz_dbl_mod<L>(&t, &n); o[NE * NE + 2 + 4 * NE + i] = t; }
     }
 }
 
@@ -244,12 +290,15 @@ static void run_case(int bits, int kind)
     const bool ok = bad == 0 && bad_ref == 0;
     if (!ok) fails++;
     printf("%-4s L=%d n %3d bits %-10s  %s", ok ? "PASS" : "FAIL", L, bits, kind_name[kind],
-           bad ? "" : "products, half_mod, sub_fast identical to the reference");
+           bad ? "" : "products, half/sub_fast/add/sub/dbl identical to the reference");
     if (bad) {
         const size_t slot = first % per;
         const char *what = slot < NE * NE ? "edge pair"
                          : slot < NE * NE + 2 ? "chain"
-                         : slot < NE * NE + 2 + NE ? "half_mod" : "sub_fast";
+                         : slot < NE * NE + 2 + NE ? "half_mod"
+                         : slot < NE * NE + 2 + 2 * NE ? "sub_fast"
+                         : slot < NE * NE + 2 + 3 * NE ? "add_mod"
+                         : slot < NE * NE + 2 + 4 * NE ? "sub_mod" : "dbl_mod";
         printf("%zu of %zu results differ (first: modulus %zu, %s %zu)", bad, nout,
                first / per, what, slot);
     }
@@ -301,16 +350,19 @@ static void run_vec3()
 
 int main()
 {
-    printf("[multest] mz_mul<3> up to %u bits, mz_mul<4> up to %u bits, against a bit-serial reference\n",
-           CF_WIDTH_BITS(3), CF_WIDTH_BITS(4));
+    printf("[multest] mz_mul<2>/<3>/<4> up to %u/%u/%u bits, against a bit-serial reference;\n"
+           "          half_mod, sub_fast, add_mod, sub_mod and dbl_mod against word-level ones\n",
+           CF_WIDTH_BITS(2), CF_WIDTH_BITS(3), CF_WIDTH_BITS(4));
     /* every size a 3- or 4-limb side can be handed: the split stack passes
      * composites far below the side's mfb, so the small sizes run too */
+    for (int b : { 10, 20, 31, 32, 33, 48, 57, 58, 62, 63, 64 }) run_case<2>(b, RANDOM);
     for (int b : { 34, 50, 63, 64, 65, 80, 92, 94, 95, 96 }) run_case<3>(b, RANDOM);
     for (int b : { 34, 64, 96, 97, 101, 111, 120, 126, 127 }) run_case<4>(b, RANDOM);
+    for (int b : { 32, 63, 64 }) { run_case<2>(b, NEARMAX); run_case<2>(b, STRUCTURED); }
     for (int b : { 64, 95, 96 }) { run_case<3>(b, NEARMAX); run_case<3>(b, STRUCTURED); }
     for (int b : { 96, 111, 126, 127 }) { run_case<4>(b, NEARMAX); run_case<4>(b, STRUCTURED); }
     run_vec3();
-    static_assert(CF_WIDTH_BITS(3) == 96u && CF_WIDTH_BITS(4) == 127u,
+    static_assert(CF_WIDTH_BITS(2) == 64u && CF_WIDTH_BITS(3) == 96u && CF_WIDTH_BITS(4) == 127u,
                   "multest's sizes stop at the widths' limits; move them with CF_WIDTH_BITS");
     printf("%d of %d checks failed\n", fails, checks);
     return (checks > 0 && fails == 0) ? 0 : 1;
