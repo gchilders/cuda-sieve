@@ -499,7 +499,13 @@ int  bench_boinc_finish(enum bench_outcome outcome, int status);
 #if CF_LMAX != 3 && CF_LMAX != 4
 #error "CF_LMAX must be 3 (96-bit cofactors) or 4 (up to 127-bit)"
 #endif
-#define CF_LMIN 3
+/* 2 limbs for a side whose mfb fits 64 bits -- the rational side of most GNFS
+ * jobs (lpbr <= 32, mfbr <= 64). It was the rational side's width until lpb 33
+ * needed a third limb; keeping 3 for everything cost those jobs a Montgomery
+ * multiply half again as wide on every rho step and every ECM curve. Rho and
+ * ECM are Montgomery-domain algorithms whose sequence does not depend on
+ * R = 2^(32L), so the narrower width changes the cost and nothing else. */
+#define CF_LMIN 2
 
 /* The widest residual, in bits, that an L-limb width's ARITHMETIC accepts --
  * not always the 32*L bits it stores. mz_mul<4>'s even/odd product needs the
@@ -514,12 +520,14 @@ static inline uint32_t cf_width_bits(int L)
 }
 
 /* Narrowest width that can hold an mfb-bit residual, or 0 if this build has
- * none. Not `(mfb + 31) / 32` clamped up: below 96 bits there is no narrower
- * instantiation to fall to, so the answer is CF_LMIN and the caller does not
- * get to think it has a 1- or 2-limb path. */
+ * none. Not `(mfb + 31) / 32` clamped up: there is no 1-limb instantiation, so
+ * the answer is never below CF_LMIN. The 3 rung is spelled out rather than
+ * derived because CF_LMIN and CF_LMAX are the two ends of the build's range
+ * and 3 is neither once CF_LMIN is 2. */
 static inline int cf_limbs_for_mfb(uint32_t mfb)
 {
     if (mfb <= cf_width_bits(CF_LMIN)) return CF_LMIN;
+    if (mfb <= cf_width_bits(3)) return 3;
     if (mfb <= cf_width_bits(CF_LMAX)) return CF_LMAX;
     return 0;
 }

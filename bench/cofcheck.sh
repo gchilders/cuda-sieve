@@ -508,17 +508,17 @@ if [ "$LMAX" -ge 4 ]; then
     # asymmetry: side 1 wide, side 0 narrow, chosen by nobody.
     out=$(run --cofactor --cof-rounds 2 --cof-budget 65536 --lpb 33 --mfb 99 \
               --relations $TMP/w99.txt || true)
-    got=$(printf '%s' "$out" | grep -c 'side 0 3 limbs (96 bits), side 1 4 limbs (127 bits)' || true)
+    got=$(printf '%s' "$out" | grep -c 'side 0 2 limbs (64 bits), side 1 4 limbs (127 bits)' || true)
     n99=$(printf '%s' "$out" | grep 'total relations' | tail -1 | awk '{print $NF}')
     # Not pinned to a number: mfb 99 admits candidates the pinned lpb-33 case
     # (mfb 92) never saw, so the count is a property of the wider gate and not
-    # of the width. What must hold is that the width was DERIVED as 4/3, that
+    # of the width. What must hold is that the width was DERIVED as 4/2, that
     # relations came out, and that every one of them reconstructs its norm --
     # which is the assertion a truncated high limb would fail.
     if [ "$got" = "1" ] && [ "${n99:-0}" -ge 59 ] && \
        ./bench --check-relations $TMP/w99.txt --poly $POLY --lpb 33 --lpb0 31 2>&1 \
        | grep -q 'PASS'; then
-        printf 'PASS   %-34s 4/3 derived, %s relations, all reconstruct\n' \
+        printf 'PASS   %-34s 4/2 derived, %s relations, all reconstruct\n' \
                "lpb 33 / mfb 99 needs 4 limbs" "$n99"
     else
         printf 'FAIL   %-34s width line %s, %s relations\n' \
@@ -529,6 +529,33 @@ if [ "$LMAX" -ge 4 ]; then
     expect_refused "cof-limbs below what mfb needs" --cofactor --lpb 33 --mfb 99 --cof-limbs 3
 else
     printf 'SKIP   %-34s build is 3-limb only\n' "4-limb width cases"
+fi
+
+# The rational side of this job has mfbr 60, so its width DERIVES to 2 limbs;
+# forcing it back to 3 must change the cost and nothing else -- the same
+# Montgomery-domain argument as the 3 -> 4 cases above.
+run --cofactor --cof-rho --cof-rounds 2 --cof-budget 65536 --relations $TMP/n2.txt \
+    > $TMP/n2.out 2>&1 || true
+run --cofactor --cof-rho --cof-rounds 2 --cof-budget 65536 --cof-limbs0 3 \
+    --relations $TMP/n3.txt >/dev/null 2>&1 || true
+if grep -q 'side 0 2 limbs (64 bits)' $TMP/n2.out && [ -s $TMP/n2.txt ] && \
+   cmp -s $TMP/n2.txt $TMP/n3.txt; then
+    printf 'PASS   %-34s identical to the 3-limb run\n' "side 0 derived at 2 limbs"
+else
+    printf 'FAIL   %-34s width not 2, or output differs from 3 limbs\n' "side 0 derived at 2 limbs"; fail=1
+fi
+# The same for ECM, whose 2-limb curve arithmetic is a separate instantiation
+# (cf_run_side_dyn case 2) that the rho case above never runs -- and which is
+# the DEFAULT path here, since AUTO is ECM on every side (finding 125).
+run --cofactor --cof-ecm --ecm-b1 1000 --ecm-b2 10000 --ecm-curves 16 \
+    --relations $TMP/ne2.txt > $TMP/ne2.out 2>&1 || true
+run --cofactor --cof-ecm --ecm-b1 1000 --ecm-b2 10000 --ecm-curves 16 \
+    --cof-limbs0 3 --relations $TMP/ne3.txt >/dev/null 2>&1 || true
+if grep -q 'side 0 2 limbs (64 bits)' $TMP/ne2.out && [ -s $TMP/ne2.txt ] && \
+   cmp -s $TMP/ne2.txt $TMP/ne3.txt; then
+    printf 'PASS   %-34s identical to the 3-limb run\n' "ECM side 0 derived at 2 limbs"
+else
+    printf 'FAIL   %-34s width not 2, or output differs from 3 limbs\n' "ECM side 0 derived at 2 limbs"; fail=1
 fi
 
 # --cof-rho: the budget is validated only when a side runs rho, and since
