@@ -1353,6 +1353,41 @@ typedef struct {
 typedef struct { cudaEvent_t a, b; int armed, fired; } cof_peak_t;
 static cof_peak_t *g_cof_peak;
 
+/* The stream the cross-q queue's flush runs on. 0 is the legacy default
+ * stream and the original, fully synchronous behaviour. --cof-async sets it
+ * to a non-blocking stream so a flush, driven from its own host thread,
+ * overlaps the sieving of the next special-q (the glas arrangement).
+ * Everything a flush launches, records, copies or waits on goes through it;
+ * see cof_sync and cof_d2h, which fall back to the device-wide forms when it
+ * is 0 so that the default path is bit-for-bit what it was.
+ *
+ * thread_local, because the flush thread is handed the value explicitly:
+ * a new thread starts with 0, which would put its kernels on the default
+ * stream while the host waited on the other one. */
+static thread_local cudaStream_t g_cof_stream = 0;
+
+/* Set while --cof-async initialises its second buffer set, so cofq_init's
+ * configuration lines (width, ECM plan, method) are printed once. cofcheck.sh
+ * counts them. Errors are never suppressed. */
+static thread_local int g_cofq_quiet = 0;
+
+/* This thread's stream, never the device: under --q-pipeline the next
+ * special-q is sieving on another stream that a device-wide sync would wait
+ * out (finding 108), and under --instances so are the other pipelines. With
+ * nothing else in flight the two are the same wait. */
+static cudaError_t cof_sync(void)
+{
+    return cudaStreamSynchronize(g_cof_stream ? g_cof_stream : 0);
+}
+
+static cudaError_t cof_d2h(void *dst, const void *src, size_t n)
+{
+    if (!g_cof_stream) return cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost);
+    cudaError_t e = cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost,
+                                    g_cof_stream);
+    return e != cudaSuccess ? e : cudaStreamSynchronize(g_cof_stream);
+}
+
 template <int L>
 static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n,
                           uint8_t *d_status, uint64_t *d_fac, uint8_t *d_nfac,
@@ -1364,18 +1399,18 @@ static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n
     /* Zeroed per side per batch, on the stream every launch here uses. NULL
      * -- nothing written -- unless the rule can actually fire. */
     uint8_t *part = (S->abort_after && S->abort_after < S->rounds) ? W->d_part : NULL;
-    if (part) cudaMemsetAsync(part, 0, n, 0);
+    if (part) cudaMemsetAsync(part, 0, n, g_cof_stream);
     for (int r = 0; r < S->rounds; r++) {
         /* Ordered prefix scan, not an atomic append: the job order is then a
          * function of the status array alone and the output stays reproducible
          * byte for byte. Three small kernels over the batch -- microseconds
          * against a stage that runs for tens of milliseconds. */
-        k_cof_selflags<<<blocks, threads>>>(n, d_status, W->d_flag, part,
+        k_cof_selflags<<<blocks, threads, 0, g_cof_stream>>>(n, d_status, W->d_flag, part,
                                             part && r >= S->abort_after);
-        k_scan_pass1<<<nb, TD_SCAN_BLK>>>(W->d_flag, n, W->d_off, W->d_bsum);
-        k_scan_pass2<<<1, 1024>>>(W->d_bsum, nb);
-        k_scan_pass3<<<nb, TD_SCAN_BLK>>>(W->d_off, n, W->d_bsum);
-        k_cof_selscatter<<<blocks, threads>>>(n, W->d_flag, W->d_off,
+        k_scan_pass1<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(W->d_flag, n, W->d_off, W->d_bsum);
+        k_scan_pass2<<<1, 1024, 0, g_cof_stream>>>(W->d_bsum, nb);
+        k_scan_pass3<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(W->d_off, n, W->d_bsum);
+        k_cof_selscatter<<<blocks, threads, 0, g_cof_stream>>>(n, W->d_flag, W->d_off,
                                               W->d_sel, W->d_nsel);
         /* One launch per record slice. chunk 0 (or any value covering the
          * batch) gives exactly one launch over [0, n) -- the original single
@@ -1393,27 +1428,27 @@ static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n
             /* The flush's worst-case launch; see the safety valve above. */
             const int _peak = (r == 0 && b == 0 && g_cof_peak
                                && g_cof_peak->armed);
-            if (_peak) cudaEventRecord(g_cof_peak->a);
+            if (_peak) cudaEventRecord(g_cof_peak->a, g_cof_stream);
             if (S->method) {
                 if (S->ecm->s2nv)
-                    k_cofac<L, 1, 1><<<blocks, kth>>>(
+                    k_cofac<L, 1, 1><<<blocks, kth, 0, g_cof_stream>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
                         W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
                         S->ecm->d_prac, S->ecm->nprac, S->ecm->d_s2mask,
                         S->ecm->s2vmin, S->ecm->s2nv, b, e, part);
                 else
-                    k_cofac<L, 1, 0><<<blocks, kth>>>(
+                    k_cofac<L, 1, 0><<<blocks, kth, 0, g_cof_stream>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
                         W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
                         S->ecm->d_prac, S->ecm->nprac, NULL, 0, 0, b, e, part);
             } else {
-                k_cofac<L, 0, 0><<<blocks, kth>>>(
+                k_cofac<L, 0, 0><<<blocks, kth, 0, g_cof_stream>>>(
                     d_n, lim2, lpb, (uint32_t)(r + 1), S->budget << r,
                     W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
                     NULL, 0, NULL, 0, 0, b, e, part);
             }
             if (_peak) {
-                cudaEventRecord(g_cof_peak->b);
+                cudaEventRecord(g_cof_peak->b, g_cof_stream);
                 g_cof_peak->armed = 0; g_cof_peak->fired = 1;
             }
         }
@@ -1614,6 +1649,7 @@ static int cf_ecm_dev_init(cf_ecm_dev_t *E, uint32_t b1, uint32_t b2,
             goto fail;
         free(h_s2mask); h_s2mask = NULL;
     }
+    if (!g_cofq_quiet)
     printf("  cofactor queue: side %d ECM B1 = %u, %u prime powers (%u PRAC ops),"
            " B2 = %u (%u giant steps), %u curves per round\n", side, b1, E->ns,
            E->nprac, b2, E->s2nv, curves);
@@ -2154,6 +2190,7 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
      * only has 3", and those are different facts when the question is whether
      * a wider job could have run at all. It is also what lets cofcheck.sh
      * discover which cases this build can even attempt. */
+    if (!g_cofq_quiet)
     printf("  cofactor width: side 0 %d limbs (%u bits), side 1 %d limbs"
            " (%u bits); this build carries %d..%d, up to %u bits\n",
            Q->L0, CF_WIDTH_BITS(Q->L0), Q->L1, CF_WIDTH_BITS(Q->L1),
@@ -2163,11 +2200,12 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
     if (meth0 && cf_ecm_dev_init(&Q->ecm[0], b1[0], b2[0], ecm_curves, 0)) goto done;
     if (meth1 && cf_ecm_dev_init(&Q->ecm[1], b1[1], b2[1], ecm_curves, 1)) goto done;
     for (int sd = 0; sd < 2; sd++)
-        if (Q->abort_after[sd])
+        if (Q->abort_after[sd] && !g_cofq_quiet)
             printf("  cofactor abort: side %d reruns only records that have split"
                    " once after round %d\n", sd, Q->abort_after[sd]);
     {
         static const char *nm[2] = { "rho", "ECM" };
+        if (!g_cofq_quiet)
         printf("  cofactor method: side 0 %s, side 1 %s\n",
                nm[Q->meth[0] ? 1 : 0], nm[Q->meth[1] ? 1 : 0]);
     }
@@ -2510,19 +2548,19 @@ static int cofq_test_hash(const cofq_t *Q, uint32_t n)
     };
     if (!a || !b || !st[0] || !st[1] || !fn[0] || !fn[1] || !sm[0] || !sm[1] ||
         !f[0] || !f[1] || !c[0] || !c[1]) { fprintf(stderr, "  tb_qh: out of memory\n"); goto out; }
-    if (CUDA_CHECKED(cudaDeviceSynchronize()) ||
-        CUDA_CHECKED(cudaMemcpy(a, Q->d_a, (size_t)n * 8, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(b, Q->d_b, (size_t)n * 8, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(st[0], Q->d_st0, n, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(st[1], Q->d_st1, n, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(fn[0], Q->d_fn0, n, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(fn[1], Q->d_fn1, n, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(sm[0], Q->d_sm0, (size_t)n * 8, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(sm[1], Q->d_sm1, (size_t)n * 8, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(f[0], Q->d_f0, (size_t)n * TD_FMAX * 4, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(f[1], Q->d_f1, (size_t)n * TD_FMAX * 4, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(c[0], Q->d_c0, (size_t)n * Q->L0 * 4, cudaMemcpyDeviceToHost)) ||
-        CUDA_CHECKED(cudaMemcpy(c[1], Q->d_c1, (size_t)n * Q->L1 * 4, cudaMemcpyDeviceToHost)))
+    if (CUDA_CHECKED(cof_sync()) ||
+        CUDA_CHECKED(cof_d2h(a, Q->d_a, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(b, Q->d_b, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(st[0], Q->d_st0, n)) ||
+        CUDA_CHECKED(cof_d2h(st[1], Q->d_st1, n)) ||
+        CUDA_CHECKED(cof_d2h(fn[0], Q->d_fn0, n)) ||
+        CUDA_CHECKED(cof_d2h(fn[1], Q->d_fn1, n)) ||
+        CUDA_CHECKED(cof_d2h(sm[0], Q->d_sm0, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(sm[1], Q->d_sm1, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(f[0], Q->d_f0, (size_t)n * TD_FMAX * 4)) ||
+        CUDA_CHECKED(cof_d2h(f[1], Q->d_f1, (size_t)n * TD_FMAX * 4)) ||
+        CUDA_CHECKED(cof_d2h(c[0], Q->d_c0, (size_t)n * Q->L0 * 4)) ||
+        CUDA_CHECKED(cof_d2h(c[1], Q->d_c1, (size_t)n * Q->L1 * 4)))
         goto out;
     for (uint32_t d = 0; d < n; d++) {
         mix(&a[d], 8); mix(&b[d], 8);
@@ -2623,7 +2661,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     COF_FLUSH_CK(cudaEventCreate(&e2));
     COF_FLUSH_CK(cudaEventCreate(&pk0.a)); COF_FLUSH_CK(cudaEventCreate(&pk0.b));
     COF_FLUSH_CK(cudaEventCreate(&pk1.a)); COF_FLUSH_CK(cudaEventCreate(&pk1.b));
-    COF_FLUSH_CK(cudaEventRecord(e0));
+    COF_FLUSH_CK(cudaEventRecord(e0, g_cof_stream));
     pk0.armed = 1; g_cof_peak = &pk0;
     if (cf_run_rounds_dyn(Q->L0, Q->d_c0, lim0, lpb0, n, Q->d_st0,
                           Q->d_sp0, Q->d_nsp0, &S, &W, NULL, blocks, threads))
@@ -2631,35 +2669,35 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     /* The class-aware gate: a record whose rational side did not split is dead
      * whatever the algebraic side does, so its side-1 job is never started. */
     g_cof_peak = NULL;
-    k_cof_gate<<<blocks, threads>>>(n, Q->d_st0, Q->d_st1);
-    COF_FLUSH_CK(cudaEventRecord(e1));
+    k_cof_gate<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_st1);
+    COF_FLUSH_CK(cudaEventRecord(e1, g_cof_stream));
     pk1.armed = 1; g_cof_peak = &pk1;
     W.d_part = Q->d_part[1];      /* side 0's flags stay for the count below */
     if (cf_run_rounds_dyn(Q->L1, Q->d_c1, lim1, lpb1, n, Q->d_st1,
                           Q->d_sp1, Q->d_nsp1, &S1, &W, NULL, blocks, threads))
         goto done;
     g_cof_peak = NULL;
-    COF_FLUSH_CK(cudaEventRecord(e2));
+    COF_FLUSH_CK(cudaEventRecord(e2, g_cof_stream));
 
     /* Instrumentation, not accounting: recorded after e2 so it cannot land in
      * the per-side timings this same flush reports. */
-    k_cof_status_hist<<<blocks, threads>>>(n, Q->d_st0, Q->d_st1, Q->d_nst);
+    k_cof_status_hist<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_st1, Q->d_nst);
     if (S.abort_after && S.abort_after < rounds)
-        k_cof_abandon_count<<<blocks, threads>>>(n, Q->d_st0, Q->d_part[0], Q->d_nst + 8);
+        k_cof_abandon_count<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_part[0], Q->d_nst + 8);
     if (S1.abort_after && S1.abort_after < rounds)
-        k_cof_abandon_count<<<blocks, threads>>>(n, Q->d_st1, Q->d_part[1], Q->d_nst + 9);
+        k_cof_abandon_count<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st1, Q->d_part[1], Q->d_nst + 9);
 
-    k_rel_flags<<<blocks, threads>>>(n, Q->d_st0, Q->d_st1, Q->d_flag);
-    k_scan_pass1<<<nb, TD_SCAN_BLK>>>(Q->d_flag, n, Q->d_off, Q->d_bsum);
-    k_scan_pass2<<<1, 1024>>>(Q->d_bsum, nb);
-    k_scan_pass3<<<nb, TD_SCAN_BLK>>>(Q->d_off, n, Q->d_bsum);
-    k_rel_gather<<<blocks, threads>>>(n, Q->d_flag, Q->d_off, Q->rcap,
+    k_rel_flags<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_st1, Q->d_flag);
+    k_scan_pass1<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(Q->d_flag, n, Q->d_off, Q->d_bsum);
+    k_scan_pass2<<<1, 1024, 0, g_cof_stream>>>(Q->d_bsum, nb);
+    k_scan_pass3<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(Q->d_off, n, Q->d_bsum);
+    k_rel_gather<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_flag, Q->d_off, Q->rcap,
                                       Q->d_idx, Q->d_nrel);
     /* The legacy stream, not the device: every launch in this file is on it,
      * and under --q-pipeline the next special-q is sieving on another stream
      * that a device-wide sync would wait out (finding 108). With nothing else
      * in flight the two are the same wait. */
-    COF_FLUSH_CK(cudaStreamSynchronize(0)); COF_FLUSH_CK(cudaGetLastError());
+    COF_FLUSH_CK(cof_sync()); COF_FLUSH_CK(cudaGetLastError());
     COF_FLUSH_CK(cudaEventElapsedTime(&t0, e0, e1));
     COF_FLUSH_CK(cudaEventElapsedTime(&t1, e1, e2));
     Q->ms_rat += t0; Q->ms_alg += t1;
@@ -2876,14 +2914,14 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
         if (Q->chunk_cur != was) cof_report_chunk(Q->chunk_cur, n, 0);
     }
 
-    COF_FLUSH_CK(cudaMemcpy(&nr, Q->d_nrel, 4, cudaMemcpyDeviceToHost));
+    COF_FLUSH_CK(cof_d2h(&nr, Q->d_nrel, 4));
     /* The width invariant, asserted rather than trusted: cof_classify rejects
      * a residual above mfb and resolve_and_check_cofactor_config refuses an mfb above
      * CF_WIDTH_BITS(L), so a record that did not fit its side's limbs means one of those
      * two is wrong. Stop -- the alternative is a relation built from a
      * truncated cofactor, which reconstructs to the wrong norm and is far
      * harder to trace back here. */
-    COF_FLUSH_CK(cudaMemcpy(&novf, Q->d_ovf, 4, cudaMemcpyDeviceToHost));
+    COF_FLUSH_CK(cof_d2h(&novf, Q->d_ovf, 4));
     if (novf) {
         fprintf(stderr, "  cofac queue: %u residual(s) exceeded the %d/%d-limb"
                 " cofactor width; mfb and the width are out of step\n",
@@ -2907,7 +2945,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     {   /* cumulative on the device, so this is a snapshot of the total rather
          * than a per-flush delta -- assign, do not add. */
         unsigned long long h[10];
-        if (!CUDA_CHECKED(cudaMemcpy(h, Q->d_nst, sizeof h, cudaMemcpyDeviceToHost)))
+        if (!CUDA_CHECKED(cof_d2h(h, Q->d_nst, sizeof h)))
             for (int sd = 0; sd < 2; sd++) {
                 for (int k = 0; k < 4; k++) Q->nst[sd][k] = h[sd * 4 + k];
                 Q->nabandon[sd] = h[8 + sd];
@@ -2915,22 +2953,22 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     }
     if (!nr) { Q->n = 0; rc = 0; goto done; }
 
-    k_rel_pack<<<blocks, threads>>>(nr, Q->d_idx, *Q, O->d_a, O->d_b,
+    k_rel_pack<<<blocks, threads, 0, g_cof_stream>>>(nr, Q->d_idx, *Q, O->d_a, O->d_b,
                                     O->d_f0, O->d_fn0, O->d_f1, O->d_fn1,
                                     O->d_sp0, O->d_nsp0, O->d_sp1, O->d_nsp1);
-    COF_FLUSH_CK(cudaStreamSynchronize(0)); COF_FLUSH_CK(cudaGetLastError());
+    COF_FLUSH_CK(cof_sync()); COF_FLUSH_CK(cudaGetLastError());
     cofq_writer_wait(O);   /* the last batch is still in the arrays below */
     h0 = host_ms();
-    COF_FLUSH_CK(cudaMemcpy(O->a, O->d_a, (size_t)nr * 8, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->b, O->d_b, (size_t)nr * 8, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->f0, O->d_f0, (size_t)nr * TD_FMAX * 4, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->f1, O->d_f1, (size_t)nr * TD_FMAX * 4, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->fn0, O->d_fn0, nr, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->fn1, O->d_fn1, nr, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->sp0, O->d_sp0, (size_t)nr * CF_MAXFAC * 8, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->sp1, O->d_sp1, (size_t)nr * CF_MAXFAC * 8, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->nsp0, O->d_nsp0, nr, cudaMemcpyDeviceToHost));
-    COF_FLUSH_CK(cudaMemcpy(O->nsp1, O->d_nsp1, nr, cudaMemcpyDeviceToHost));
+    COF_FLUSH_CK(cof_d2h(O->a, O->d_a, (size_t)nr * 8));
+    COF_FLUSH_CK(cof_d2h(O->b, O->d_b, (size_t)nr * 8));
+    COF_FLUSH_CK(cof_d2h(O->f0, O->d_f0, (size_t)nr * TD_FMAX * 4));
+    COF_FLUSH_CK(cof_d2h(O->f1, O->d_f1, (size_t)nr * TD_FMAX * 4));
+    COF_FLUSH_CK(cof_d2h(O->fn0, O->d_fn0, nr));
+    COF_FLUSH_CK(cof_d2h(O->fn1, O->d_fn1, nr));
+    COF_FLUSH_CK(cof_d2h(O->sp0, O->d_sp0, (size_t)nr * CF_MAXFAC * 8));
+    COF_FLUSH_CK(cof_d2h(O->sp1, O->d_sp1, (size_t)nr * CF_MAXFAC * 8));
+    COF_FLUSH_CK(cof_d2h(O->nsp0, O->d_nsp0, nr));
+    COF_FLUSH_CK(cof_d2h(O->nsp1, O->d_nsp1, nr));
     /* On the writer thread; here only when it could not be started. */
     if (fo) {
         const int wp = cofq_writer_post(O, nr, fo);
