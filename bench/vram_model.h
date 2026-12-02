@@ -199,6 +199,20 @@ typedef struct {
     size_t      model_default;  /* modelled bytes for the default plan     */
 } pipe_slab_choice_t;
 
+/* Whether the caller should consult free memory for the slab target at all.
+ *
+ * HERE RATHER THAN AT THE CALL SITE so it is host-testable: the call site is
+ * in pipeline.cuh and needs a GPU to reach, and "the chooser is off by
+ * default" is a policy that must not be able to flip back silently. The
+ * default is OFF because it was measured -- see bench.h's slab_vram comment.
+ *
+ * --slab-j is the operator's own plan and a saved tuning entry is a
+ * measurement of this job on this card; a model must not overrule either. */
+static inline int pipe_slab_vram_enabled(const bench_cfg_t *cfg)
+{
+    return cfg->slab_vram && !cfg->slab_j && cfg->tuned_nslab <= 0;
+}
+
 /* Pick the slab target from free memory: the largest of 4x, 2x the default
  * whose modelled footprint fits with headroom, else the default. Returns 1 if
  * it up-sized, 0 if it kept the default.
@@ -208,9 +222,9 @@ typedef struct {
  * candidate wins at which free figure) is otherwise only observable on the
  * one card you happen to have.
  *
- * The caller must still honour --slab-j, --slab-fixed and a saved tuning
- * entry before calling: this function does not know what else measured the
- * plan, and a model must not overrule a measurement. */
+ * The caller must still gate on pipe_slab_vram_enabled() before calling:
+ * this function does not know what else measured the plan, and a model must
+ * not overrule a measurement. */
 static inline int pipe_slab_choose(const fb_t *fb1, const fb_t *fbs1,
                                    const fb_t *fb0, const fb_t *fbs0,
                                    const bench_cfg_t *cfg, uint32_t pmax,

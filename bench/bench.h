@@ -611,10 +611,15 @@ typedef struct {
     int      logI;          /* 15 for I15e */
     uint32_t J;             /* 16384 for I15e */
     uint32_t slab_j;        /* 0 = auto; otherwise force rows/slab (pipeline) */
-    /* --slab-fixed: keep SLAB_PERF_REGIONS as the auto target instead of
-     * letting run_pipeline raise it to what free VRAM allows (vram_model.h).
-     * A/B knob and an escape hatch, not a tuning default. */
-    int      slab_fixed;
+    /* --slab-vram: let run_pipeline raise the auto slab target to the
+     * largest that free VRAM allows (vram_model.h). OFF BY DEFAULT, and the
+     * default is the measurement, not caution: on a V100 (sm_70) the
+     * up-size costs 37% of wall and on an A10 (sm_86) 56%, with identical
+     * relations, while the RTX 4090 it was built on gained. Both losers have
+     * 6 MB of L2 against the 4090's 72 MB. A free-VRAM figure says what
+     * FITS; it does not say what is fast, and slab size is a card
+     * performance property -- bench/tune.sh is the mechanism for those. */
+    int      slab_vram;
     int      log_region;    /* bucket region = 2^log_region positions */
     int      record_bytes;  /* 2, 4 or 8 */
     int      fill_mode;     /* see FILL_* below */
