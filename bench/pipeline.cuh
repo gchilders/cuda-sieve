@@ -19,10 +19,16 @@
 #define CUDA_SIEVE_PIPELINE_CUH
 
 #include "td.cuh"      /* ss_magic_build, SS_KSHIFT */
+#include <thread>       /* --cof-async's flush thread */
+#include <atomic>
+#include <utility>      /* std::swap, for cofq_swap_buffers */
 #include "ckpt.h"
 #include "runlog.h"
 #include "watchdog.h"
 #include <signal.h>
+#ifndef _WIN32
+#include <pthread.h>    /* the flush thread starts with every signal blocked */
+#endif
 #include <type_traits>  /* std::remove_pointer, for the h_rb layout check */
 
 /* The pipeline's apply cell width. One constant for the k_apply instances it
@@ -2557,6 +2563,167 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
 /* Memory reports are telemetry, not part of the scientific result. A failed
  * query must never discard a completed band or bypass the final cofactor queue
  * flush. Admission-control queries remain fatal at their call site. */
+/* ---- --cof-async: the cofactor queue flushed off the q loop -------------- *
+ *
+ * glas overlaps its device ECM with the next special-q's sieve; the queue
+ * flush used to stall the q loop for the whole of it. Under --cof-async the
+ * queue is double-buffered: when the filling set is full it is handed, whole,
+ * to a host thread that runs the unchanged cofq_flush on g_cof_stream, and
+ * the q loop carries on into the spare set. Flushes stay strictly serialised
+ * -- the next one waits for this one -- so relation order, and so the output
+ * file, is exactly what the synchronous path writes.
+ *
+ * Only the per-batch DEVICE BUFFERS move between the two sets. The schedule
+ * tables, the ECM device plans, the status histogram d_nst and every host
+ * statistic and chunk-steering field belong to the canonical queue Q: the
+ * flush works on a copy (F) and cofa_wait copies them back, which is safe
+ * because nothing else writes them while a flush is in flight. */
+static void cofq_swap_buffers(cofq_t *a, cofq_t *b)
+{
+#define CQ_SW(f) std::swap(a->f, b->f)
+    CQ_SW(n);
+    CQ_SW(d_c0); CQ_SW(d_c1); CQ_SW(d_st0); CQ_SW(d_st1);
+    CQ_SW(d_sm0); CQ_SW(d_sm1); CQ_SW(d_a); CQ_SW(d_b);
+    CQ_SW(d_f0); CQ_SW(d_f1); CQ_SW(d_fn0); CQ_SW(d_fn1);
+    CQ_SW(d_sp0); CQ_SW(d_sp1); CQ_SW(d_nsp0); CQ_SW(d_nsp1);
+    CQ_SW(d_flag); CQ_SW(d_off); CQ_SW(d_bsum); CQ_SW(d_idx); CQ_SW(d_nrel);
+    CQ_SW(d_sel); CQ_SW(d_nsel); CQ_SW(d_ovf);
+    /* cf_work_t's per-side abandon marks: per-batch scratch, written by the
+     * flush's own k_cof_selflags. Swapped with the rest rather than shared,
+     * so the rule stays "every per-batch device buffer moves" and no later
+     * use of d_part has to re-derive that sharing it happens to be safe. */
+    CQ_SW(d_part[0]); CQ_SW(d_part[1]);
+#undef CQ_SW
+}
+
+typedef struct {
+    /* The flush's stream. Held HERE and not in cofac.cuh's g_cof_stream,
+     * because g_cof_stream is thread_local and the band thread's copy must
+     * stay 0: the band still runs cofq_flush itself at every drain (a stop,
+     * the norm-width cap, the band's last partial batch), and those must
+     * behave exactly as they do with --no-cof-async -- on the legacy stream
+     * the enqueues already wrote on, needing no barrier. Only the flush
+     * thread adopts it, in cofa_start's lambda. */
+    cudaStream_t stream;
+    cofq_t      spare;      /* the second buffer set; only its buffers are used */
+    cofq_out_t  spare_out;  /* allocated by cofq_init alongside it, unused      */
+    cofq_t      F;          /* the queue as handed to the in-flight flush       */
+    std::thread *th;
+    std::atomic<int> *fin;  /* set by the flush thread as its last act          */
+    int         busy, rc;
+    double      ms_wait;    /* host time the q loop spent waiting on a flush    */
+    /* Each async flush's own wall time, and the spacing of their starts: a
+     * flush that takes longer than the interval is what ms_wait pays for. */
+    double      t_start, t_last, ms_flush, ms_interval;
+    int         nflush;
+    /* The checkpoint the flush writes when it is done (ck_pending), from the
+     * flush thread itself: its relations are then in the file, and the q loop
+     * never waits on the fsync. Measured on a network filesystem (CephFS) at
+     * ~0.6 s a flush -- 16-19 ms/q, a quarter of c187's wall -- against
+     * nothing on local disk; a volunteer's slow disk pays it the same way.
+     * Every other checkpoint is written by the q loop only after cofa_wait,
+     * so ck and its flags are never touched by both threads at once. */
+    const poly_t *ck_P;
+    ckpt_t      *ck;
+    cofq_out_t  *ck_O;
+    FILE        *ck_fc;
+    unsigned long long ck_base_rel;
+    int         *ck_written, *ck_warned;
+    /* The resume point as it stood when the in-flight flush started: the file
+     * holds exactly that flush's relations once it is joined, so that is the
+     * checkpoint to write then -- not the q the loop has since reached. */
+    int         ck_pending;
+    qsel_t      ck_next;
+    unsigned long long ck_nq;
+} cofasync_t;
+
+static int cofa_wait(cofasync_t *A, cofq_t *Q)
+{
+    if (!A->busy) return 0;
+    const double t0 = host_ms();
+    A->th->join();
+    delete A->th;
+    A->th = NULL;
+    A->busy = 0;
+    A->ms_wait += host_ms() - t0;
+    Q->ms_rat = A->F.ms_rat; Q->ms_alg = A->F.ms_alg; Q->ms_host = A->F.ms_host;
+    Q->nseen = A->F.nseen; Q->nrel = A->F.nrel;
+    memcpy(Q->nst, A->F.nst, sizeof Q->nst);
+    memcpy(Q->nabandon, A->F.nabandon, sizeof Q->nabandon);
+    Q->chunk_cur = A->F.chunk_cur; Q->chunk_ceiling = A->F.chunk_ceiling;
+    Q->eff_prev_valve = A->F.eff_prev_valve;
+    Q->ms_prev_valve = A->F.ms_prev_valve;
+    Q->valve_parked = A->F.valve_parked;
+    A->spare.n = 0;
+    return A->rc;
+}
+
+static void cofa_start(cofasync_t *A, cofq_t *Q, cofq_out_t *O,
+                       const bench_cfg_t *cfg, int blocks, FILE *fr)
+{
+    A->F = *Q;                        /* full buffers, stats, steering   */
+    cofq_swap_buffers(Q, &A->spare);  /* Q now fills the spare set, n=0  */
+    A->busy = 1;
+    A->rc = 0;
+    A->fin->store(0, std::memory_order_relaxed);
+    A->t_start = host_ms();
+    if (A->nflush) A->ms_interval += A->t_start - A->t_last;
+    A->t_last = A->t_start;
+    A->nflush++;
+    const cudaStream_t cs = A->stream;  /* g_cof_stream is thread_local there */
+    /* The CURRENT DEVICE is per host thread too, and a new thread starts on
+     * device 0. On a multi-GPU host whose task was given another card, the
+     * flush's events were created on device 0 and recorded on this device's
+     * stream: "invalid resource handle" at the first flush (a Tesla T4 as
+     * device 1 of 4, every work unit). Hand the device over with the stream. */
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = -1;
+    /* Every signal blocked across the creation, exactly as cofq_writer_post
+     * does it and for the same reason: a process-directed signal goes to any
+     * thread not blocking it, and BOINC's runtime suspends and quits from a
+     * SIGALRM handler that has to run on the band's thread. The new thread
+     * inherits this mask and keeps it. */
+#ifndef _WIN32
+    sigset_t _all, _old;
+    sigfillset(&_all);
+    pthread_sigmask(SIG_BLOCK, &_all, &_old);
+#endif
+    /* `blocks` is the band's FULL width. Launching the flush narrower so the
+     * sieve kept SMs to itself was measured twice and does nothing: blocks/2
+     * and /4 at 278.2 and 277.0 ms/q against 276.5 (2,1147+, RTX 4090), and
+     * 256/128/64 blocks against 768 at 196.8/195.6/203.5 vs 192.5 (c187
+     * 68.6/70.5/69.8 vs 66.9). So there is no knob. */
+    A->th = new std::thread([A, O, cfg, blocks, fr, cs, dev]() {
+        g_cof_stream = cs;
+        wd_bind(-1);    /* the sieve thread's slot stays the sieve thread's */
+        if (dev < 0 || cudaSetDevice(dev) != cudaSuccess) {
+            fprintf(stderr, "  cofactor flush thread: cannot select the"
+                    " assigned device %d\n", dev);
+            A->rc = -1;
+            A->fin->store(1, std::memory_order_release);
+            return;
+        }
+        A->rc = cofq_flush(&A->F, O, cfg->lim0, cfg->lpb0, cfg->lim, cfg->lpb,
+                           cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk,
+                           blocks, cfg->threads, fr);
+        if (A->rc == 0 && A->ck_pending) {
+            /* pipe_try_checkpoint waits for the relation writer itself, which
+             * is what makes this sound: cofq_flush POSTS its batch and returns
+             * without waiting, so the byte offset would otherwise be taken
+             * short of the relations the same sidecar counts. */
+            pipe_try_checkpoint(A->ck_P, cfg, A->ck, A->ck_O, fr, A->ck_fc,
+                                &A->ck_next, A->ck_base_rel + A->F.nrel,
+                                A->ck_nq, A->ck_written, A->ck_warned);
+            A->ck_pending = 0;
+        }
+        A->ms_flush += host_ms() - A->t_start;
+        A->fin->store(1, std::memory_order_release);
+    });
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &_old, NULL);
+#endif
+}
+
 static int pipe_mem_info_optional(const char *where,
                                   size_t *free_bytes, size_t *total_bytes)
 {
@@ -2701,6 +2868,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     pipe_td_t C;
     pipe_tm_t tm;
     cofq_t Q; cofq_out_t QO;
+    /* --cof-async as RESOLVED, not as asked: the second buffer set may not
+     * fit, and everything below must then take the inline path. */
+    int cof_async = 0;
+    /* Ahead of every goto, because cofasync_t's `fin` cannot hold a
+     * std::atomic by value through the memset below. */
+    std::atomic<int> cofa_fin(0);
+    cofasync_t A;
     uint8_t *d_bucket = NULL;
     double vram_prev = 0;
     size_t need = 0;
@@ -2944,6 +3118,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     memset(&S1, 0, sizeof S1); memset(&S0, 0, sizeof S0);
     memset(&C, 0, sizeof C); memset(&tm, 0, sizeof tm);
     memset(&Q, 0, sizeof Q); memset(&QO, 0, sizeof QO);
+    memset(&A, 0, sizeof A);
+    A.fin = &cofa_fin;
+    cof_async = cfg->cofactor && cfg->cof_async;
 #define PIPE_CK(x) do { if (CUDA_CHECKED(x)) { rc = -1; goto done; } } while (0)
 /* Headroom left for the per-q buffers that grow on demand after all
  * one-time setup -- measured at 0.12 GB at 15e (finding 94), plus ~6-18 MB
@@ -3212,6 +3389,63 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                    cfg->cof_limbs0, cfg->cof_limbs))
         { rc = -1; goto done; }
     if (cfg->cofactor) VRAM_MARK("cofactor queue");
+    if (cof_async) {
+        int irc;
+        /* The second set is a whole CQ_FLUSH queue -- 0.15 GB on a C194 at
+         * logI 16, which is 2.5% of a 6 GB card. Tried rather than predicted,
+         * as every optional memory-hungry path here is: cofq_init frees what
+         * it got on failure, so a short card lands back on the inline flush
+         * with nothing leaked. A DEFAULT degrades and an explicit flag
+         * refuses -- an operator who passed --cof-async and got the serial
+         * flush would quote the timings as overlapped. */
+        g_cofq_quiet = 1;
+        irc = cofq_init(&A.spare, &A.spare_out, CQ_FLUSH,
+                        cfg->cof_meth0, cfg->cof_meth1,
+                        cfg->ecm_b1, cfg->ecm_b2, cfg->ecm_curves,
+                        cfg->cof_abort_side,
+                        cfg->cof_limbs0, cfg->cof_limbs);
+        g_cofq_quiet = 0;
+#ifdef PIPE_COF_ASYNC_NO_SPARE
+        /* Gate hook: `make DEFS=-DPIPE_COF_ASYNC_NO_SPARE`. No card within
+         * reach is short of 0.15 GB, and a fallback that has never run is not
+         * a fallback -- the two branches below disagree about whether the
+         * band continues, which is exactly the kind of thing that is wrong
+         * until it is executed. Compile-time, so it cannot reach a shipping
+         * binary, and a DEFS build is marked PRICING and refuses --relations
+         * in any case. Zeroed after the free so teardown skips it. */
+        if (!irc) {
+            cofq_free(&A.spare, &A.spare_out);
+            memset(&A.spare, 0, sizeof A.spare);
+            memset(&A.spare_out, 0, sizeof A.spare_out);
+        }
+        irc = -1;
+#endif
+        if (irc) {
+            if (cfg->cof_async_set) {
+                fprintf(stderr, "--cof-async: the second cofactor queue does"
+                        " not fit; rerun without it to flush inline\n");
+                rc = -1; goto done;
+            }
+            printf("  cofactor queue: inline -- the second buffer set does not"
+                   " fit (--no-cof-async to silence this)\n");
+            cof_async = 0;
+        }
+    }
+    if (cof_async) {
+        int plo = 0, phi = 0;
+        /* Lowest priority, so the q loop's own kernels win any SM a flush
+         * frees -- what glas does with its ECM stream. The legacy stream the
+         * loop runs on is itself at the default (lowest) priority today, so
+         * on current parts this ties rather than yields. */
+        PIPE_CK(cudaDeviceGetStreamPriorityRange(&plo, &phi));
+        /* NON-BLOCKING is load-bearing: a blocking stream synchronises
+         * implicitly with the legacy default stream the q loop sieves on,
+         * which is the overlap this whole flag exists to create. */
+        PIPE_CK(cudaStreamCreateWithPriority(&A.stream,
+                                             cudaStreamNonBlocking, plo));
+        VRAM_MARK("cofactor queue, second buffer set");
+        printf("  cofactor queue: async, double-buffered (--no-cof-async: inline)\n");
+    }
     /* --fill-concurrent's admission check, deliberately LAST.
      *
      * It ran beside the first bucket array at first, and that was wrong: the
@@ -4235,10 +4469,21 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * flush contains a partial q and is not a resume point. Seed a safe
          * empty/prefix checkpoint before any work so a crash can always keep
          * the .part and replay this q from a whole-q boundary. */
-        if (fr && cfg->cofactor && !ckpt_written && !nqdone && Q.n == 0)
-            pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
-                                base_rel + Q.nrel, base_nq + nqdone,
-                                &ckpt_written, &ckpt_warned);
+        /* Every band-thread use of Q.n or Q.nrel joins an in-flight flush
+         * first: under --cof-async they belong to the spare set until it
+         * does, so a drain would miss a batch and a checkpoint would name a
+         * relation count the file does not hold. Guarded by the seed's own
+         * condition and not hoisted above it -- !nqdone is the first q, where
+         * no flush can be in flight, so this costs nothing; an unconditional
+         * join here would land at the top of EVERY q and give back the whole
+         * overlap the flag exists to buy. */
+        if (fr && cfg->cofactor && !ckpt_written && !nqdone) {
+            if (cof_async && A.busy && cofa_wait(&A, &Q)) { rc = -1; break; }
+            if (Q.n == 0)
+                pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
+                                    base_rel + Q.nrel, base_nq + nqdone,
+                                    &ckpt_written, &ckpt_warned);
+        }
 
         /* ---- degradation ceiling ----
          *
@@ -4283,6 +4528,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                           : "Mostly bucket overflow: check this job's bucket"
                             " array size first (the counts above separate the"
                             " two).");
+            if (cof_async && cofa_wait(&A, &Q)) { rc = -1; break; }
             if (cfg->cofactor && Q.n &&
                 cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim, cfg->lpb,
                            cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk, blocks,
@@ -4324,6 +4570,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("\n  stopping cleanly at q=%llu; draining the cofactor"
                    " queue\n", (unsigned long long)cur->q);
             wd_phase("stop.cofq_flush");
+            if (cof_async && cofa_wait(&A, &Q)) { rc = -1; break; }
             if (cfg->cofactor && Q.n &&
                 cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim, cfg->lpb,
                            cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk, blocks,
@@ -4401,6 +4648,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                     " no supported BN_LIMBS is wide enough for"
                                     " every skipped (q,rho). Run ./normscan"
                                     " over the band.", nqskip);
+                    if (cof_async && cofa_wait(&A, &Q)) { rc = -1; break; }
                     if (cfg->cofactor && Q.n &&
                         cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim,
                                    cfg->lpb, cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk,
@@ -5332,24 +5580,74 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                      * charged with this slab's record pass */
                     if (td_record_join()) { rc = -1; break; }
                     wd_phase("slab.cofq_flush");
-                    if (cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0,
-                                   cfg->lim, cfg->lpb, cfg->cof_rounds,
-                                   cfg->cof_budget, cfg->cof_chunk,
-                                   blocks, cfg->threads, fr)) {
-                        rc = -1; break;
-                    }
                     /* A flush skipped here leaves whole q past the sidecar's
                      * offset, which resume truncates and replays exactly as
                      * it does a later slab's flush. Until a checkpoint has
                      * landed (the seed failed), every slab-0 flush retries:
                      * a band that fails with none written deletes its .part. */
-                    if (fr && slab == 0 &&
-                        (!ckpt_written || host_ms() - t_ckpt > PIPE_CKPT_MS)) {
-                        t_ckpt = host_ms();
-                        pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
-                                            base_rel + Q.nrel,
-                                            base_nq + nqdone,
-                                            &ckpt_written, &ckpt_warned);
+                    /* Evaluated after the join, not before it: under
+                     * --cof-async ckpt_written is set by the flush thread,
+                     * and reading it while that thread may be writing it is
+                     * a race whichever answer it gives. */
+                    auto want_ck = [&] {
+                        return fr && slab == 0 &&
+                            (!ckpt_written || host_ms() - t_ckpt > PIPE_CKPT_MS);
+                    };
+                    if (cof_async) {
+                        /* THE HAND-OVER BARRIER. The enqueues wrote Q's
+                         * buffers on this thread's legacy stream; the flush
+                         * reads them on g_cof_stream, and two streams have no
+                         * ordering between them. Under --no-q-pipeline the
+                         * enqueue's own sync has already drained stream 0,
+                         * but --q-pipeline --td-ahead replaces that with an
+                         * event recorded BEFORE the speculative enqueue, so
+                         * an earlier slab's k_cof_enqueue can still be in
+                         * flight here. Once per flush (~67 q), not per slab.
+                         *
+                         * Reported rather than returned, because it is a
+                         * device error like any other and the band must not
+                         * hand a half-written queue to a thread. */
+                        if (CUDA_CHECKED(cudaStreamSynchronize(0))) {
+                            rc = -1; break;
+                        }
+                        /* Serialised: the previous flush is joined before
+                         * this one is handed over, so relations reach the
+                         * file in queue order and the output is byte for
+                         * byte what the inline path writes. */
+                        if (cofa_wait(&A, &Q)) { rc = -1; break; }
+                        if (want_ck()) {
+                            t_ckpt = host_ms();
+                            /* Written by the flush thread when it is done --
+                             * its relations are in the file by then, and the
+                             * q loop never waits on the fsync. The resume
+                             * point is THIS q, captured now, not wherever the
+                             * loop has reached when the flush lands. */
+                            A.ck_pending  = 1;
+                            A.ck_P        = POLY;
+                            A.ck          = &ck;
+                            A.ck_O        = &QO;
+                            A.ck_fc       = fc;
+                            A.ck_base_rel = base_rel;
+                            A.ck_written  = &ckpt_written;
+                            A.ck_warned   = &ckpt_warned;
+                            A.ck_next     = *cur;
+                            A.ck_nq       = base_nq + nqdone;
+                        }
+                        cofa_start(&A, &Q, &QO, cfg, blocks, fr);
+                    } else {
+                        if (cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0,
+                                       cfg->lim, cfg->lpb, cfg->cof_rounds,
+                                       cfg->cof_budget, cfg->cof_chunk,
+                                       blocks, cfg->threads, fr)) {
+                            rc = -1; break;
+                        }
+                        if (want_ck()) {
+                            t_ckpt = host_ms();
+                            pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc,
+                                                cur, base_rel + Q.nrel,
+                                                base_nq + nqdone,
+                                                &ckpt_written, &ckpt_warned);
+                        }
                     }
                 }
                 if (nacc_s > Q.cap) {
@@ -5376,10 +5674,22 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * band. */
                 if (!qpipe) {
                     if (td_record_join()) { rc = -1; break; }
-                    if (CUDA_CHECKED(cudaDeviceSynchronize()) ||
+                    /* This thread's legacy stream, never the device: under
+                     * --q-pipeline the next q is sieving on another (as at
+                     * pipe_td_perq's regrow), and under --cof-async a flush
+                     * is running on g_cof_stream -- which a device-wide sync
+                     * would wait out, undoing the overlap the flag buys. */
+                    if (CUDA_CHECKED(cudaStreamSynchronize(0)) ||
                         CUDA_CHECKED(cudaGetLastError())) { rc = -1; break; }
                 }
                 Q.n += nacc_s;
+                /* --cof-async: a flush that has finished (and checkpointed
+                 * itself) is joined HERE rather than at the next queue-full,
+                 * so --target-rels and the progress line see its relations a
+                 * whole flush interval sooner. The join cannot wait: the
+                 * thread has already returned. */
+                if (A.busy && A.fin->load(std::memory_order_acquire))
+                    if (cofa_wait(&A, &Q)) { rc = -1; break; }
             }
             /* Single-queued, nothing is owed here: pipe_td_perq leaves the
              * record wait owed only when this slab has candidates and they
@@ -6002,6 +6312,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * in acc_wall. On a band shorter than one flush that is the ENTIRE
      * cofactorisation, which is why it is carried separately and added back
      * rather than folded into the per-q average. */
+    if (cof_async && cofa_wait(&A, &Q) && rc == 0) rc = -1;
     if (rc == 0 && cfg->cofactor && Q.n) {
         const double cf0 = host_ms();
         wd_phase("band.final_cofq_flush");
@@ -6449,6 +6760,15 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("  %-34s %8.2f ms\n", "wall: in-loop flushes", tm.cofac / N);
             printf("  %-34s %8.2f ms\n", "wall: final flush after the band",
                    cofac_tail / N);
+            if (cof_async && A.nflush)
+                /* What the overlap is worth: a flush costs ms_flush and the
+                 * q loop had ms_interval of sieving to hide it behind, so
+                 * the wait is what did not fit. Per FLUSH, not per q. */
+                printf("  %-34s %8.1f ms of %8.1f every %8.1f (%d)\n",
+                       "async flush: waited / took / every",
+                       A.ms_wait / A.nflush, A.ms_flush / A.nflush,
+                       A.nflush > 1 ? A.ms_interval / (A.nflush - 1) : 0.0,
+                       A.nflush);
             /* Everything joint-accepted is enqueued, INCLUDING the records
              * trial division already completed -- the queue is the single
              * emitter, so they have to travel with the rest. They cost nothing
@@ -6619,7 +6939,13 @@ done:
     if (st_sfa) cudaStreamSynchronize(st_sfa);
     cudaStreamSynchronize(0);
     pipe_td_free(&C);
+    /* Not cofa_wait: this path is reached on failure too, where the band's
+     * rc is already set and the flush's is not interesting. The join itself
+     * is mandatory -- the thread holds Q's old buffers. */
+    if (A.busy) { A.th->join(); delete A.th; A.th = NULL; A.busy = 0; }
     cofq_free(&Q, &QO);
+    if (A.spare.cap) cofq_free(&A.spare, &A.spare_out);
+    if (A.stream) cudaStreamDestroy(A.stream);
     pside_release_sets(&S1); pside_release_sets(&S0);
     pside_free(&S1); pside_free(&S0);
     cudaFree(d_bucket); cudaFree(d_cursor); cudaFree(d_overflow);
