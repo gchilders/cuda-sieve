@@ -2377,6 +2377,12 @@ static void cofq_write_lines(const cofq_out_t *O, uint32_t nr, FILE *fo)
  * and read by the band only after a wait or the join. */
 static void cofq_writer_main(cofq_writer *w)
 {
+    /* A helper, not a sieve thread: no heartbeat slot, so anything on the
+     * write path that names a watchdog phase labels nobody and -- the half
+     * that bites -- counts as progress for nobody. Without it this thread
+     * defaults to slot 0 and a write loop that ever grew a wd_phase() would
+     * keep the band's own counter moving while the band was wedged. */
+    wd_bind(-1);
     std::unique_lock<std::mutex> lk(w->m);
     for (;;) {
         w->cv.wait(lk, [w] { return w->nr || w->quit; });

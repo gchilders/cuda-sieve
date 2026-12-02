@@ -554,6 +554,12 @@ ckpttest: ckpttest.c ckpt.h bench.h platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(
 stoptest: stoptest.c platform.h platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 	$(CC) $(CFLAGS) -o $@ stoptest.c platform.o -ldl -lm
 
+# The watchdog's per-thread heartbeat slots. CPU-only, like stoptest, and the
+# only thing in the tree that runs them: a single-pipeline run uses slot 0 and
+# nothing else, so without this they ship untried until --instances lands.
+wdtest: wdtest.c watchdog.h watchdog.o runlog.o platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -o $@ wdtest.c watchdog.o runlog.o platform.o -ldl -lm -pthread
+
 # Saved tuning's rules (tuned.c): the file format, the allowlist, the key, each
 # family's explicit-flag rule and the declines. CPU-only, like stoptest.
 tunedtest: tunedtest.c tuned.h tuned.o
@@ -575,14 +581,14 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 -include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d) fbgen_gpu.d
 
 clean:
-	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest tunedtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest wdtest tunedtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
+.PHONY: all clean check ckptcheck stopcheck wdcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
+check: all ckptcheck stopcheck wdcheck tunedcheck tunecheck mulcheck xfcheck cofcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
@@ -616,6 +622,18 @@ ckptcheck: ckpttest
 # whose regression is silent until an operator asks a real run to stop.
 stopcheck: stoptest
 	./stoptest
+
+# One case per process: W, WS and wd_multi are statics with no reset, and a
+# case that inherited wd_multi from the one before would pass for the wrong
+# reason. ~3 s each, no GPU, no job data.
+#
+# THE CONTROL IS `make wdcheck DEFS=-DWD_SLOTS=1`, which collapses every bind
+# onto slot 0 -- the single-counter watchdog the slots replace -- and must
+# FAIL on `mask`, with `solo` still passing to show a one-pipeline run is
+# unchanged.
+wdcheck: wdtest
+	@for c in solo mask idle helper; do ./wdtest $$c || exit 1; done
+	@echo "wdcheck: all four cases passed"
 
 # Saved tuning (tuned.h). A CPU gate: no card.
 tunedcheck: tunedtest

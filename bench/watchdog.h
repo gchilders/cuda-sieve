@@ -103,8 +103,9 @@ void wd_stop(void);
  * so a loop that revisits the same phase still shows the counter moving. */
 void wd_phase(const char *name);
 
-/* The phase last set, or NULL when disarmed: for a wait that labels itself
- * and then puts the caller's phase back (cofq_writer_wait). */
+/* The phase last set on the CALLING thread's slot, or NULL when disarmed or
+ * when the caller holds no slot: for a wait that labels itself and then puts
+ * the caller's phase back (cofq_writer_wait). */
 const char *wd_phase_now(void);
 
 /* Context that makes a phase name actionable. Neither counts as progress on
@@ -113,6 +114,26 @@ const char *wd_phase_now(void);
 void wd_q(unsigned long long q, unsigned long long rho,
           unsigned long long nqdone);
 void wd_slab(unsigned slab, unsigned nslab);
+
+/* ONE HEARTBEAT PER SIEVING THREAD, because a single counter cannot tell
+ * "making progress" from "one of them is making progress". Slot 0 is the
+ * thread that called wd_start; --instances N gives each pipeline thread its
+ * own (wd_bind(k + 1)), and the watchdog checks every ACTIVE slot, so one
+ * instance's progress cannot mask another instance's stall -- which is
+ * exactly what a shared counter would do, and silently.
+ *
+ * A thread that is legitimately idle -- a finished instance, the main thread
+ * parked in a join, an instance paused by a BOINC suspend -- marks its slot
+ * inactive with wd_active(0) rather than reading as stalled; reactivating it
+ * starts a fresh clock rather than charging the idle time to the next phase.
+ *
+ * A HELPER THREAD THAT CALLS CODE WITH HEARTBEATS IN IT BINDS -1: no slot, so
+ * its phases neither relabel a sieve thread's slot nor count as progress for
+ * it. Both halves matter and the second is the one that bites -- a helper
+ * looping in its own wait would keep the counter moving while the thread the
+ * watchdog exists to watch is wedged. */
+void wd_bind(int slot);
+void wd_active(int on);
 
 #ifdef __cplusplus
 }
