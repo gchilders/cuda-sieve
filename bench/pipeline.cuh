@@ -60,6 +60,15 @@ static volatile sig_atomic_t g_pipe_stop = 0;
  * it, because it is a request to retry rather than a band outcome. */
 #define PIPE_RC_NOVRAM (-2)
 
+#ifdef PIPE_NOVRAM_FORCE
+/* TEST ONLY. File scope on purpose: run_pipeline_impl is a template on
+ * SLABBED, so a static inside it is ONE COUNTER PER INSTANTIATION -- the
+ * up-sized plan is unslabbed and the retry at the default plan is slabbed,
+ * so a function-local flag fires the fault twice and the retry "fails"
+ * against a correct product. */
+static int g_pipe_novram_forced = 0;
+#endif
+
 /* Called from signal context on POSIX and from the console-control thread on
  * Windows, so it touches nothing but the flag. The ++ is not atomic against
  * the sieve thread on Windows, which makes the second-request escape hatch
@@ -3210,6 +3219,22 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                need / 1073741824.0, freeB / 1073741824.0);
         runlog_note("bucket", "%u regions, %s, %.2f GB", nregion_alloc,
                     capdesc, need / 1073741824.0);
+#ifdef PIPE_NOVRAM_FORCE
+        /* TEST ONLY (undefined in every shipping build, and DEFS marks a
+         * build that sets it as a pricing build). Fail the FIRST band's
+         * bucket array so run_pipeline's fallback to the default plan runs:
+         * a recovery path that has never executed is not a recovery path,
+         * and this one cannot be provoked on demand -- it needs another
+         * process to take the memory between the check and the malloc. */
+        {
+            if (!g_pipe_novram_forced++) {
+                fprintf(stderr, "  TEST BUILD: forcing PIPE_RC_NOVRAM on the"
+                        " first bucket array\n");
+                rc = PIPE_RC_NOVRAM;
+                goto done;
+            }
+        }
+#endif
         /* PIPE_RC_NOVRAM, not -1: when run_pipeline sized the slab up from
          * free VRAM, another process may have taken that memory since (two
          * tasks starting on one GPU), and the band can still run at the
