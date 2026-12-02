@@ -4,6 +4,9 @@
 #include "td.cuh"
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "vram_model.h"
 
 static int check_plan(void)
 {
@@ -521,12 +524,236 @@ static int check_bklay(void)
     return 0;
 }
 
+/* ---- the free-VRAM slab chooser (vram_model.h) --------------------------
+ *
+ * Its errors are invisible on a card: too high a model leaves memory unused,
+ * too low a one spends the memory --q-pipeline, --resieve-scan and
+ * --fill-ahead are granted from, and those three turn themselves OFF rather
+ * than failing. Nothing in a band's output says that happened. So the whole
+ * decision is host-testable on purpose, and this is where it is tested. */
+
+/* A synthetic bucketed factor base: n distinct ascending odd moduli from
+ * `p0`. The model only sums 1/p and counts entries below a bound, and
+ * fb_validate's contract is that the array ascends -- primality is not part
+ * of what is under test here, so these are not primes. */
+static fb_t *mkfb(uint32_t n, uint32_t p0)
+{
+    fb_t *fb = (fb_t *)calloc(1, sizeof *fb);
+    if (!fb) return NULL;
+    fb->primes = (uint32_t *)malloc((size_t)n * 4);
+    if (!fb->primes) { free(fb); return NULL; }
+    for (uint32_t i = 0; i < n; i++) fb->primes[i] = (p0 | 1u) + 2u * i;
+    fb->n = n;
+    return fb;
+}
+
+static void cfg_i16(bench_cfg_t *c)
+{
+    memset(c, 0, sizeof *c);
+    c->logI = 16; c->J = 32768; c->log_region = 14;
+    c->fill_gate = 1; c->fill_gate_shift = 3;
+    c->row_cap = 1; c->sieve_skip = 2;
+}
+
+#define VM(c, j, sl) pipe_vram_model(fb1, fbs, fb0, fbs, (c), (j), (sl))
+
+static int check_vram_model(void)
+{
+    bench_cfg_t c;
+    fb_t *fb1 = mkfb(200000u, 1000u), *fb0 = mkfb(200000u, 1000u);
+    fb_t *fbs = mkfb(2000u, 11u);
+    const uint32_t pmax = fbs->primes[fbs->n - 1];
+    slab_plan_t base;
+    int rc = -1;
+    if (!fb1 || !fb0 || !fbs) goto done;
+    cfg_i16(&c);
+
+    /* 1. The bucket term IS the allocation, not an estimate of it: the same
+     *    three lines pipeline.cuh runs, against pipe_bucket_bytes. A model
+     *    that merely approximates --row-cap's layout would pass every other
+     *    check here and still mis-rank two candidates. */
+    for (uint32_t jmax = 1024; jmax <= 32768u; jmax *= 2) {
+        const uint64_t X = ((uint64_t)1 << c.logI) * jmax;
+        const uint64_t nregion = X >> c.log_region;
+        const uint64_t e1 = pipe_est_records(fb1, (uint32_t)X);
+        const uint64_t e0 = pipe_est_records(fb0, (uint32_t)X);
+        const uint64_t est = e1 > e0 ? e1 : e0;
+        const uint32_t cap = (uint32_t)(est / nregion) + BKLAY_MARGIN;
+        const bklay_t lay = bklay_make(cap, c.row_cap, c.sieve_skip, c.logI,
+                                       c.log_region);
+        const size_t want = bklay_fits(lay, (uint32_t)nregion)
+                          ? (size_t)bklay_slots_max(lay, (uint32_t)nregion) * 4
+                          : 0;
+        if (pipe_bucket_bytes(fb1, fb0, &c, jmax) != want) {
+            fprintf(stderr, "slabtest: bucket bytes at jmax %u\n", jmax);
+            goto done;
+        }
+    }
+
+    /* 2. Monotone in the slab size. "The largest that fits" is only a sound
+     *    rule if a bigger slab never models smaller. */
+    {
+        size_t prev = 0;
+        for (uint32_t jmax = 1024; jmax <= 32768u; jmax *= 2) {
+            const size_t m = VM(&c, jmax, 1);
+            if (m <= prev) {
+                fprintf(stderr, "slabtest: model not monotone at jmax %u\n", jmax);
+                goto done;
+            }
+            prev = m;
+        }
+    }
+
+    /* 3. EVERY optional array that is granted from free VRAM is counted, and
+     *    each by at least a bucket array. This is the finding the model
+     *    exists for: uncounted, the chooser spends their memory and they
+     *    silently do not run. A term dropped in a later edit fails here. */
+    {
+        const size_t bucket = pipe_bucket_bytes(fb1, fb0, &c, 8192u);
+        const size_t basem = VM(&c, 8192u, 1);
+        bench_cfg_t d;
+        struct { const char *what; int rs, fc, qp, sfa; } v[] = {
+            { "--resieve-scan",   1, 0, 0, 0 },
+            { "--fill-concurrent",0, 1, 0, 0 },
+            { "--slab-fill-ahead",0, 0, 1, 1 },
+        };
+        for (unsigned i = 0; i < sizeof v / sizeof *v; i++) {
+            size_t m;
+            d = c;
+            d.resieve_scan = v[i].rs; d.fill_concurrent = v[i].fc;
+            d.q_pipeline = v[i].qp;   d.slab_fill_ahead = v[i].sfa;
+            m = pipe_vram_model(fb1, fbs, fb0, fbs, &d, 8192u, 1);
+            if (m < basem + bucket) {
+                fprintf(stderr, "slabtest: %s adds %.2f GB, under one bucket"
+                        " array (%.2f GB) -- the chooser would spend it\n",
+                        v[i].what, (double)(m - basem) / 1073741824.0,
+                        (double)bucket / 1073741824.0);
+                goto done;
+            }
+        }
+    }
+
+    /* 4. The choice itself, and WHY A CANDIDATE IS REJECTED MATTERS. With no
+     *    memory the default is kept. With a terabyte free this job still
+     *    cannot take the 4x target: at logI 16 one slab is 2^31 positions and
+     *    131072 regions of ~56K records is past bklay_base's 32-bit slot
+     *    addressing, which pipeline.cuh refuses outright. The chooser must
+     *    decline it for that reason and settle on 2x -- a model that returned
+     *    a size for an unrepresentable geometry would hand run_pipeline a
+     *    plan its own allocator rejects. */
+    if (slab_make_plan(c.logI, c.log_region, c.J, pmax, 0u, &base)) {
+        fprintf(stderr, "slabtest: no base plan\n");
+        goto done;
+    }
+    {
+        pipe_slab_choice_t ch;
+        const size_t huge = (size_t)1 << 40;
+        slab_plan_t P4;
+        if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base,
+                             (size_t)1 << 20, huge, &ch) ||
+            ch.plan.jmax != base.jmax || ch.regions != SLAB_PERF_REGIONS) {
+            fprintf(stderr, "slabtest: chooser up-sized with no free VRAM\n");
+            goto done;
+        }
+        if (!slab_make_plan_r(c.logI, c.log_region, c.J, pmax, 0u,
+                              SLAB_PERF_REGIONS << 2, &P4) &&
+            VM(&c, P4.jmax, P4.enabled) != (size_t)-1) {
+            fprintf(stderr, "slabtest: the 4x plan models a size, but %u"
+                    " regions of this job do not fit 32-bit slots\n",
+                    (unsigned)(((uint64_t)1 << c.logI) * P4.jmax
+                               >> c.log_region));
+            goto done;
+        }
+        if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, huge, huge,
+                              &ch)) {
+            fprintf(stderr, "slabtest: chooser kept the default with 1 TB free\n");
+            goto done;
+        }
+        if (ch.regions != (SLAB_PERF_REGIONS << 1) ||
+            ch.plan.jmax <= base.jmax || ch.model < ch.model_default) {
+            fprintf(stderr, "slabtest: chooser picked %u regions, %u rows/slab\n",
+                    ch.regions, ch.plan.jmax);
+            goto done;
+        }
+        {   /* the winner is the plan builder's own answer at that target */
+            slab_plan_t P;
+            if (slab_make_plan_r(c.logI, c.log_region, c.J, pmax, 0u,
+                                 ch.regions, &P) ||
+                P.jmax != ch.plan.jmax || P.nslab != ch.plan.nslab) {
+                fprintf(stderr, "slabtest: chosen plan is not slab_make_plan_r's\n");
+                goto done;
+            }
+        }
+        /* One byte under its own model and it must fall back, not round. */
+        {
+            pipe_slab_choice_t c2;
+            if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base,
+                                 ch.model - 1, (size_t)1 << 31, &c2) ||
+                c2.regions != SLAB_PERF_REGIONS) {
+                fprintf(stderr, "slabtest: chooser took %u regions below its"
+                        " own modelled size\n", c2.regions);
+                goto done;
+            }
+        }
+    }
+
+    /* 4b. The 4x rung is reachable, on a job whose records fit it. Without
+     *     this the loop could be stuck at 2x and every check above would
+     *     still pass. A sparser base (same count, larger moduli) is what
+     *     brings 131072 regions inside 32-bit addressing. */
+    {
+        fb_t *g1 = mkfb(200000u, 100001u), *g0 = mkfb(200000u, 100001u);
+        pipe_slab_choice_t ch;
+        int bad = 1;
+        if (g1 && g0) {
+            if (pipe_slab_choose(g1, fbs, g0, fbs, &c, pmax, &base,
+                                 (size_t)1 << 40, (size_t)1 << 40, &ch) &&
+                ch.regions == (SLAB_PERF_REGIONS << 2) && ch.plan.nslab == 1u)
+                bad = 0;
+            else
+                fprintf(stderr, "slabtest: the 4x rung is unreachable"
+                        " (picked %u regions, %u slabs)\n",
+                        ch.regions, ch.plan.nslab);
+        }
+        if (g1) { free(g1->primes); free(g1); }
+        if (g0) { free(g0->primes); free(g0); }
+        if (bad) goto done;
+    }
+
+    /* 5. --slab-fixed's policy is the untouched one: the parameterised plan
+     *    builder at the shipped target must equal the plain one, at every
+     *    geometry check_plan covers. */
+    for (int logI = 14; logI <= 17; logI++)
+        for (int lreg = 12; lreg <= 15; lreg++)
+            for (uint32_t J = 1024; J <= 262144u; J *= 2) {
+                slab_plan_t A, B;
+                const int ra = slab_make_plan(logI, lreg, J, pmax, 0u, &A);
+                const int rb = slab_make_plan_r(logI, lreg, J, pmax, 0u,
+                                                SLAB_PERF_REGIONS, &B);
+                if (ra != rb || (!ra && (A.jmax != B.jmax ||
+                                         A.nslab != B.nslab ||
+                                         A.enabled != B.enabled))) {
+                    fprintf(stderr, "slabtest: parameterised plan differs at"
+                            " logI %d region %d J %u\n", logI, lreg, J);
+                    goto done;
+                }
+            }
+    rc = 0;
+done:
+    if (fb1) { free(fb1->primes); free(fb1); }
+    if (fb0) { free(fb0->primes); free(fb0); }
+    if (fbs) { free(fbs->primes); free(fbs); }
+    return rc;
+}
+#undef VM
+
 int main(void)
 {
     if (check_plan() || check_bkthresh_integration() || check_phase() ||
         check_magic() || check_ss_tail() || check_walk_continuation() ||
-        check_bklay()) return 1;
+        check_bklay() || check_vram_model()) return 1;
     printf("slabtest: plan, bkthresh wiring, phase, reciprocal, small-sieve tail,"
-           " continued-walk and row-class bucket layout gates OK\n");
+           " continued-walk, row-class bucket layout and free-VRAM slab gates"
+           " OK\n");
     return 0;
 }
