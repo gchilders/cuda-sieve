@@ -656,8 +656,10 @@ typedef struct {
     /* --fill-rows N: bucketed moduli q < N*I are filled row by row in bands
      * (k_fill_rows) instead of one thread walking all xmax/q of their hits,
      * which is what sets k_fill_atomic's tail (finding 105 follow-up).
-     * Output-identical by construction. 0 = off; default 4 at logI <= 15
-     * (bench_main resolves -1). --fill-row-bands sets the bands per slab;
+     * Output-identical by construction. 0 = off; default 4 at logI <= 15, and
+     * at logI 16 the card's call (FILL_ROWS_I16_MIN_SMS: bench_main resolves
+     * -1 to FILL_ROWS_CARD, and that to 4 or 0 once the device is known).
+     * --fill-row-bands sets the bands per slab;
      * 0 = one per FILL_ROW_RUN rows. */
     int      fill_rows;
     int      fill_row_bands;
@@ -1123,6 +1125,33 @@ static inline int fill_blocks_auto(const bench_cfg_t *cfg)
 #define ROWRT_NONE           0xFFFFFFFFu
 /* --resieve-rows is on by default at logI <= this (finding 107). */
 #define RESIEVE_ROWS_LOGI_MAX   13
+/* --fill-rows at logI 16 is the CARD's call and not logI's, so bench_main
+ * parks cfg.fill_rows at FILL_ROWS_CARD through the argument defaults and
+ * settles it at the device query, where the card is first known.
+ *
+ * The tail the row tier removes is one thread's walk of xmax/I dependent
+ * steps -- the same time on any card -- while the bulk of the fill finishes
+ * sooner the more SMs there are. So the tier pays at logI 16 on a wide card
+ * and not on a narrow one: measured neutral to +1-3% fill on a 48-SM RTX 5070
+ * (c194, finding 107) and -15% fill, -8.7% band on a 128-SM RTX 4090
+ * (2,1147+, 420 q, byte-identical; 2 / 4 / 8 / 16 rows measured 142.2 / 139.5
+ * / 140.5 / 143.2 ms/q). 64 is a GUESS between the two measured cards, to be
+ * moved when one in between is timed.
+ *
+ * An SM count rather than a tuned_card_defaults row, which is where this
+ * build's other card-dependent defaults live: the two measured cards differ
+ * in architecture AND in width, and the mechanism above is the width one.
+ * Keying it on compute capability would record the measurement as a fact
+ * about sm_89 against sm_120, which it is not.
+ *
+ * Overridable, like the tree's other measured-not-derived constants: a
+ * threshold whose own comment calls it a guess has to be movable from a -D
+ * for the sweep that moves it, and a bare #define would silently WIN against
+ * that -D rather than being overridden by it. */
+#ifndef FILL_ROWS_I16_MIN_SMS
+#define FILL_ROWS_I16_MIN_SMS   64
+#endif
+#define FILL_ROWS_CARD          (-2)
 #define BENCH_STR_(x) #x
 #define BENCH_STR(x)  BENCH_STR_(x)
 /* Concurrency test only (item 1). Each workspace is a full bucket array, so
