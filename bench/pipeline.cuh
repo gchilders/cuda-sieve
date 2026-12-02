@@ -7108,11 +7108,13 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
      * with a model is a mistake this tree has made once already -- the HIP
      * fork's calibration chose a slab size on the real device and the
      * chooser, gated only on --slab-j, overrode it on every calibrated run.
-     * --slab-j still wins everywhere, and --slab-fixed restores the old
-     * policy outright. */
+     * --slab-j still wins everywhere, and this whole block is OFF unless
+     * --slab-vram asks for it: measured, the up-size costs 37% of wall on a
+     * V100 and 56% on an A10 with identical relations, against the gain it
+     * was built on on an RTX 4090. See bench.h's slab_vram comment. */
     const slab_plan_t base_plan = plan;
     uint32_t perf_regions = SLAB_PERF_REGIONS;
-    if (!cfg->slab_j && !cfg->slab_fixed && cfg->tuned_nslab <= 0) {
+    if (pipe_slab_vram_enabled(cfg)) {
         size_t freeB = 0, totalB = 0;
         if (cudaMemGetInfo(&freeB, &totalB) == cudaSuccess) {
             pipe_slab_choice_t ch;
@@ -7197,8 +7199,9 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
      * then did not allocate -- typically another task took the memory after
      * the check, or (WSL2) the free figure was optimistic. Run the band at
      * the default plan rather than refuse it, which is what every build
-     * before the target became VRAM-driven did. Not under --slab-j or
-     * --slab-fixed: there the plan is the operator's, and silently running a
+     * before the target became VRAM-driven did. Reachable only under
+     * --slab-vram, since perf_regions moves nowhere else; not under
+     * --slab-j, where the plan is the operator's and silently running a
      * different one would be worse than failing. */
     if (rc == PIPE_RC_NOVRAM && perf_regions != SLAB_PERF_REGIONS) {
         printf("  slab size from VRAM: the up-sized plan no longer fits;"

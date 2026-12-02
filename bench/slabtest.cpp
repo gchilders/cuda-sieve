@@ -720,7 +720,40 @@ static int check_vram_model(void)
         if (bad) goto done;
     }
 
-    /* 5. --slab-fixed's policy is the untouched one: the parameterised plan
+    /* 4c. THE CHOOSER IS OFF UNLESS ASKED. The call site is in pipeline.cuh
+     *     and needs a GPU to reach, so the policy lives in a predicate that
+     *     does not -- a default that flips back silently is the regression
+     *     this gate exists to catch, and it would otherwise be invisible
+     *     until someone timed a band on the wrong card. */
+    {
+        bench_cfg_t g = c;
+        g.slab_vram = 0; g.slab_j = 0; g.tuned_nslab = 0;
+        if (pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: the VRAM slab chooser is ON by"
+                    " default; it must need --slab-vram\n");
+            goto done;
+        }
+        g.slab_vram = 1;
+        if (!pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: --slab-vram does not enable the"
+                    " chooser\n");
+            goto done;
+        }
+        g.slab_j = 4096;                      /* the operator's own plan */
+        if (pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: --slab-j did not suppress the"
+                    " chooser\n");
+            goto done;
+        }
+        g.slab_j = 0; g.tuned_nslab = 4;      /* a measurement of this job */
+        if (pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: a tuned entry did not suppress the"
+                    " chooser\n");
+            goto done;
+        }
+    }
+
+    /* 5. the default policy is the untouched one: the parameterised plan
      *    builder at the shipped target must equal the plain one, at every
      *    geometry check_plan covers. */
     for (int logI = 14; logI <= 17; logI++)
