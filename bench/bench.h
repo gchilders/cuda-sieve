@@ -611,6 +611,10 @@ typedef struct {
     int      logI;          /* 15 for I15e */
     uint32_t J;             /* 16384 for I15e */
     uint32_t slab_j;        /* 0 = auto; otherwise force rows/slab (pipeline) */
+    /* --slab-fixed: keep SLAB_PERF_REGIONS as the auto target instead of
+     * letting run_pipeline raise it to what free VRAM allows (vram_model.h).
+     * A/B knob and an escape hatch, not a tuning default. */
+    int      slab_fixed;
     int      log_region;    /* bucket region = 2^log_region positions */
     int      record_bytes;  /* 2, 4 or 8 */
     int      fill_mode;     /* see FILL_* below */

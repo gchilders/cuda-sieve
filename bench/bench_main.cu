@@ -139,6 +139,11 @@ static void usage(void)
 "                   trigger 2^30, at --region 12 they are 2^27 and 2^28. An\n"
 "                   area below TWICE the target is not split for performance\n"
 "                   alone (deliberate hysteresis)\n"
+"  --slab-fixed     pipeline: keep the compiled-in auto slab target instead of\n"
+"                   raising it to the largest that free VRAM allows. Fewer,\n"
+"                   bigger slabs re-walk the factor base fewer times; the\n"
+"                   default spends memory on that where there is memory to\n"
+"                   spend. --slab-j overrides both. Same relations\n"
 "  --qspan          pipeline: report each q's GPU-timeline span, which\n"
 "                   splits `unaccounted` into host-with-no-GPU-work-in-\n"
 "                   flight and idle between stages (STATUS item 19)\n"
@@ -1359,7 +1364,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * level lost by 2.7x (RESULTS.md finding 1) and 2^15 regions lost to 2^14
      * (finding 8); leaving those as defaults meant the commands in RESULTS
      * reproduced a path nobody would ship. */
-    cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.log_region = 14;
+    cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.slab_fixed = 0;
+    cfg.log_region = 14;
     cfg.record_bytes = 4; cfg.fill_mode = FILL_ATOMIC; cfg.fill_streams = 0;
     /* Every field gets its default HERE; the zero-init above is only a floor.
      * This one was omitted when the flag landed, and before the zero-init that
@@ -1493,6 +1499,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             if (parse_u32_range_arg("--slab-j", argv[++i], 0u, UINT32_MAX,
                                     &cfg.slab_j)) return 1;
         }
+        else if (!strcmp(argv[i], "--slab-fixed")) { cfg.slab_fixed = 1; }
         else if (!strcmp(argv[i], "--region") && i + 1 < argc) cfg.log_region = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bkthresh") && i + 1 < argc) {
             /* Floor (>= I) is checked once logI is final, below. The ceiling
@@ -2956,7 +2963,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * still freeze forever. --watchdog itself is NOT here; its
              * reporting works in any mode. */
             "--watchdog-kill",
-            "--slab-j", "--qspan", "--fill-concurrent",
+            "--slab-j", "--slab-fixed", "--qspan", "--fill-concurrent",
             "--fill-rows", "--fill-row-bands", "--fill-gate", "--resieve-rows",
             "--fill-merge", "--no-fill-merge", "--fill-merge-cut",
             "--fill-skip57", "--no-fill-skip57",

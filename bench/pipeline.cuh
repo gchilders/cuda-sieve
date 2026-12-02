@@ -22,6 +22,7 @@
 #include <thread>       /* --cof-async's flush thread */
 #include <atomic>
 #include <utility>      /* std::swap, for cofq_swap_buffers */
+#include "vram_model.h"  /* pipe_est_records, and the free-VRAM slab chooser */
 #include "ckpt.h"
 #include "runlog.h"
 #include "watchdog.h"
@@ -50,6 +51,14 @@
  * older, resume point. _exit is used because it is async-signal-safe and
  * flushing stdio from a handler is not. */
 static volatile sig_atomic_t g_pipe_stop = 0;
+
+/* run_pipeline_impl -> run_pipeline only: the bucket array did not fit or
+ * could not be allocated, before anything was opened or consumed. Negative,
+ * so every `rc < 0` test treats it as the failure it is; run_pipeline retries
+ * an up-sized slab plan once at the default and maps it to PIPE_RC_FAIL. It
+ * is deliberately NOT in bench.h's enum: nothing outside this file may see
+ * it, because it is a request to retry rather than a band outcome. */
+#define PIPE_RC_NOVRAM (-2)
 
 /* Called from signal context on POSIX and from the console-control thread on
  * Windows, so it touches nothing but the flag. The ++ is not atomic against
@@ -373,13 +382,10 @@ static int pipe_fb_bounds_ok(const fb_t *fb, uint32_t lo, uint32_t hi,
     return 1;
 }
 
-/* Records the fill will produce, for sizing the bucket array. */
-static uint64_t pipe_est_records(const fb_t *fb, uint32_t xmax)
-{
-    double acc = 0;
-    for (uint32_t i = 0; i < fb->n; i++) acc += (double)xmax / fb->primes[i];
-    return (uint64_t)(acc * 1.15) + 4096;
-}
+/* pipe_est_records, which sizes the bucket array here, lives in vram_model.h
+ * with the free-VRAM slab chooser that has to predict this same array at
+ * other slab sizes. One definition, so the prediction cannot drift from the
+ * allocation. */
 
 /* One progress estimator shared by the terminal reporter and BOINC.  Its
  * priority matches the user-visible progress line: a relation target is the
@@ -3204,12 +3210,26 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                need / 1073741824.0, freeB / 1073741824.0);
         runlog_note("bucket", "%u regions, %s, %.2f GB", nregion_alloc,
                     capdesc, need / 1073741824.0);
+        /* PIPE_RC_NOVRAM, not -1: when run_pipeline sized the slab up from
+         * free VRAM, another process may have taken that memory since (two
+         * tasks starting on one GPU), and the band can still run at the
+         * default slab. Nothing is opened or consumed before this point. */
         if (need + PIPE_VRAM_MARGIN > freeB) {
             fprintf(stderr, "  pipeline: bucket array does not fit\n");
-            rc = -1;
+            rc = PIPE_RC_NOVRAM;
             goto done;
         }
-        PIPE_CK(cudaMalloc(&d_bucket, need));
+        {
+            const cudaError_t me = cudaMalloc(&d_bucket, need);
+            if (me == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();        /* not sticky; clear it */
+                fprintf(stderr, "  pipeline: bucket array allocation of"
+                        " %.2f GB failed\n", need / 1073741824.0);
+                rc = PIPE_RC_NOVRAM;
+                goto done;
+            }
+            PIPE_CK(me);
+        }
     }
     /* The OTHER capacity a job can undersize, reported beside the bucket array
      * because the two are the pair the per-slab soft skips fire on and the pair
@@ -7050,6 +7070,52 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                 cfg->logI, cfg->J, pmax, cfg->slab_j);
         return -1;
     }
+    /* ---- the slab target from free VRAM --------------------------------- *
+     *
+     * The default target is a constant; a bigger slab re-walks the factor
+     * base fewer times and costs memory. vram_model.h holds the arithmetic
+     * and the argument for erring high. Here we only choose: the largest of
+     * 4x, 2x the default whose modelled footprint fits free memory with
+     * headroom, else the default exactly as before.
+     *
+     * NOT when a tuned entry was applied. tune.sh measured this job's
+     * settings on a plan of a particular shape, and replacing a measurement
+     * with a model is a mistake this tree has made once already -- the HIP
+     * fork's calibration chose a slab size on the real device and the
+     * chooser, gated only on --slab-j, overrode it on every calibrated run.
+     * --slab-j still wins everywhere, and --slab-fixed restores the old
+     * policy outright. */
+    const slab_plan_t base_plan = plan;
+    uint32_t perf_regions = SLAB_PERF_REGIONS;
+    if (!cfg->slab_j && !cfg->slab_fixed && cfg->tuned_nslab <= 0) {
+        size_t freeB = 0, totalB = 0;
+        if (cudaMemGetInfo(&freeB, &totalB) == cudaSuccess) {
+            pipe_slab_choice_t ch;
+            if (pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax, &plan,
+                                 freeB, totalB, &ch)) {
+                printf("  slab size from VRAM: %.2f GB free, modelled %.2f GB"
+                       " at %u rows/slab (%.2f GB at the default %u); using"
+                       " %u bucket regions/slab\n",
+                       freeB / 1073741824.0, ch.model / 1073741824.0,
+                       ch.plan.jmax, ch.model_default / 1073741824.0,
+                       plan.jmax, ch.regions);
+                runlog_note("slab-vram", "%u rows/slab, modelled %.2f GB of"
+                            " %.2f GB free", ch.plan.jmax,
+                            ch.model / 1073741824.0, freeB / 1073741824.0);
+                plan = ch.plan;
+                perf_regions = ch.regions;
+            } else {
+                printf("  slab size from VRAM: %.2f GB free, modelled %.2f GB"
+                       " at the default %u rows/slab; keeping it\n",
+                       freeB / 1073741824.0, ch.model_default / 1073741824.0,
+                       plan.jmax);
+                runlog_note("slab-vram", "default %u rows/slab, modelled"
+                            " %.2f GB of %.2f GB free", plan.jmax,
+                            ch.model_default / 1073741824.0,
+                            freeB / 1073741824.0);
+            }
+        }
+    }
     /* Saved tuning's slab check, here because this is the first point the
      * real plan exists (it depends on the largest small-factor-base prime),
      * and against the plan the run executes with, so the two cannot
@@ -7075,24 +7141,48 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         printf("  recording pass: SCALAR (one thread per candidate,"
                " --td-record-scalar) -- the pre-finding-77 path, for A/B only\n");
 
-    if (plan.enabled) {
-        const uint32_t perf_jmax = slab_perf_jmax(cfg->logI, cfg->log_region,
-                                                  cfg->J);
-        if (!cfg->slab_j && perf_jmax != 0xffffffffu)
-            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
-                   " (auto target %u bucket regions at --region %d;"
-                   " safety bounds may reduce it further)\n",
-                   plan.nslab, plan.nslab == 1 ? "" : "s", plan.jmax,
-                   (unsigned)SLAB_PERF_REGIONS, cfg->log_region);
-        else
-            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
-                   " (<=2^31 local-position safety bound)\n",
-                   plan.nslab, plan.nslab == 1 ? "" : "s", plan.jmax);
-        return run_pipeline_impl<true>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                       POLY, cfg, &plan);
+    /* One band at whichever instantiation the plan needs, with the slabbing
+     * line for the plan that actually runs -- the retry below prints its own,
+     * because a band reporting a plan it did not use is how a sweep log loses
+     * its meaning. */
+    auto go = [&](const slab_plan_t &P, uint32_t regions) -> int {
+        if (P.enabled) {
+            const uint32_t perf_jmax = slab_perf_jmax_r(cfg->logI,
+                                                        cfg->log_region,
+                                                        cfg->J, regions);
+            if (!cfg->slab_j && perf_jmax != 0xffffffffu)
+                printf("  j-slabbing: %u slab%s, up to %u rows/slab"
+                       " (auto target %u bucket regions at --region %d;"
+                       " safety bounds may reduce it further)\n",
+                       P.nslab, P.nslab == 1 ? "" : "s", P.jmax,
+                       (unsigned)regions, cfg->log_region);
+            else
+                printf("  j-slabbing: %u slab%s, up to %u rows/slab"
+                       " (<=2^31 local-position safety bound)\n",
+                       P.nslab, P.nslab == 1 ? "" : "s", P.jmax);
+            return run_pipeline_impl<true>(fb1, fbs1, fb0, fbs0, qlist, nq,
+                                           qgen, POLY, cfg, &P);
+        }
+        return run_pipeline_impl<false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
+                                        POLY, cfg, &P);
+    };
+
+    int rc = go(plan, perf_regions);
+    /* The up-sized plan fitted the model and the driver's free figure, and
+     * then did not allocate -- typically another task took the memory after
+     * the check, or (WSL2) the free figure was optimistic. Run the band at
+     * the default plan rather than refuse it, which is what every build
+     * before the target became VRAM-driven did. Not under --slab-j or
+     * --slab-fixed: there the plan is the operator's, and silently running a
+     * different one would be worse than failing. */
+    if (rc == PIPE_RC_NOVRAM && perf_regions != SLAB_PERF_REGIONS) {
+        printf("  slab size from VRAM: the up-sized plan no longer fits;"
+               " retrying at the default %u rows/slab\n", base_plan.jmax);
+        runlog_note("slab-vram", "up-sized plan did not allocate; retried at"
+                    " the default %u rows/slab", base_plan.jmax);
+        rc = go(base_plan, SLAB_PERF_REGIONS);
     }
-    return run_pipeline_impl<false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                    POLY, cfg, &plan);
+    return rc == PIPE_RC_NOVRAM ? PIPE_RC_FAIL : rc;
 }
 
 #endif  /* CUDA_SIEVE_PIPELINE_CUH */
