@@ -5855,14 +5855,33 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         CUDA_CHECKED(cudaGetLastError())) { rc = -1; break; }
                 }
                 Q.n += nacc_s;
-                /* --cof-async: a flush that has finished (and checkpointed
-                 * itself) is joined HERE rather than at the next queue-full,
-                 * so --target-rels and the progress line see its relations a
-                 * whole flush interval sooner. The join cannot wait: the
-                 * thread has already returned. */
-                if (A.busy && A.fin->load(std::memory_order_acquire))
-                    if (cofa_wait(&A, &Q)) { rc = -1; break; }
             }
+            /* --cof-async: a flush that has finished (and checkpointed
+             * itself) is joined HERE rather than at the next queue-full, so
+             * --target-rels and the progress line see its relations a whole
+             * flush interval sooner. The join cannot wait: the thread has
+             * already returned.
+             *
+             * OUTSIDE the two enqueue arms above, and that placement is the
+             * whole of it. Inside the host arm -- where it lived until the
+             * --q-pipeline merge -- it is reachable only when spec_enqueue
+             * has refused, and spec_enqueue refuses only when the queue is
+             * too full to hold the slab's bound. So it ran just 95 times in
+             * a 1,627-q band, all of them clustered in the ~47 q before the
+             * NEXT hand-over: a join meant to recover a whole flush interval
+             * recovered the last 8% of one, and --target-rels overshot by
+             * 512 q with Q.nrel a faithful reading of the band one flush
+             * ago. Measured: 1,627 q -> 1,122, the file a byte prefix of
+             * what the unhoisted build wrote, and --q-pipeline no longer
+             * changing where the band stops.
+             *
+             * It still cannot block: cofa_wait returns at once unless the
+             * thread has signalled, and it touches Q's scalar statistics
+             * only -- never the device buffers a speculative enqueue has
+             * already written at Q.n. */
+            if (cfg->cofactor && A.busy &&
+                A.fin->load(std::memory_order_acquire))
+                if (cofa_wait(&A, &Q)) { rc = -1; break; }
             /* Single-queued, nothing is owed here: pipe_td_perq leaves the
              * record wait owed only when this slab has candidates and they
              * are cofactored inline rather than written out (want_host ==
@@ -6194,11 +6213,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         /* --target-rels: stop once enough relations exist. Under inline
          * cofactorisation the only running total the host has without a per-q
          * readback is Q.nrel, which advances at FLUSH boundaries -- so this
-         * overshoots by at most one flush (~256 q here, well under 1% of any
-         * useful target). Sieving upward until satisfied is what you actually
-         * want when the question is "enough for the matrix", since the yield
-         * per q falls as q grows and guessing the range wastes either time or
-         * relations. */
+         * overshoots by at most one flush (~256 q here; under --cof-async
+         * Q.nrel also lags by the flush still in flight, which is why the
+         * join above has to be reachable from BOTH enqueue arms), well under
+         * 1% of any useful target. Sieving upward until satisfied is what
+         * you actually want when the question is "enough for the matrix",
+         * since the yield per q falls as q grows and guessing the range
+         * wastes either time or relations. */
         if (cfg->target_rels) {
             /* base_rel is what earlier sessions already wrote. Counting only
              * this session's would make a resumed run sieve the whole target
