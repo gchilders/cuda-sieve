@@ -197,7 +197,18 @@ typedef struct {
     uint32_t    regions;        /* its target; SLAB_PERF_REGIONS if kept   */
     size_t      model;          /* modelled bytes for `plan`               */
     size_t      model_default;  /* modelled bytes for the default plan     */
+    int         fits;           /* n footprints + headroom fit free memory */
 } pipe_slab_choice_t;
+
+/* What the chooser keeps free: the display, the model's own error, and
+ * whatever else the host is running. N instances need N footprints and share
+ * ONE headroom -- the margin is not a per-pipeline cost, so it does not
+ * multiply. */
+static inline size_t pipe_vram_headroom(size_t totalB)
+{
+    const size_t gib = (size_t)1 << 30;
+    return totalB / 10 > gib ? totalB / 10 : gib;
+}
 
 /* Whether the caller should consult free memory for the slab target at all.
  *
@@ -228,17 +239,22 @@ static inline int pipe_slab_vram_enabled(const bench_cfg_t *cfg)
 static inline int pipe_slab_choose(const fb_t *fb1, const fb_t *fbs1,
                                    const fb_t *fb0, const fb_t *fbs0,
                                    const bench_cfg_t *cfg, uint32_t pmax,
-                                   const slab_plan_t *base,
+                                   const slab_plan_t *base, int ninst,
                                    size_t freeB, size_t totalB,
                                    pipe_slab_choice_t *out)
 {
-    const size_t gib = (size_t)1 << 30;
-    const size_t headroom = totalB / 10 > gib ? totalB / 10 : gib;
+    const size_t headroom = pipe_vram_headroom(totalB);
+    const size_t n = (size_t)(ninst > 0 ? ninst : 1);
     out->plan = *base;
     out->regions = SLAB_PERF_REGIONS;
     out->model_default = pipe_vram_model(fb1, fbs1, fb0, fbs0, cfg,
                                          base->jmax, base->enabled);
     out->model = out->model_default;
+    /* The default is the fallback whether or not it fits: one pipeline ran it
+     * before any of this existed. `fits` only says whether it does, for
+     * --instances auto and for the warning at the call site. */
+    out->fits = out->model_default != (size_t)-1 &&
+                out->model_default * n + headroom <= freeB;
     for (int k = 2; k >= 1; k--) {
         slab_plan_t P2;
         size_t m;
@@ -248,10 +264,11 @@ static inline int pipe_slab_choose(const fb_t *fb1, const fb_t *fbs1,
             continue;
         if (P2.jmax <= base->jmax) continue;   /* a safety cap already binds */
         m = pipe_vram_model(fb1, fbs1, fb0, fbs0, cfg, P2.jmax, P2.enabled);
-        if (m == (size_t)-1 || m + headroom > freeB) continue;
+        if (m == (size_t)-1 || m * n + headroom > freeB) continue;
         out->plan = P2;
         out->regions = r;
         out->model = m;
+        out->fits = 1;
         return 1;
     }
     return 0;

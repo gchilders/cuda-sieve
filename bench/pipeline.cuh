@@ -19,7 +19,8 @@
 #define CUDA_SIEVE_PIPELINE_CUH
 
 #include "td.cuh"      /* ss_magic_build, SS_KSHIFT */
-#include <thread>       /* --cof-async's flush thread */
+#include <thread>       /* --cof-async's flush thread, --instances */
+#include <mutex>        /* --instances: the setup/report lock */
 #include <atomic>
 #include <utility>      /* std::swap, for cofq_swap_buffers */
 #include "vram_model.h"  /* pipe_est_records, and the free-VRAM slab chooser */
@@ -59,6 +60,71 @@ static volatile sig_atomic_t g_pipe_stop = 0;
  * is deliberately NOT in bench.h's enum: nothing outside this file may see
  * it, because it is a request to retry rather than a band outcome. */
 #define PIPE_RC_NOVRAM (-2)
+
+/* ---- --instances: what a pipeline thread knows about its siblings ------ *
+ *
+ * NULL on an ordinary run, so every hook below is a no-op there. Under
+ * --instances each pipeline thread points it at its own context: its index,
+ * and the state the instances share -- one lock that lets a single instance at
+ * a time run its setup or its end-of-band report (which also serialises their
+ * device allocations), and the per-instance progress the BOINC fraction is
+ * averaged from. */
+struct pipe_inst_shared_t {
+    std::mutex print;
+    std::mutex boinc;
+    int n;
+    double frac[PIPE_INSTANCES_MAX];
+    /* Under `print`: instances whose setup has not finished, and the modelled
+     * footprint each will need. The optional second bucket array and
+     * --q-pipeline's transform set reserve that much for them, so the first
+     * instance cannot take what a sibling needs to start at all. */
+    int setups_left;
+    size_t m_inst;
+};
+struct pipe_inst_ctx_t {
+    int k, n;
+    uint64_t qmin, qmax;
+    pipe_inst_shared_t *sh;
+};
+static thread_local pipe_inst_ctx_t *g_pinst = NULL;
+
+/* What an optional allocation must leave free for the siblings still to set
+ * up: 0 without --instances. Read during setup, under `print`. */
+static size_t pipe_inst_reserve()
+{
+    return g_pinst
+        ? (size_t)(g_pinst->sh->setups_left - 1) * g_pinst->sh->m_inst : 0;
+}
+
+/* Held across run_pipeline_impl's setup and its end-of-band report, released
+ * for the band itself. A no-op without --instances. */
+struct pipe_print_guard_t {
+    bool held = false;
+    void lock()
+    {
+        if (g_pinst && !held) { g_pinst->sh->print.lock(); held = true; }
+    }
+    void unlock()
+    {
+        if (held) { g_pinst->sh->print.unlock(); held = false; }
+    }
+    ~pipe_print_guard_t() { unlock(); }
+};
+
+#ifdef HAVE_BOINC
+/* One fraction for the work unit: under --instances the mean of the
+ * instances' own, each of which is the existing estimator over its share. */
+static void pipe_report_fraction(double f)
+{
+    if (!g_pinst) { bench_boinc_fraction_done(f); return; }
+    pipe_inst_shared_t *sh = g_pinst->sh;
+    std::lock_guard<std::mutex> g(sh->boinc);
+    double sum = 0.0;
+    sh->frac[g_pinst->k] = f;
+    for (int i = 0; i < sh->n; i++) sum += sh->frac[i];
+    bench_boinc_fraction_done(sum / sh->n);
+}
+#endif
 
 #ifdef PIPE_NOVRAM_FORCE
 /* TEST ONLY. File scope on purpose: run_pipeline_impl is a template on
@@ -2870,6 +2936,20 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                              const poly_t *POLY, const bench_cfg_t *cfg,
                              const slab_plan_t *slab_plan)
 {
+    /* First, ahead of every goto: see pipe_print_guard_t, and cofasync_t's
+     * `fin`, which cannot hold a std::atomic by value through the memset of
+     * A below. The lock is held across setup and the end-of-band report and
+     * released for the band itself; a no-op without --instances. Serialising
+     * setup also serialises the instances' device allocations, which is what
+     * lets each one's admission check see a free figure the others are not
+     * about to spend. */
+    pipe_print_guard_t pg;
+    std::atomic<int> cofa_fin(0);
+    pg.lock();
+    if (g_pinst)
+        printf("\n=== instance %d of %d: q [%llu, %llu] ===\n", g_pinst->k,
+               g_pinst->n, (unsigned long long)g_pinst->qmin,
+               (unsigned long long)g_pinst->qmax);
     const uint32_t I = 1u << cfg->logI;
     const uint32_t xmax_alloc = I * slab_plan->jmax;
     const uint32_t nregion_alloc = xmax_alloc >> cfg->log_region;
@@ -2886,9 +2966,6 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     /* --cof-async as RESOLVED, not as asked: the second buffer set may not
      * fit, and everything below must then take the inline path. */
     int cof_async = 0;
-    /* Ahead of every goto, because cofasync_t's `fin` cannot hold a
-     * std::atomic by value through the memset below. */
-    std::atomic<int> cofa_fin(0);
     cofasync_t A;
     uint8_t *d_bucket = NULL;
     double vram_prev = 0;
@@ -3554,6 +3631,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * sieves stay ordered on one stream, so the next fill starts only after
      * this apply is done with the buckets.
      *
+     * Under --instances the siblings still to set up are held back
+     * (pipe_inst_reserve); their modelled footprint already prices this
+     * transform set, so the first instance to reach here cannot take what a
+     * sibling needs to start at all.
+     *
      * SINGLE-QUEUED, NOT REFUSED, when it does not fit: the flag asks for a
      * speed-up, and a job that runs today must keep running. The banner and
      * the run log say which happened. */
@@ -3574,9 +3656,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         } else {
             size_t f3 = 0, t3 = 0;
             PIPE_CK(cudaMemGetInfo(&f3, &t3));
-            if (extra + PIPE_VRAM_MARGIN > f3)
+            const size_t reserve = pipe_inst_reserve();
+            if (extra + PIPE_VRAM_MARGIN + reserve > f3)
                 snprintf(why, sizeof why, "it needs %.2f GB more and %.2f GB"
-                         " is free", extra / 1073741824.0, f3 / 1073741824.0);
+                         " is free%s", extra / 1073741824.0, f3 / 1073741824.0,
+                         reserve ? " after the other instances' share" : "");
         }
         if (!why[0]) {
             /* An allocation that fails AFTER the check passed -- another
@@ -3656,9 +3740,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         } else {
             size_t f4 = 0, t4 = 0;
             PIPE_CK(cudaMemGetInfo(&f4, &t4));
-            if (extra + PIPE_VRAM_MARGIN > f4)
+            const size_t reserve = pipe_inst_reserve();
+            if (extra + PIPE_VRAM_MARGIN + reserve > f4)
                 snprintf(why, sizeof why, "it needs %.2f GB more and %.2f GB"
-                         " is free", extra / 1073741824.0, f4 / 1073741824.0);
+                         " is free%s", extra / 1073741824.0, f4 / 1073741824.0,
+                         reserve ? " after the other instances' share" : "");
         }
         if (!why[0]) {
             cudaError_t e = cudaMalloc(&d_bucket_fa, need);
@@ -3824,10 +3910,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         } else {
             size_t f5 = 0, t5 = 0;
             PIPE_CK(cudaMemGetInfo(&f5, &t5));
-            if (extra + 2 * (size_t)PIPE_VRAM_MARGIN > f5)
+            const size_t reserve = pipe_inst_reserve();
+            if (extra + 2 * (size_t)PIPE_VRAM_MARGIN + reserve > f5)
                 snprintf(why, sizeof why, "it needs %.2f GB more, with twice the"
-                         " usual margin, and %.2f GB is free",
-                         extra / 1073741824.0, f5 / 1073741824.0);
+                         " usual margin, and %.2f GB is free%s",
+                         extra / 1073741824.0, f5 / 1073741824.0,
+                         reserve ? " after the other instances' share" : "");
         }
         if (!why[0]) {
             /* as for --q-pipeline: a failure after the check passed falls
@@ -4129,8 +4217,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * handler, because signal(SIGTERM) is never delivered there. A task
          * stopped with TerminateProcess still runs nothing at all, so
          * --stop-file remains the only reliable managed stop on Windows. */
-        stop_hooked = bench_stop_hook_install(pipe_request_stop) == 0;
-        g_pipe_stop = 0;
+        /* --instances: run_pipeline_instances owns the hook and the flag for
+         * all of them; one instance finishing must not unhook the others. */
+        if (!g_pinst) {
+            stop_hooked = bench_stop_hook_install(pipe_request_stop) == 0;
+            g_pipe_stop = 0;
+        }
     }
 
     /* ---- the band ---- */
@@ -4149,7 +4241,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * have silently moved from 30 s to 300 s because log_every_s defaults to
      * 300 whether or not a log exists. The run log (--log) is a separate,
      * richer stream on its own clock. */
-    const int reporting_to_tty = bench_stdout_is_tty();
+    /* --instances: whole lines, tagged, since several pipelines report. */
+    const int reporting_to_tty = bench_stdout_is_tty() && !g_pinst;
+    char ipfx[16] = "";
+    if (g_pinst) snprintf(ipfx, sizeof ipfx, "[%d] ", g_pinst->k);
     const double report_ms = reporting_to_tty ? 30000.0 : 300000.0;
 #ifdef HAVE_BOINC
     double t_boinc_report = t_band - 1000.0; /* report after the first q */
@@ -4163,6 +4258,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * resume scan sit under one coarse label and can legitimately run for
      * minutes. */
     wd_arm_kill();
+    if (g_pinst) g_pinst->sh->setups_left--;
+    pg.unlock();            /* --instances: the band runs alongside the others */
     /* --q-pipeline: the special-q selected ahead of the loop top that will
      * process it, during the previous q's last slab (prepared before that
      * slab's join, issued after its intersection, finding 114; or, under
@@ -4431,6 +4528,19 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * two, and the end-of-band stats fold-in depends on this and
          * accumulate_stats being exact complements. */
         const int want_host = !cfg->cofactor || fc;
+
+        /* A BOINC suspend pauses only the thread that called boinc_init. With
+         * --instances that thread is parked in a join and the sieving happens
+         * here, so each instance pauses itself at the special-q boundary --
+         * otherwise a "suspended" task goes on using the GPU. Its watchdog
+         * slot reads as idle meanwhile, so a long suspend is not a stall. A
+         * quit needs nothing here: the runtime exits the whole process. */
+        if (g_pinst && bench_boinc_suspended()) {
+            wd_active(0);
+            while (bench_boinc_suspended() && !g_pipe_stop)
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            wd_active(1);
+        }
 
         wd_phase("q.select");
         int pre_issued = 0, ts_read = 0, qr;
@@ -6059,7 +6169,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * successful workunit reports exactly 1.0 only after main has
                  * completed successfully. */
                 if (fraction > 0.99) fraction = 0.99;
-                bench_boinc_fraction_done(fraction);
+                pipe_report_fraction(fraction);
                 t_boinc_report = now;
             }
         }
@@ -6194,20 +6304,21 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     const double eta_hours = floor(eta / 3600.0);
                     const int eta_minutes =
                         (int)fmod(floor(eta / 60.0), 60.0);
-                    printf("    q=%llu  %u q  %llu rel%s  %.0f rel/s  %.1f%%"
-                           "  ETA %.0fh %02dm%s",
-                           (unsigned long long)cur->q, nqdone, rels, queued,
-                           rps, 100.0 * frac, eta_hours, eta_minutes, end);
+                    printf("    %sq=%llu  %u q  %llu rel%s  %.0f rel/s"
+                           "  %.1f%%  ETA %.0fh %02dm%s",
+                           ipfx, (unsigned long long)cur->q, nqdone, rels,
+                           queued, rps, 100.0 * frac, eta_hours, eta_minutes,
+                           end);
                 } else if (rps > 0.0) {
-                    printf("    q=%llu  %u q  %llu rel%s  %.0f rel/s  %.1f%%"
-                           "  ETA inf%s",
-                           (unsigned long long)cur->q, nqdone, rels, queued,
-                           rps, 100.0 * frac, end);
+                    printf("    %sq=%llu  %u q  %llu rel%s  %.0f rel/s"
+                           "  %.1f%%  ETA inf%s",
+                           ipfx, (unsigned long long)cur->q, nqdone, rels,
+                           queued, rps, 100.0 * frac, end);
                 } else {
-                    printf("    q=%llu  %u q  %llu rel%s  -- rel/s  %.1f%%"
-                           "  ETA --h --m%s",
-                           (unsigned long long)cur->q, nqdone, rels, queued,
-                           100.0 * frac, end);
+                    printf("    %sq=%llu  %u q  %llu rel%s  -- rel/s"
+                           "  %.1f%%  ETA --h --m%s",
+                           ipfx, (unsigned long long)cur->q, nqdone, rels,
+                           queued, 100.0 * frac, end);
                 }
             }
             if (log_due) {
@@ -6273,6 +6384,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         fflush(stdout);
     }
 
+    pg.lock();
+    if (g_pinst)
+        printf("\n=== instance %d of %d: end of band ===\n", g_pinst->k,
+               g_pinst->n);
     /* A streamed source discovers its end only when the NEXT pull returns 0,
      * so the in-loop 30-second reporter cannot know that the preceding q was
      * terminal. Give it an explicit terminal line instead of leaving the last
@@ -6311,7 +6426,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         double fraction = pipe_progress_fraction(
             cfg, qgen != NULL, nq, nqdone, last_q.q, rels, base_nq);
         if (fraction > 0.99) fraction = 0.99;
-        bench_boinc_fraction_done(fraction);
+        pipe_report_fraction(fraction);
     }
 #endif
 
@@ -6428,7 +6543,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * remaining-time estimate both jump backwards. The 0.99 means "the band is
      * finished and only the flush, rename and cleanup remain"; a stop has the
      * whole band left. */
-    if (rc == 0 && !stopped) bench_boinc_fraction_done(0.99);
+    if (rc == 0 && !stopped) pipe_report_fraction(0.99);
 #endif
     if (rc == 0) {
         /* Query only after the scientific output is committed. Per-q buffers
@@ -7077,6 +7192,268 @@ done:
     return rc;
 }
 
+static int pipe_impl_any(const slab_plan_t *P, const fb_t *fb1,
+                         const fb_t *fbs1, const fb_t *fb0, const fb_t *fbs0,
+                         const qsel_t *qlist, uint32_t nq, sqgen_t *qgen,
+                         const poly_t *POLY, const bench_cfg_t *cfg)
+{
+    return P->enabled
+        ? run_pipeline_impl<true>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen, POLY,
+                                  cfg, P)
+        : run_pipeline_impl<false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen, POLY,
+                                   cfg, P);
+}
+
+/* ---- --instances N: N whole pipelines on one GPU ----------------------- *
+ *
+ * Several special-q in flight without restructuring the q loop: the bounded
+ * band is cut into N equal q ranges and each runs its own run_pipeline_impl on
+ * its own host thread. The build uses --default-stream per-thread, so each
+ * thread's launches go to its own stream and the pipelines' kernels overlap
+ * on the device (2,1147+, RTX 4090: two instances 73.5 s of band against
+ * 80.5 s for one, byte-identical relations).
+ *
+ * Each instance is an ordinary band over its share, with its own relation
+ * file NAME.inst<k>: its own .part, checkpoint, BOINC recovery counter,
+ * resume and commit, all the existing code. What the instances share is set
+ * up here -- the stop hook, the watchdog and run-log slots, the BOINC
+ * fraction -- and what they produce is merged here, in q order, into NAME:
+ * the file one pipeline would have written. NAME.instances (written by
+ * run_pipeline when the band starts) pins N and the band for a relaunch. */
+static int pipe_inst_merge(const pipe_inst_plan_t *IP, const char *relations)
+{
+    static char buf[1 << 20];
+    char tmp[CKPT_PATH_MAX];
+    FILE *out;
+    if (ckpt_path_fmt(relations, tmp, sizeof tmp, ".instances.merge")) {
+        fprintf(stderr, "--instances: output path too long\n");
+        return -1;
+    }
+    if (!(out = fopen(tmp, "wb"))) { perror(tmp); return -1; }
+    for (int k = 0; k < IP->n; k++) {
+        FILE *in = fopen(IP->in[k].relations, "rb");
+        size_t m;
+        int bad = 0;
+        if (!in) { perror(IP->in[k].relations); bad = 1; }
+        while (!bad && (m = fread(buf, 1, sizeof buf, in)) > 0)
+            if (fwrite(buf, 1, m, out) != m) { perror(tmp); bad = 1; }
+        if (in) {
+            if (!bad && ferror(in)) { perror(IP->in[k].relations); bad = 1; }
+            fclose(in);
+        }
+        if (bad) { fclose(out); remove(tmp); return -1; }
+    }
+    if (fflush(out) || bench_sync_stream(out) || fclose(out)) {
+        perror(tmp); remove(tmp); return -1;
+    }
+    if (bench_atomic_replace(tmp, relations)) {
+        perror(relations); remove(tmp); return -1;
+    }
+    if (bench_sync_parent(relations)) perror(relations);
+    /* The instance files first and the manifest last. Interrupted in
+     * between, a relaunch still finds the manifest, sieves again whichever
+     * instance's file is gone, and merges again: wasted work, never a lost
+     * or doubled special-q. */
+    for (int k = 0; k < IP->n; k++)
+        if (remove(IP->in[k].relations) && errno != ENOENT)
+            perror(IP->in[k].relations);
+    if (IP->manifest[0] && remove(IP->manifest) && errno != ENOENT)
+        perror(IP->manifest);
+    return 0;
+}
+
+/* One instance, on its own thread: its configuration is the band's with its
+ * own share, relation file and resume state, and its own special-q stream. */
+static int pipe_inst_run_one(const fb_t *fb1, const fb_t *fbs1,
+                             const fb_t *fb0, const fb_t *fbs0,
+                             const poly_t *POLY, const bench_cfg_t *base,
+                             const pipe_inst_one_t *I, int k,
+                             const slab_plan_t *plan,
+                             const slab_plan_t *base_plan, int upsized)
+{
+    bench_cfg_t c = *base;
+    qsel_t first;
+    int r, have, rc;
+    c.inst = NULL;
+    c.relations = I->relations[0] ? I->relations : NULL;
+    c.qmin = I->resume ? I->resume_q : I->qmin;
+    c.qmax = I->qmax;
+    c.nq_max = 0;
+    c.restart = 0;
+    c.resume = I->resume;
+    c.resume_q = I->resume_q;
+    c.resume_rho = I->resume_rho;
+    c.resume_qmin = I->resume_qmin;
+    c.resume_rel_bytes = I->resume_rel_bytes;
+    c.resume_cand_bytes = 0;
+    c.resume_nrel = I->resume_nrel;
+    c.resume_nq = I->resume_nq;
+
+    sqgen_t *G = sqgen_create(POLY, c.sq_side, c.qmin, c.qmax, 0);
+    if (!G) return PIPE_RC_FAIL;
+    r = sqgen_next(G, &first);
+    /* As bench_main does for one pipeline: the checkpoint names the exact
+     * root, so wind forward to it rather than re-sieve the q's other roots.
+     * An instance whose checkpoint is already past its last q still runs,
+     * with nothing to sieve, so that it commits. */
+    if (r > 0 && c.resume) {
+        int guard = 0;
+        while ((first.q != c.resume_q || first.rho != c.resume_rho) &&
+               ++guard <= BENCH_NCOEFF)
+            if ((r = sqgen_next(G, &first)) <= 0) break;
+        if (r > 0 && (first.q != c.resume_q || first.rho != c.resume_rho)) {
+            fprintf(stderr, "  instance %d: the generator does not produce"
+                    " q=%llu rho=%llu at its checkpoint\n", k,
+                    (unsigned long long)c.resume_q,
+                    (unsigned long long)c.resume_rho);
+            sqgen_free(G);
+            return PIPE_RC_FAIL;
+        }
+    }
+    if (r < 0) { sqgen_free(G); return PIPE_RC_FAIL; }
+    have = r > 0;
+    rc = pipe_impl_any(plan, fb1, fbs1, fb0, fbs0, have ? &first : NULL,
+                       have ? 1u : 0u, G, POLY, &c);
+    /* Nothing is opened or consumed before the bucket admission, so this
+     * instance can retry at the default slab exactly as one pipeline does --
+     * whatever its siblings are doing. */
+    if (rc == PIPE_RC_NOVRAM && upsized) {
+        printf("  [%d] slab size from VRAM: the up-sized plan no longer fits;"
+               " retrying at the default %u rows/slab\n", k, base_plan->jmax);
+        rc = pipe_impl_any(base_plan, fb1, fbs1, fb0, fbs0,
+                           have ? &first : NULL, have ? 1u : 0u, G, POLY, &c);
+    }
+    sqgen_free(G);
+    return rc == PIPE_RC_NOVRAM ? PIPE_RC_FAIL : rc;
+}
+
+/* Worst first: a failure outranks the two policy stops, which outrank a clean
+ * stop, which outranks a finished band. */
+static int pipe_rc_rank(int rc)
+{
+    switch (rc) {
+    case PIPE_RC_OK:          return 0;
+    case PIPE_RC_STOPPED:     return 1;
+    case PIPE_RC_DEGRADED:    return 2;
+    case PIPE_RC_UNSUPPORTED: return 3;
+    default:                  return 4;
+    }
+}
+
+static int run_pipeline_instances(const fb_t *fb1, const fb_t *fbs1,
+                                  const fb_t *fb0, const fb_t *fbs0,
+                                  const poly_t *POLY, const bench_cfg_t *cfg,
+                                  const pipe_inst_plan_t *IP,
+                                  const slab_plan_t *plan,
+                                  const slab_plan_t *base_plan, int upsized,
+                                  size_t m_inst)
+{
+    const int n = IP->n;
+    pipe_inst_shared_t sh;
+    pipe_inst_ctx_t ctx[PIPE_INSTANCES_MAX];
+    int rc[PIPE_INSTANCES_MAX] = { 0 };
+    std::thread th[PIPE_INSTANCES_MAX];
+    int hooked = 0, worst = PIPE_RC_OK;
+    const double t0 = host_ms();
+
+    sh.n = n;
+    sh.m_inst = m_inst;
+    sh.setups_left = 0;
+    for (int k = 0; k < n; k++) sh.setups_left += !IP->in[k].done;
+    printf("\n=== --instances %d: q [%llu, %llu] ===\n", n,
+           (unsigned long long)cfg->qmin, (unsigned long long)cfg->qmax);
+    for (int k = 0; k < n; k++) {
+        const pipe_inst_one_t *I = &IP->in[k];
+        sh.frac[k] = I->done ? 1.0 : 0.0;
+        printf("  instance %d: q [%llu, %llu]%s", k,
+               (unsigned long long)I->qmin, (unsigned long long)I->qmax,
+               I->relations[0] ? ", " : "");
+        if (I->relations[0]) printf("%s", I->relations);
+        if (I->done)        printf(" (complete)");
+        else if (I->resume) printf(" (resuming at q=%llu)",
+                                   (unsigned long long)I->resume_q);
+        printf("\n");
+        runlog_note("instance", "%d of %d: q [%llu, %llu] %s%s", k, n,
+                    (unsigned long long)I->qmin, (unsigned long long)I->qmax,
+                    I->relations[0] ? I->relations : "(no relations)",
+                    I->done ? " complete" : I->resume ? " resumed" : "");
+    }
+    /* Each instance thread must select the device itself: the current device
+     * is per host thread and a new one starts on device 0, so on a multi-GPU
+     * host every instance would otherwise sieve on device 0 -- not the card
+     * the client assigned, and on top of whatever task owns device 0. */
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        fprintf(stderr, "--instances: cannot read the current CUDA device\n");
+        return PIPE_RC_FAIL;
+    }
+    /* One stop hook for all of them, owned here: an instance that finishes
+     * first must not unhook the others (see the g_pinst test where
+     * run_pipeline_impl would install it). */
+    if (cfg->relations) {
+        hooked = bench_stop_hook_install(pipe_request_stop) == 0;
+        g_pipe_stop = 0;
+    }
+    for (int k = 0; k < n; k++) {
+        if (IP->in[k].done) continue;
+        ctx[k].k = k;
+        ctx[k].n = n;
+        ctx[k].qmin = IP->in[k].qmin;
+        ctx[k].qmax = IP->in[k].qmax;
+        ctx[k].sh = &sh;
+        th[k] = std::thread([&, k]() {
+            char tag[16];
+            g_pinst = &ctx[k];
+            wd_bind(k + 1);
+            snprintf(tag, sizeof tag, "inst%d", k);
+            runlog_thread_tag(tag);
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                fprintf(stderr, "  instance %d: cannot select CUDA device %d\n",
+                        k, dev);
+                rc[k] = PIPE_RC_FAIL;
+            } else {
+                rc[k] = pipe_inst_run_one(fb1, fbs1, fb0, fbs0, POLY, cfg,
+                                          &IP->in[k], k, plan, base_plan,
+                                          upsized);
+            }
+            /* A failure or a policy stop ends the band, so let the others
+             * drain and checkpoint at their next special-q rather than sieve
+             * on into a work unit that will not be credited. */
+            if (rc[k] != PIPE_RC_OK && rc[k] != PIPE_RC_STOPPED &&
+                !g_pipe_stop) {
+                fprintf(stderr, "  instance %d ended with status %d;"
+                        " stopping the others at their next special-q\n",
+                        k, rc[k]);
+                g_pipe_stop = 1;
+            }
+            wd_active(0);
+            g_pinst = NULL;
+        });
+    }
+    /* The main thread only waits; a parked join is not a stall. */
+    wd_active(0);
+    for (int k = 0; k < n; k++)
+        if (th[k].joinable()) th[k].join();
+    wd_active(1);
+    wd_phase("instances.merge");
+    if (hooked) bench_stop_hook_remove();
+
+    for (int k = 0; k < n; k++)
+        if (pipe_rc_rank(rc[k]) > pipe_rc_rank(worst)) worst = rc[k];
+    if (worst == PIPE_RC_OK && cfg->relations) {
+        if (pipe_inst_merge(IP, cfg->relations)) worst = PIPE_RC_FAIL;
+        else printf("\n  --instances %d: the instances' relations merged into"
+                    " %s, in q order\n", n, cfg->relations);
+    } else if (worst != PIPE_RC_OK) {
+        printf("\n  --instances %d: band not finished (status %d); each"
+               " instance's own .part and checkpoint are kept, and the same"
+               " command resumes all of them\n", n, worst);
+    }
+    printf("  --instances %d: %.1f s for the instances' bands\n", n,
+           (host_ms() - t0) / 1000.0);
+    return worst;
+}
+
 extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                             const fb_t *fb0, const fb_t *fbs0,
                             const qsel_t *qlist, uint32_t nq, sqgen_t *qgen,
@@ -7114,28 +7491,97 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
      * was built on on an RTX 4090. See bench.h's slab_vram comment. */
     const slab_plan_t base_plan = plan;
     uint32_t perf_regions = SLAB_PERF_REGIONS;
-    if (pipe_slab_vram_enabled(cfg)) {
+    /* --instances: a band under way has its N, pinned in the manifest; a
+     * fresh one takes the number asked for, or for auto (0) the choice
+     * below. Without a plan at all (no --instances), one. */
+    pipe_inst_plan_t *IP = cfg->inst;
+    int ninst = IP ? (IP->n ? IP->n : cfg->instances) : 1;
+    /* A fresh band never has more shares than q values: inst_split would
+     * hand the extra instances an empty range, which sqgen refuses, and the
+     * whole band would fail. */
+    const uint64_t qspan_all = cfg->qmax - cfg->qmin + 1;
+    if (IP && !IP->n && ninst > 1 && (uint64_t)ninst > qspan_all) {
+        printf("  --instances %d: q [%llu, %llu] has only %llu value%s;"
+               " running %llu\n", ninst, (unsigned long long)cfg->qmin,
+               (unsigned long long)cfg->qmax, (unsigned long long)qspan_all,
+               qspan_all == 1 ? "" : "s", (unsigned long long)qspan_all);
+        ninst = (int)qspan_all;
+    }
+    /* auto only: the expected special-q in the band, primes in it at one
+     * root each on average. */
+    const double nq_est = IP && !IP->n && ninst == 0
+        ? (double)qspan_all / log(0.5 * ((double)cfg->qmin + (double)cfg->qmax))
+        : 0.0;
+    /* The modelled footprint of ONE instance, for the admission checks the
+     * siblings' setups hold memory back with (pipe_inst_reserve). */
+    size_t m_inst = 0;
+    {
         size_t freeB = 0, totalB = 0;
-        if (cudaMemGetInfo(&freeB, &totalB) == cudaSuccess) {
-            pipe_slab_choice_t ch;
-            if (pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax, &plan,
-                                 freeB, totalB, &ch)) {
+        const int have_mem = cudaMemGetInfo(&freeB, &totalB) == cudaSuccess;
+        /* The chooser is OFF unless --slab-vram asks for it, so N footprints
+         * usually do not change the plan -- but they still have to fit, and
+         * auto still has to decide. Both arms below need the same two
+         * numbers, so take them from the chooser either way and apply its
+         * plan only when the flag is set. */
+        pipe_slab_choice_t ch;
+        const int want = pipe_slab_vram_enabled(cfg);
+        if (have_mem && ninst == 0) {
+            /* auto: two instances only when each still gets the slab one
+             * would, and two footprints fit. A smaller slab does not pay for
+             * the second instance: on 2,1147+ (RTX 4090) two at 2^30 took
+             * 110.0 s against 108.2 s for one at 2^31, while on c187 two at
+             * the same default slab took 30.1 s against 33.8. Three measured
+             * slower than two, so auto stops at two. */
+            pipe_slab_choice_t c1, c2;
+            pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax, &plan, 1,
+                             freeB, totalB, &c1);
+            pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax, &plan, 2,
+                             freeB, totalB, &c2);
+            /* Without --slab-vram neither call's plan is used, so the rung
+             * test is vacuously true and only `fits` decides -- which is the
+             * right question there: the plan is the default for any N. */
+            ninst = c2.fits && (!want || c2.regions == c1.regions) ? 2 : 1;
+            /* A second instance costs its own setup and pays back a share of
+             * the band, so a short band loses. Whole process, c187, RTX 4090,
+             * one against two: 12 q 5.23/5.76 s, 65 q 7.24/7.55, 109 q
+             * 8.77/8.69, 281 q 14.83/14.13, 570 q 24.95/23.12 -- even near
+             * 100 q. PIPE_INST_AUTO_MIN_Q leaves margin for a host whose
+             * setup costs more. */
+            const int short_band = ninst == 2 && nq_est < PIPE_INST_AUTO_MIN_Q;
+            if (short_band) ninst = 1;
+            printf("  --instances auto: %d (%.2f GB free%s)\n", ninst,
+                   freeB / 1073741824.0,
+                   short_band ? "; the band is too short for two" : "");
+            runlog_note("instances", "auto: %d", ninst);
+        }
+        if (ninst < 1) ninst = 1;      /* auto without a free-memory reading */
+        if (have_mem) {
+            const int up = pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax,
+                                            &plan, ninst, freeB, totalB, &ch);
+            m_inst = want && up ? ch.model : ch.model_default;
+            if (ninst > 1 && !ch.fits)
+                fprintf(stderr, "  warning: --instances %d: %d x %.2f GB"
+                        " modelled plus headroom exceeds the %.2f GB free;"
+                        " an instance may fail to allocate\n",
+                        ninst, ninst, m_inst / 1073741824.0,
+                        freeB / 1073741824.0);
+            if (want && up) {
                 printf("  slab size from VRAM: %.2f GB free, modelled %.2f GB"
-                       " at %u rows/slab (%.2f GB at the default %u); using"
+                       " at %u rows/slab%s (%.2f GB at the default %u); using"
                        " %u bucket regions/slab\n",
                        freeB / 1073741824.0, ch.model / 1073741824.0,
-                       ch.plan.jmax, ch.model_default / 1073741824.0,
-                       plan.jmax, ch.regions);
+                       ch.plan.jmax, ninst > 1 ? " per instance" : "",
+                       ch.model_default / 1073741824.0, plan.jmax, ch.regions);
                 runlog_note("slab-vram", "%u rows/slab, modelled %.2f GB of"
                             " %.2f GB free", ch.plan.jmax,
                             ch.model / 1073741824.0, freeB / 1073741824.0);
                 plan = ch.plan;
                 perf_regions = ch.regions;
-            } else {
+            } else if (want) {
                 printf("  slab size from VRAM: %.2f GB free, modelled %.2f GB"
-                       " at the default %u rows/slab; keeping it\n",
+                       " at the default %u rows/slab%s; keeping it\n",
                        freeB / 1073741824.0, ch.model_default / 1073741824.0,
-                       plan.jmax);
+                       plan.jmax, ninst > 1 ? " per instance" : "");
                 runlog_note("slab-vram", "default %u rows/slab, modelled"
                             " %.2f GB of %.2f GB free", plan.jmax,
                             ch.model_default / 1073741824.0,
@@ -7168,31 +7614,69 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         printf("  recording pass: SCALAR (one thread per candidate,"
                " --td-record-scalar) -- the pre-finding-77 path, for A/B only\n");
 
-    /* One band at whichever instantiation the plan needs, with the slabbing
-     * line for the plan that actually runs -- the retry below prints its own,
-     * because a band reporting a plan it did not use is how a sweep log loses
-     * its meaning. */
-    auto go = [&](const slab_plan_t &P, uint32_t regions) -> int {
-        if (P.enabled) {
-            const uint32_t perf_jmax = slab_perf_jmax_r(cfg->logI,
-                                                        cfg->log_region,
-                                                        cfg->J, regions);
-            if (!cfg->slab_j && perf_jmax != 0xffffffffu)
-                printf("  j-slabbing: %u slab%s, up to %u rows/slab"
-                       " (auto target %u bucket regions at --region %d;"
-                       " safety bounds may reduce it further)\n",
-                       P.nslab, P.nslab == 1 ? "" : "s", P.jmax,
-                       (unsigned)regions, cfg->log_region);
-            else
-                printf("  j-slabbing: %u slab%s, up to %u rows/slab"
-                       " (<=2^31 local-position safety bound)\n",
-                       P.nslab, P.nslab == 1 ? "" : "s", P.jmax);
-            return run_pipeline_impl<true>(fb1, fbs1, fb0, fbs0, qlist, nq,
-                                           qgen, POLY, cfg, &P);
-        }
-        return run_pipeline_impl<false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                                        POLY, cfg, &P);
+    /* run_pipeline_impl is one band over one share; the plan belongs to the
+     * caller, so the instances' own copy must not carry it on and recurse. */
+    bench_cfg_t cfg_run = *cfg;
+    cfg_run.inst = NULL;
+
+    /* The slabbing line for the plan that actually runs -- the retry below
+     * prints its own, because a band reporting a plan it did not use is how
+     * a sweep log loses its meaning. */
+    auto slab_line = [&](const slab_plan_t &P, uint32_t regions) {
+        if (!P.enabled) return;
+        const uint32_t perf_jmax = slab_perf_jmax_r(cfg->logI, cfg->log_region,
+                                                    cfg->J, regions);
+        if (!cfg->slab_j && perf_jmax != 0xffffffffu)
+            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
+                   " (auto target %u bucket regions at --region %d;"
+                   " safety bounds may reduce it further)\n",
+                   P.nslab, P.nslab == 1 ? "" : "s", P.jmax,
+                   (unsigned)regions, cfg->log_region);
+        else
+            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
+                   " (<=2^31 local-position safety bound)\n",
+                   P.nslab, P.nslab == 1 ? "" : "s", P.jmax);
     };
+
+    /* One band at whichever instantiation the plan needs. */
+    auto go = [&](const slab_plan_t &P, uint32_t regions) -> int {
+        slab_line(P, regions);
+        return pipe_impl_any(&P, fb1, fbs1, fb0, fbs0, qlist, nq, qgen, POLY,
+                             &cfg_run);
+    };
+
+    if (IP && ninst >= 2) {
+        if (!IP->n) {
+            /* A fresh band: split it, and pin the split before any instance
+             * creates a file -- a relaunch reads N from here. */
+            IP->n = ninst;
+            for (int k = 0; k < ninst; k++) {
+                pipe_inst_one_t *I = &IP->in[k];
+                inst_split(cfg->qmin, cfg->qmax, ninst, k, &I->qmin, &I->qmax);
+                I->relations[0] = 0;
+                if (cfg->relations &&
+                    (inst_rel_path(cfg->relations, k, I->relations,
+                                   sizeof I->relations) ||
+                     ckpt_path_usable(I->relations,
+                                      "--relations (instance file)")))
+                    return PIPE_RC_FAIL;
+            }
+            if (IP->manifest[0]) {
+                inst_manifest_t m;
+                memset(&m, 0, sizeof m);
+                m.n = ninst;
+                m.qmin = cfg->qmin;
+                m.qmax = cfg->qmax;
+                ckpt_fingerprint(POLY, cfg, m.fp);
+                if (inst_manifest_write(IP->manifest, &m)) return PIPE_RC_FAIL;
+            }
+        }
+        slab_line(plan, perf_regions);
+        return run_pipeline_instances(fb1, fbs1, fb0, fbs0, POLY, &cfg_run, IP,
+                                      &plan, &base_plan,
+                                      perf_regions != SLAB_PERF_REGIONS,
+                                      m_inst);
+    }
 
     int rc = go(plan, perf_regions);
     /* The up-sized plan fitted the model and the driver's free figure, and

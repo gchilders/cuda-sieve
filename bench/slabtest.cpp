@@ -649,7 +649,7 @@ static int check_vram_model(void)
         pipe_slab_choice_t ch;
         const size_t huge = (size_t)1 << 40;
         slab_plan_t P4;
-        if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base,
+        if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1,
                              (size_t)1 << 20, huge, &ch) ||
             ch.plan.jmax != base.jmax || ch.regions != SLAB_PERF_REGIONS) {
             fprintf(stderr, "slabtest: chooser up-sized with no free VRAM\n");
@@ -664,7 +664,7 @@ static int check_vram_model(void)
                                >> c.log_region));
             goto done;
         }
-        if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, huge, huge,
+        if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1, huge, huge,
                               &ch)) {
             fprintf(stderr, "slabtest: chooser kept the default with 1 TB free\n");
             goto done;
@@ -687,7 +687,7 @@ static int check_vram_model(void)
         /* One byte under its own model and it must fall back, not round. */
         {
             pipe_slab_choice_t c2;
-            if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base,
+            if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1,
                                  ch.model - 1, (size_t)1 << 31, &c2) ||
                 c2.regions != SLAB_PERF_REGIONS) {
                 fprintf(stderr, "slabtest: chooser took %u regions below its"
@@ -706,7 +706,7 @@ static int check_vram_model(void)
         pipe_slab_choice_t ch;
         int bad = 1;
         if (g1 && g0) {
-            if (pipe_slab_choose(g1, fbs, g0, fbs, &c, pmax, &base,
+            if (pipe_slab_choose(g1, fbs, g0, fbs, &c, pmax, &base, 1,
                                  (size_t)1 << 40, (size_t)1 << 40, &ch) &&
                 ch.regions == (SLAB_PERF_REGIONS << 2) && ch.plan.nslab == 1u)
                 bad = 0;
@@ -750,6 +750,57 @@ static int check_vram_model(void)
             fprintf(stderr, "slabtest: a tuned entry did not suppress the"
                     " chooser\n");
             goto done;
+        }
+    }
+
+    /* 4d. --instances: N footprints, ONE headroom. The margin is for the
+     *     display and the model's error, neither of which multiplies with
+     *     the pipeline count -- but the footprints do, and an N that does
+     *     not fit must be reported rather than discovered by an instance
+     *     failing to allocate halfway through setup. Both halves of that
+     *     are checked here: the rung the chooser picks, and `fits`. */
+    {
+        pipe_slab_choice_t one, two;
+        const size_t huge = (size_t)1 << 40;
+        /* Exactly the up-sized footprint plus headroom: one fits, and two
+         * cannot, because the second needs another whole footprint. */
+        if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1, huge,
+                              huge, &one)) {
+            fprintf(stderr, "slabtest: chooser kept the default with 1 TB"
+                    " free\n");
+            goto done;
+        }
+        {
+            const size_t head = pipe_vram_headroom(huge);
+            const size_t freeB = one.model + head;
+            if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1,
+                                  freeB, huge, &two) ||
+                two.regions != one.regions || !two.fits) {
+                fprintf(stderr, "slabtest: one instance did not get %u"
+                        " regions at exactly its own modelled size\n",
+                        one.regions);
+                goto done;
+            }
+            if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 2,
+                                 freeB, huge, &two) ||
+                two.regions != SLAB_PERF_REGIONS) {
+                fprintf(stderr, "slabtest: two instances took %u regions in"
+                        " one instance's worth of memory\n", two.regions);
+                goto done;
+            }
+            /* Two DEFAULT footprints do not fit there either, and the
+             * chooser must say so rather than silently hand back a plan
+             * that cannot be allocated twice. */
+            if (two.model_default * 2 + head <= freeB) {
+                fprintf(stderr, "slabtest: the 4d fixture is vacuous -- two"
+                        " default footprints fit the free figure\n");
+                goto done;
+            }
+            if (two.fits) {
+                fprintf(stderr, "slabtest: two instances report fits=1 where"
+                        " two footprints plus headroom exceed free\n");
+                goto done;
+            }
         }
     }
 
