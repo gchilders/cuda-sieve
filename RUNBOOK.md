@@ -204,6 +204,16 @@ bound implied by the **actual largest direct-tested small prime**. Raising
 forced height that violates either bound is rejected rather than used
 unsafely.
 
+**`--slab-vram` is off by default, and that is a measurement rather than
+caution.** It raises the automatic slab target to the largest free VRAM
+allows, instead of the compiled-in one, so that the factor base is re-walked
+fewer times per special-q. On the RTX 4090 it was derived on, that wins. On
+every other card tried it **loses, with identical relations**: `+37%` of wall
+on a V100 and `+56%` on an A10. The flag reads as free memory put to use and
+is not, which is the reason it is named in this book at all. Time it with
+`bench/tune.sh` on the card you will actually run on before turning it on.
+`--slab-j` overrides both, and `--slab-vram` changes no relation either way.
+
 `--bkthresh` has a floor as well: it may not go below `I = 2^logI` (or above
 2^30), and the run refuses to start if it does. The bucket walk needs every bucketed prime
 to be at least `I`; below that it silently skipped hits and lost relations
@@ -221,9 +231,20 @@ slabs the two outputs can differ legitimately. Per-side survivor counts also
 differ between levels by design; only the relations are identical.
 
 **The fill defaults (2026-10-13) are output-identical too; leave them on.**
-`--fill-rows 4` (at logI <= 15) fills the bucketed primes below `4I` row by
-row in bands, and `--resieve-rows` (at logI <= 13) resieves them the same
-way. `--fill-gate` (everywhere except under `--fill-concurrent`) stores side
+`--fill-rows 4` fills the bucketed primes below `4I` row by row in bands, and
+`--resieve-rows` (at logI <= 13) resieves them the same way. The row tier is
+on by default at `logI <= 15`, off above `logI 16`, and **at `logI 16` the
+card decides**: 4 from `FILL_ROWS_I16_MIN_SMS` (64) SMs up and 0 below,
+resolved at the device query rather than with the other argument defaults.
+
+At logI 16 the tier pays only on a wide card, and the mechanism says why: what
+it removes is a one-thread walk whose cost is the same on any card, while the
+rest of the fill finishes sooner the more SMs there are — so the saving is a
+larger share of a shorter band. Measured neutral on a 48-SM RTX 5070; on a
+128-SM RTX 4090 2,1147+ went 153.5 -> 139.5 ms/q (-9.1%), and on a 132-SM
+H200 fill fell 29% and wall 16%. Relations unmoved on all three.
+
+`--fill-gate` (everywhere except under `--fill-concurrent`) stores side
 0's fill records only where side 1 has a survivor. Together they took the
 C143 first band from 91.5 to 68.0 s at I13 and from 77.0 to 68.9 s at I14,
 with c183 -6.4% and C194 -5.5% of wall (`bench/RESULTS.md` finding 107).
@@ -1116,6 +1137,18 @@ only a flush at slab 0 can checkpoint, so they come about a minute apart at
 I16 (4 slabs, a flush every ~7 s) and further apart on jobs that flush more
 rarely. A clean stop loses nothing.
 
+**`--cof-async` is on by default and does not change any of that.** The queue
+flush runs on a host thread so that the next special-q sieves beside it,
+which costs a second set of queue device buffers (0.15 GB on a C194 at
+logI 16) and bought -2.9% of wall on that job. Flushes stay serialised and
+the checkpoint is taken by the flush thread itself, so the relation file and
+every `.ckpt` are byte for byte what the inline flush writes — the resume
+rules above are unchanged. When the second buffer set does not fit the run
+falls back to the inline flush and says so; an explicit `--cof-async`
+refuses instead of falling back, on the usual rule that a flag you passed
+should not silently turn into something you did not. `--no-cof-async`
+restores the inline flush.
+
 **Under BOINC a suspend is a crash.** The client quits a GPU task whenever it
 suspends it ("GPU jobs: always remove from mem", BOINC's
 `ACTIVE_TASK::preempt`), and this build leaves the quit to the BOINC runtime,
@@ -1311,6 +1344,129 @@ suspend free.
   `--maxbits` and the whole cofactor configuration are all in the fingerprint,
   because every one of them changes which relations a run emits while leaving
   each individual line verifiable.
+
+### Several pipelines on one GPU: `--instances`
+
+```sh
+bench --pipeline --cofactor ... --qrange 300000000:300008000 \
+      --relations NAME            # --instances auto is the default
+```
+
+`--instances N` (1–4) splits a **bounded** `--qrange` into N equal q ranges
+and sieves them concurrently, each on its own host thread. One pipeline leaves
+the GPU partly idle between kernels and between special-q; a second fills
+those gaps.
+
+**The measurements below are from the pre-merge tree, on an RTX 4090 with the
+relation files on local disk. They have not been repeated on this tree**,
+whose kernels are substantially faster — and a faster sieve leaves smaller
+gaps for a second instance to fill, so the gain here should be read as an
+upper bound rather than a prediction. What *is* verified on this tree is that
+the split is output-identical: `make instcheck` on a V100, 12 PASS / 1 SKIP,
+15,804 relations byte-identical across one pipeline, two instances, `auto`,
+a SIGTERM resume, a `kill -9` resume and `--restart`.
+
+| job | one | two |
+|---|---|---|
+| c187 GNFS, logI 15, alim 180M, 540 q (default slab either way) | 33.8 s | 30.1 s (−11%) |
+| 2,1147+ SNFS, logI 16, 420 q (2^31 slab alone, 2^30 each as two) | 108.2 s | 110.0 s (+1.6%) |
+
+Relations were byte-identical in every case. Three instances were slower than
+two. A second instance pays only when it does not cost the slab size, and on
+2,1147+ the smaller slab ate the whole gain.
+
+**That 2,1147+ row describes a configuration this build does not ship.** It
+was measured when the VRAM slab chooser was the only behaviour there was, so
+two instances really did get a smaller slab each. Here the chooser is off
+unless `--slab-vram` asks for it, the plan is the compiled-in default
+whatever N is, and that brake does not apply: `auto` on 2,1147+ now takes two
+if two footprints fit, both at the same slab the one would have had. Nobody
+has timed that combination. Turn `--slab-vram` on and the row above is live
+again.
+
+(Earlier figures of −7% and −21% were taken with the relation files on a
+network filesystem, where each checkpoint's fsync stalled the q loop and a
+second instance hid that stall. The flush thread now writes the checkpoint
+itself, so neither pays it.)
+
+- **`auto` is the default.** It picks two when all three hold, and one
+  otherwise:
+  - two modelled footprints plus the headroom fit free VRAM;
+  - each instance still gets the slab size one would get alone;
+  - the band holds at least 256 expected special-q (`PIPE_INST_AUTO_MIN_Q`).
+
+  **The second of those only binds under `--slab-vram`**, as above: with the
+  chooser off (see [Current hard size limits and
+  j-slabbing](#current-hard-size-limits-and-j-slabbing)) the plan is the
+  compiled-in default whatever N is, the slab-size rung is vacuously true,
+  and `auto` decides on the fit and the band length alone. That is the right
+  question there — there is no up-sized plan for a second instance to cost.
+
+  A second instance costs its own setup, so a short band loses. Measured on
+  c187 (RTX 4090), whole process, one against two:
+
+  | special-q | one | two |
+  |---|---|---|
+  | 65 | 7.24 s | 7.55 s |
+  | 109 | 8.77 s | 8.69 s |
+  | 281 | 14.83 s | 14.13 s |
+  | 570 | 24.95 s | 23.12 s |
+
+  On c187 it picked two on cards from about 12 GB up, and one at 8 GB and
+  4 GB — again on the pre-merge tree, and this tree's footprint per instance
+  is larger, so expect the crossover to sit higher. The model runs ~0.6 GB
+  per instance high on the c187, so on an 8 GB card `auto` says one where two
+  would have fit; an explicit `--instances 2` runs there with a warning.
+  `--instances 1` restores the single pipeline.
+- **A band is never split into more shares than it has q values;** an
+  explicit N larger than that is lowered and said so.
+- **Output is the same file.** Instance k writes `NAME.inst<k>` with its own
+  `.part`, checkpoint and BOINC recovery counter: everything in "Stopping and
+  resuming" applies to each one unchanged. When all of them have committed,
+  they are concatenated into `NAME` in q order. That is the file one pipeline
+  writes, and `make instcheck` holds it to that byte for byte.
+- **`NAME.instances`** is written when the band starts and records N, the
+  band and the job fingerprint. A relaunch always resumes with that N,
+  whatever `--instances` says. A different `--qrange` or job is refused;
+  `--restart` discards the manifest with every instance's files. A
+  one-pipeline `NAME.part` already under way resumes as one pipeline.
+- **Stops and failures** are shared. One `^C`/`SIGTERM` or `--stop-file`
+  drains and checkpoints every instance. An instance that fails or hits a
+  policy stop (exit 3 or 5) stops the others at their next special-q, and
+  the band exits with the worst status. Each instance has its own watchdog
+  slot, so one instance's progress cannot hide another's stall. Progress lines
+  are tagged `[k]`, run-log records `instK`, and the BOINC fraction is the
+  instances' mean.
+- **VRAM:** the slab target is chosen so that N footprints plus one headroom
+  fit. Setup runs one instance at a time, and the four options that are
+  *granted against free memory at start-up rather than sized in advance* —
+  `--q-pipeline`, `--resieve-scan`, `--fill-ahead` and `--slab-fill-ahead` —
+  are each admitted only if the instances not yet set up still have their
+  modelled footprint left. The footprint prices all four as though they will
+  be granted, so an instance that takes one without reserving the siblings'
+  share leaves a sibling short on a *required* array, which fails the band
+  instead of degrading it. An extra that is refused leaves that instance
+  slower, never failed, and the banner says which extras it got.
+  `--fill-concurrent` is refused rather than dropped, and under `--instances`
+  it is refused against the siblings' share too.
+- **Not split:** `--target-rels`, `--nq`, `--qlist` and `--candidates` bands
+  run one pipeline and say so. An open band has no end to divide.
+- **Under BOINC** the default applies too, and it was tested under a real
+  client **on the pre-merge tree**: the then-current BOINC client source,
+  built with its `app_test` framework, on a 4090 pod (2026-10-17). c187 over
+  2,300 q ran as two instances. These all ended with relations byte-identical
+  to a non-BOINC run:
+  - a task suspend, where the client removes a GPU task from memory;
+  - an in-memory suspend from a forced CPU benchmark run (`suspend_all` with
+    `REMOVE_NEVER`, as "suspend when non-BOINC CPU usage is above X%" does);
+  - a client quit and restart mid-band.
+
+  The BOINC runtime pauses only the thread that called `boinc_init`:
+  `SuspendThread` on Windows, a `SIGALRM` handler on Unix. Under `--instances`
+  that thread is parked in a join, so each instance pauses itself at its next
+  special-q while the task is suspended. On Linux the instance threads happen
+  to catch the same process-wide `SIGALRM` and pause either way; the Windows
+  path is the one the self-pause exists for, and it is untested here.
 
 ### Logging an unattended run
 
@@ -1788,6 +1944,55 @@ sibling. Compare on the actual deployment workload. The
 [C143 comparison](bench/RESULTS.md#finding-105) records both substantial CPU
 contention and an unresolved discrepancy between internal elapsed time and
 external timing, so keep clock sources explicit when interpreting rates.
+
+## Building the NFS@Home BOINC binary
+
+The release binary is built on `nvidia/cuda:12.8.1-devel-rockylinux8`. Rocky 8
+fixes the glibc floor at 2.28, and CUDA 12.8 is the last toolkit that still
+emits sm_50–sm_70, which `GPU_ARCH=full` needs. `/scratch` is ephemeral
+storage:
+
+```sh
+cd /scratch
+
+yum install -y git autoconf automake libtool pkgconfig m4 nano dnf-plugins-core which
+
+yum config-manager --set-enabled powertools
+yum install -y libstdc++-static
+
+git clone https://github.com/BOINC/boinc.git
+cd boinc
+./_autosetup
+
+./configure --disable-server --disable-client --disable-manager
+make
+
+cd ..
+git clone https://github.com/gchilders/cuda-sieve.git
+cd cuda-sieve
+
+make -C bench bench HAVE_BOINC=1 GPU_ARCH=full \
+    BOINC_CPPFLAGS="-I/scratch/boinc/api -I/scratch/boinc/lib" \
+    BOINC_LIBS="-L/scratch/boinc/api -L/scratch/boinc/lib -lboinc_api -lboinc -lpthread"
+
+cp bench/bench ../cudasieve
+```
+
+- **`which` is required.** BOINC's `_autosetup` calls it, and the CUDA image
+  does not ship it, so without it `_autosetup` exits 127. `configure` and
+  `make` then fail, and the cuda-sieve build has no `libboinc` to link.
+- **Check the result before signing:** `ldd cudasieve` should list only
+  libpthread, libdl, librt, libm and libc. The newest `GLIBC_` symbol in
+  `objdump -T` should be at most 2.28, with no `GLIBCXX`/`CXXABI` symbols.
+  `cuobjdump --list-elf` should show sm_50 through sm_120.
+- **Sign on the machine that holds the key,** never on the build host:
+  `crypt_prog -sign cudasieve <private key> > cudasieve.sig`.
+- **The BOINC runtime redirects stderr to `stderr.txt`** in the working
+  directory, even standalone. Any test that greps the binary's stderr from a
+  pipe — several cases in `cofcheck.sh` do — therefore sees nothing and
+  passes for the wrong reason when run against a `HAVE_BOINC=1` binary. The
+  messages are in that file. Gate such a build by reading `stderr.txt`, not
+  the pipe.
 
 ## Checking the output
 

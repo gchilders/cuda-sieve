@@ -87,7 +87,8 @@ restores the old path, and the run log names what a run got):
   never sieved, `3 | i, 3 | j` is skipped in fill, and (finding 150) 5 or 7
   dividing both on plans of several slabs per q (`--fill-skip57`).
 - **Fill** (findings 107, 132, 150): the row tier (`--fill-rows 4` at
-  logI <= 15, `--resieve-rows` at logI <= 13), the side-0 fill gate,
+  logI <= 15, and at logI 16 from `FILL_ROWS_I16_MIN_SMS` = 64 SMs up;
+  `--resieve-rows` at logI <= 13), the side-0 fill gate,
   bucket regions sized by row class (`--row-cap`), one launch for both
   tiers on one-slab plans (`--fill-merge`, row cut 8, 128-thread blocks),
   and 4608 x 32 fill blocks elsewhere (`--fill-blocks`). `bench/fillcheck.sh`
@@ -104,6 +105,13 @@ restores the old path, and the run log names what a run got):
   "Cofactorisation" below.
 - **Output** (findings 137, 138, 142): relations are formatted by hand and
   written by a writer thread; the in-loop checkpoint waits at least 30 s.
+- **Asynchronous cofactor flush** (`--cof-async`, on by default): the queue
+  flush runs on a host thread so the next special-q sieves beside it, for a
+  second set of queue device buffers (0.15 GB on a C194 at logI 16) and
+  -2.9% of wall on that job. Flushes stay serialised and the flush thread
+  takes the checkpoint, so the relation file and every `.ckpt` are
+  byte-identical to the inline flush. Falls back to inline when the second
+  set does not fit; an explicit `--cof-async` refuses instead.
 
 **Approximate default (`--pipeline` only):** side 1's apply uses guarded
 128-cell quadratic log-norm interpolation (`--norm interp`, finding 167;
@@ -146,6 +154,42 @@ stopped and resumed band reproduces the uninterrupted one byte for byte,
 `kill -9` and a torn final line included, and the install gates re-check
 that on c135 (kill -9 at 20 s and 45 s, and each clean stop). See item 12a.
 
+**`--instances N|auto` runs N whole pipelines on one GPU** (`N` 1-4, default
+`auto`, `--pipeline` with a bounded `--qrange` only). The band is cut into N
+equal q ranges, each sieved on its own host thread with its own
+`NAME.inst<k>` `.part`, checkpoint, BOINC recovery counter and watchdog slot;
+when all have committed they are concatenated into `NAME` in q order, and
+that file is byte for byte what one pipeline writes. One pipeline leaves the
+GPU idle between kernels and between special-q and a second fills the gaps:
+-11% of wall on a c187 at logI 15, nothing on 2,1147+ at logI 16 where two
+instances each got a smaller slab, three slower than two -- all on the
+pre-merge tree, on an RTX 4090, and **not re-measured since** (this tree's
+kernels are faster, so the gaps are smaller; and the smaller-slab brake on
+2,1147+ needs `--slab-vram` here, so that row describes a configuration this
+build does not ship by default). `auto` takes two only when two
+modelled footprints plus headroom fit free VRAM, the band holds at least
+`PIPE_INST_AUTO_MIN_Q` (256) expected special-q, and each instance still gets
+the slab one would get alone -- the last of which binds only under
+`--slab-vram`, since the chooser is otherwise off and the plan is the default
+for any N. `NAME.instances` pins N across a relaunch. A stop, a failure or a
+policy exit in one instance stops the others at their next special-q and the
+band exits with the worst status. `instcheck.sh` gates the whole of it,
+including both resume paths, against the one-pipeline file. RUNBOOK, "Several
+pipelines on one GPU".
+
+**Polynomial input is validated before anything is sieved.** `poly_load`
+parses `n:` -- which used to be ignored as metadata -- and refuses a file
+whose two polynomials have no common root mod n, i.e. `F(-Y0, Y1) != 0
+(mod n)`, in schoolbook arithmetic on 32-bit limbs wide enough for a
+1279-digit n. A file that pairs one job's algebraic polynomial with another's
+rational one sieves normally and every relation verifies, against polynomials
+that cannot factor n; nothing downstream notices until the linear algebra
+yields only trivial dependencies, days later. It has happened on NFS@Home.
+The parser also decodes UTF-8 to name the exact offending character and
+column when a pasted polynomial carries a Unicode minus sign or a no-break
+space, instead of reporting an integer that is too long. `fbtest.c` gates
+both.
+
 `--log PATH` appends a run log: a header block naming the commit, argv, job
 fingerprint, card, geometry and factor-base convention, then a timestamped
 record every `--log-every` seconds (300 by default) carrying progress
@@ -172,6 +216,16 @@ assignment. Each task's stderr records which of the two happened, the device
 count this process can see, and the card actually used. Startup also refuses an
 ordinal past `cudaGetDeviceCount()` with both numbers named, rather than
 letting it surface as a bare "invalid device ordinal".
+
+**The release build recipe is in `RUNBOOK.md`, "Building the NFS@Home BOINC
+binary".** It pins `nvidia/cuda:12.8.1-devel-rockylinux8` for two reasons that
+are not interchangeable: Rocky 8 fixes the glibc floor at 2.28, and 12.8 is
+the last toolkit that still emits sm_50-sm_70, which `GPU_ARCH=full` needs.
+It also says what to check on the artifact before signing (`ldd`, the newest
+`GLIBC_` symbol, `cuobjdump --list-elf`), and why a gate that greps the
+binary's stderr from a pipe silently tests nothing against a `HAVE_BOINC=1`
+build -- the runtime redirects stderr to `stderr.txt` in the working
+directory, even standalone.
 
 **Reviewed and deployed 2026-08-17**: Greg Childers — who reported the
 original all-tasks-on-device-0 failure — signed off on the assignment change,
@@ -213,8 +267,24 @@ positions, and splits only an area of at least twice the target (deliberate
 hysteresis; `slab.h` and `slabtest` pin both). With default `J=2^(logI-1)` and
 `bkthresh=I`, I15 uses 1 slab, I16 4, I17 16, I18 64, I19 256, and I20 1024.
 `--slab-j N` overrides it; the `2^31` position bound stays mandatory. Raising
-`bkthresh` can still make the planner choose smaller slabs. What the target
-rests on, all on the 5070 at c194 I16:
+`bkthresh` can still make the planner choose smaller slabs.
+
+**`--slab-vram` picks the target from free VRAM instead, and ships OFF.**
+`vram_model.h` models a band's one-time device allocations as a function of
+the slab size -- counting `--q-pipeline`, `--resieve-scan` and the two
+`--fill-ahead` forms as though each will be granted, because they are granted
+against free memory at start-up and switch themselves off rather than failing,
+so a target chosen without them silently spends their memory -- and
+`pipe_slab_choose` raises the target to the largest rung that still fits, N
+footprints plus headroom under `--instances`. `slabtest` gates the arithmetic
+on any machine, host-only, 8 parts. **On the RTX 4090 it was derived on it
+wins; on both other cards measured it loses by a wide margin with identical
+relations** -- `+37%` of wall on a V100, `+56%` on an A10 -- so it is behind
+a flag rather than being the default, and the compiled-in target above is
+what a run uses unless asked. The chooser still runs under `auto`
+`--instances`, for its fit answer only.
+
+What the compiled-in target rests on, all on the 5070 at c194 I16:
 
 - **Fill is minimised at a fixed region count, not a fixed area** (findings
   79-80): `fill = L(nregion) + 1.178 x nslab`, `L` least at 16,384 regions
@@ -669,13 +739,17 @@ time to purge's target; J=4096 stays.
 | `normscan` band width survey, wired into `testsieve.sh` | **done 2026-08-27** |
 | in-process GPU factor-base generation | **done 2026-08-24** |
 | a complete factorisation from our relations | **done 2026-08-05**, a C123 (`work/c123run/msieve.log`) |
+| checkpoint / resume / clean stop (item 12a) | **done 2026-08-11**, hardened since; a resumed band reproduces the uninterrupted one byte for byte, `kill -9` and a torn final line included |
+| `--instances N\|auto`, N pipelines on one GPU | **done 2026-12-02** on this tree, gated by `instcheck.sh` against the one-pipeline file; the timings behind it are pre-merge and not repeated |
+| polynomial input validation (common root mod n, UTF-8 diagnostics) | **done 2026-12-02** on this tree, gated by `fbtest` |
+| NFS@Home BOINC release recipe | **done**, `RUNBOOK.md` "Building the NFS@Home BOINC binary"; the distributed build itself is `HAVE_BOINC=1` and long-standing |
 
 ## Validated
 
 | | what | where |
 |---|---|---|
 | **Golden suite** | `./cofcheck.sh` — c183 q=120000053 and the width, method, tier-cut, skip and gate cases, exact relation counts, not ranges | `cofcheck.sh` |
-| **Install gates** | `abcheck.sh` (36 runs over four job sets, relations byte-identical against the installed binary), the c135 20,000-q reference (1,855,599 relations, all reconstructing), `kill -9` resumes and clean stops back to that reference, SNFS301, `make check`, `fillcheck.sh`; SASS and resource identity outside the kernels a change touches | `bench/*.sh`, `work/*/gate.sh` |
+| **Install gates** | `abcheck.sh` (36 runs over four job sets, relations byte-identical against the installed binary), the c135 20,000-q reference (1,855,599 relations, all reconstructing), `kill -9` resumes and clean stops back to that reference, SNFS301, `make check`, `fillcheck.sh`, `instcheck.sh`; SASS and resource identity outside the kernels a change touches | `bench/*.sh`, `work/*/gate.sh` |
 | **Product gate** | `mz_mul<3>`/`<4>` against a bit-serial reference, with mutants for every carry | `make mulcheck` |
 | **Reconstruction gate** | every emitted factor divides, is prime, is within lpb, `gcd(a,b) == 1`, and both norms rebuild to exactly 1 | `--check-relations` |
 | **Transform gates** | root transform against its definition, over a real factor base; the fast path against the general path exactly | `fbtest` |
@@ -956,13 +1030,18 @@ fill, until the q boundary is done (below).
 3. **Nothing else.** One survivor bitmap a side still (the apply for slab n+1
    runs after slab n's intersection in `st_sv`'s order), side 0's record
    index untouched, no transform set added within a q.
-4. **No row tier at I16.** `--fill-rows` defaults to 0 above logI 15
-   (`bench_main.cu`), so the slabbed plans this is for (the NFS@Home I16
-   job, C194, SNFS-301) launch only the walk, `k_fill_atomic`, which is what
-   the probe duplicated. Only an explicit `--fill-rows` on a slabbed plan
-   puts `k_fill_rows` and `k_rows_walk_next` into the ahead fill, unmeasured
-   beside the apply. (Corrected 2026-11-14; this item first said the row
-   tier went with every ahead fill.)
+4. **The row tier at I16 is the card's call, and on a small card there is
+   none.** `--fill-rows` defaults to 4 at logI <= 15, to 0 above logI 16,
+   and at **logI 16** to 4 from `FILL_ROWS_I16_MIN_SMS` (64) SMs and 0
+   below (`bench_main.cu`, resolved at the device query rather than with
+   the other argument defaults). So on a card under 64 SMs the slabbed
+   plans this is for (the NFS@Home I16 job, C194, SNFS-301) launch only the
+   walk, `k_fill_atomic`, which is what the probe duplicated; on an H200 or
+   a 4090 they launch `k_fill_rows` and `k_rows_walk_next` too, inside the
+   ahead fill, unmeasured beside the apply. (Corrected 2026-11-14; this item
+   first said the row tier went with every ahead fill. Corrected again
+   2026-12-02: the I16 default became the card's, and this item still said
+   it was 0 everywhere above logI 15.)
 
 *The ahead fill's launch.* Each of these is a measured way to lose:
 
