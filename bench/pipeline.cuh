@@ -155,8 +155,16 @@ static void pipe_request_stop(void)
  * A file static because the skip is raised three call levels down inside
  * pipe_side_prepare_q, whose return value is already a three-way code; the
  * alternative was an out-parameter threaded through the per-q path for a value
- * only the cap ever reads. Reset at the top of every band. */
-static int g_pipe_need_limbs = 0;
+ * only the cap ever reads. Reset at the top of every band.
+ *
+ * thread_local since --instances: "every band" became several bands at once
+ * in one process, and run_pipeline_impl zeroes this on entry. A sibling
+ * finishing its setup would otherwise wipe a band's accumulated width while
+ * it was still sieving, so the one number the cap exists to put on stderr --
+ * stderr.txt being what a project gets back from a failed result -- could
+ * come out as another instance's, or as 0, which the report tests for and
+ * prints nothing at all for. */
+static thread_local int g_pipe_need_limbs = 0;
 
 /* Record a resume point.
  *
