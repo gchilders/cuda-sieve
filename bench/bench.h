@@ -467,6 +467,11 @@ int  bench_boinc_gpu_device(void);
 int  bench_boinc_resolve_path(const char *option, const char *logical_name,
                               const char **resolved_name);
 void bench_boinc_fraction_done(double fraction_done);
+/* True while the client has this task suspended. The runtime pauses only the
+ * thread that called bench_boinc_init (its SIGALRM handler sleeps on Unix,
+ * SuspendThread on Windows); a thread doing the work elsewhere -- an
+ * --instances pipeline -- must ask and pause itself. 0 outside BOINC. */
+int  bench_boinc_suspended(void);
 /* `status` is the process exit status; `outcome` is what the run actually did,
  * and it is the one that decides how BOINC is told. They are separate because
  * a clean stop exits 0 for the shell -- unattended scripts have always read it
