@@ -3597,13 +3597,21 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const size_t need2 = need + (size_t)nregion_alloc * 4 + 4;
         size_t f2 = 0, t2 = 0;
         PIPE_CK(cudaMemGetInfo(&f2, &t2));
-        if (need2 + PIPE_VRAM_MARGIN > f2) {
+        /* Under --instances, hold back the siblings not yet set up, as the
+         * granted-or-dropped options below do. vram_model.h prices this
+         * second workspace in EVERY instance's footprint, so without the
+         * reserve instance 0 takes it out of instance 1's share and what
+         * instance 1 fails on is a required array. Refusing here instead
+         * says which flag to drop. */
+        const size_t reserve = pipe_inst_reserve();
+        if (need2 + PIPE_VRAM_MARGIN + reserve > f2) {
             fprintf(stderr,
                     "  pipeline: --fill-concurrent needs a second bucket array"
                     " + cursors of %.2f GB and only %.2f GB is free after"
-                    " setup.\n"
+                    " setup%s.\n"
                     "  Drop the flag, or lower the area (J, then logI).\n",
-                    need2 / 1073741824.0, f2 / 1073741824.0);
+                    need2 / 1073741824.0, f2 / 1073741824.0,
+                    reserve ? " and the other instances' share" : "");
             rc = -1;
             goto done;
         }
@@ -3832,10 +3840,19 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         } else {
             size_t f4 = 0, t4 = 0;
             PIPE_CK(cudaMemGetInfo(&f4, &t4));
-            if (ineed + pneed + PIPE_VRAM_MARGIN > f4)
+            /* Hold back the siblings not yet set up, as --q-pipeline and the
+             * two --fill-ahead forms do. vram_model.h counts a granted
+             * --resieve-scan in EVERY instance's modelled footprint, so a
+             * check against raw free VRAM lets instance 0 grant itself one
+             * out of instance 1's share -- and what instance 1 then comes up
+             * short on is a REQUIRED array, so the band fails where the
+             * design intends this feature to switch itself off. */
+            const size_t reserve = pipe_inst_reserve();
+            if (ineed + pneed + PIPE_VRAM_MARGIN + reserve > f4)
                 snprintf(why, sizeof why, "it needs %.2f GB more and %.2f GB"
-                         " is free", (ineed + pneed) / 1073741824.0,
-                         f4 / 1073741824.0);
+                         " is free%s", (ineed + pneed) / 1073741824.0,
+                         f4 / 1073741824.0,
+                         reserve ? " after the other instances' share" : "");
         }
         if (!why[0]) {
             /* as for --q-pipeline: a failure after the check passed falls
