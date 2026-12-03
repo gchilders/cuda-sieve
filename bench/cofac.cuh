@@ -1351,7 +1351,17 @@ typedef struct {
  * event record forces ordering, so this measures the FIRST slice of the first
  * round and nothing else; the rest of the flush is untouched. */
 typedef struct { cudaEvent_t a, b; int armed, fired; } cof_peak_t;
-static cof_peak_t *g_cof_peak;
+/* thread_local for the same reason g_cof_stream below is, and the omission
+ * was worse here: this points at pk0/pk1, which are LOCALS of cofq_flush's
+ * own frame holding events it destroys at `done:`. --instances runs N
+ * pipelines on N host threads, each with its own cofq_flush, so as a plain
+ * static one instance could read a pointer into another instance's dead
+ * frame -- cudaEventRecord on a destroyed event, or a NULL deref against the
+ * `g_cof_peak = NULL` the sibling writes between the arming and the record.
+ * The quieter outcome is the one that would have gone unnoticed: the elapsed
+ * time spans events recorded by the wrong thread on the wrong stream, so the
+ * launch measurement the chunk controller steers on is nonsense. */
+static thread_local cof_peak_t *g_cof_peak;
 
 /* The stream the cross-q queue's flush runs on. 0 is the legacy default
  * stream and the original, fully synchronous behaviour. --cof-async sets it
