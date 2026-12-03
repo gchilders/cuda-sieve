@@ -586,7 +586,14 @@ static inline int inst_manifest_read(const char *path, inst_manifest_t *m)
         }
     }
     fclose(f);
-    if (got != 15 || m->n < 2 || m->n > 4 || m->qmax < m->qmin) {
+    /* PIPE_INSTANCES_MAX, not a literal: this bound is what keeps `n` inside
+     * m->in[], which is declared at that size, and callers then walk
+     * `k < n` over it. A hardcoded 4 is wrong in both directions if anyone
+     * moves the constant -- too small and the feature silently refuses a
+     * manifest it should accept, too large and it hands those callers an
+     * out-of-range index. */
+    if (got != 15 || m->n < 2 || m->n > PIPE_INSTANCES_MAX ||
+        m->qmax < m->qmin) {
         fprintf(stderr, "%s: malformed instance manifest\n", path);
         return -2;
     }

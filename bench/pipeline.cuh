@@ -690,9 +690,16 @@ enum { PIPE_Q_SKIP = 1 };
 /* Rate-limit budgets for the per-slab soft-skip warnings; see the note at the
  * bucket-overflow site for why these are not static locals. Like the other
  * file statics here they are never reset, so a second band in one process
- * inherits the first band's spend and sees only the end-of-band totals. */
-static int g_warned_bucket_ovf = 0;
-static int g_warned_td_trunc   = 0;
+ * inherits the first band's spend and sees only the end-of-band totals.
+ *
+ * ATOMIC because --instances runs N pipelines on N host threads and both of
+ * these are read-modify-written from the sieve path of every one of them. A
+ * plain int loses increments, which overspends a budget whose whole purpose
+ * is to bound how many identical lines reach stderr.txt, and can step past
+ * the `== 8` equality below so the "summarised at end of band" note never
+ * prints -- or prints twice. Relaxed: they order nothing, they only count. */
+static std::atomic<int> g_warned_bucket_ovf{0};
+static std::atomic<int> g_warned_td_trunc{0};
 
 /* Skips that end the run. Past this the build is simply too narrow for the job
  * and the band would emit systematically deficient output; ./normscan says so
@@ -1457,14 +1464,20 @@ static int pipe_side_sieve_join(int side, pside_t *S,
              * reason is gone now that the overflow branch sits in a
              * non-template function; the budget being process-wide is not.
              * Do not "simplify" it back to a static local. */
-            if (g_warned_bucket_ovf < 8)
-                runlog_warn("  side %d: bucket array OVERFLOWED by %u records"
-                            " -- slab skipped%s", side, hov,
-                            ++g_warned_bucket_ovf == 8
-                                ? " (further overflows summarised"
-                                  " at end of band)" : "");
-            else
-                g_warned_bucket_ovf++;
+            /* One fetch_add, then decide from the value it returned: the
+             * old form incremented in one branch and tested in the other,
+             * which is two accesses and a window between them. `nw` is this
+             * overflow's 1-based index, so the first 8 print and the 8th
+             * carries the note, exactly as before. */
+            {
+                const int nw = g_warned_bucket_ovf.fetch_add(
+                                   1, std::memory_order_relaxed) + 1;
+                if (nw <= 8)
+                    runlog_warn("  side %d: bucket array OVERFLOWED by %u"
+                                " records -- slab skipped%s", side, hov,
+                                nw == 8 ? " (further overflows summarised"
+                                          " at end of band)" : "");
+            }
             S->last_sp_mode = -1;
             rc = 1;
             goto done;
@@ -2560,7 +2573,8 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
         return -1;
     }
     if (hflags & TDF_LIST_TRUNCATED) {
-        if (g_warned_td_trunc++ < 4)      /* file scope: see bucket overflow */
+        /* file scope and atomic: see bucket overflow */
+        if (g_warned_td_trunc.fetch_add(1, std::memory_order_relaxed) < 4)
             runlog_warn("  ** %llu large-prime records past the %u/survivor"
                         " cap -- slab skipped", hovf, PIPE_K);
         /* the pass ahead, if any, recorded and enqueued nothing; it stays
