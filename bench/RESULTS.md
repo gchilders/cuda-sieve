@@ -3,6 +3,25 @@
 > **This is a lab notebook, in discovery order, including refuted findings.**
 > For what the siever does *today* — architecture, validated jobs and cards,
 > measured vs projected, open experiments — read **`STATUS.md`** instead.
+>
+> **Finding numbers 115 and 116 were used twice, and this file keeps one of
+> each.** The two trees reunified here numbered findings independently from
+> 115 on, so a commit message older than the merge that says "finding 115" or
+> "finding 116" may mean either tree's. The resolution was to keep the longer
+> continuous run — renumbering 56 findings to spare 2 is absurd — so:
+>
+> - **115** and **116** below are the cado-gpu comparison and its two kernel
+>   fixes, from the tree whose numbering runs unbroken to 171. `plattice.cuh`
+>   cites **this** 116 for the branch-free transform inverse.
+> - The other tree's **116** (a degenerate q-lattice killing a whole band) is
+>   **finding 171** here, and the three comments citing it — `poly.c`,
+>   `pipeline.cuh`, `skipcheck.sh` — were renumbered with it.
+> - The other tree's **115** (ECM stage 2 at D=210) is **not in this file**.
+>   The commit it belongs to is held pending a decision on the stage-2 `D`,
+>   and it will be numbered when it lands rather than reserved now.
+>
+> Renumbered by hand rather than by `sed`: four comments in the tree cited a
+> "finding 116" and only three of them were the ones being moved.
 
 **Hardware:** RTX 5070 (sm_120, 48 SM, 48 MB L2, 99 KB opt-in smem, 672.0 GB/s)
 **Toolchain:** CUDA 13.2.78; sm_120 + sm_89 + sm_86 native, compute_80 PTX (finding 49)
