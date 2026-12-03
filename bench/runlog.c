@@ -182,12 +182,49 @@ static void runlog_fail(const char *what)
     if (L.f) { fclose(L.f); L.f = NULL; }
 }
 
+/* ONE write, not three. runlog_thread_tag gives every --instances pipeline
+ * thread its own record clock, so several threads reach here on the same
+ * period -- and stdio locks per CALL, not across a group, so a record emitted
+ * as prefix, then body, then newline interleaves mid-line with another
+ * thread's. The tag exists precisely so a reader can tell the instances
+ * apart, which a split record defeats. Formatted into one buffer and written
+ * with a single fwrite, which stdio does lock for its duration.
+ *
+ * A record longer than the buffer is TRUNCATED rather than split, which is
+ * the right way round: a short record is readable, a split one corrupts its
+ * neighbour. These are our own format strings, not caller data (runlog_note
+ * carries that, and already writes in one call), and the longest in the tree
+ * is a few hundred bytes. */
 static void runlog_vwrite(const char *prefix, const char *fmt, va_list ap)
 {
+#ifdef RUNLOG_SPLIT_WRITE
+    /* THE CONTROL, and nothing else should ever define this: the three-call
+     * form this replaced. `make runlogcheck DEFS=-DRUNLOG_SPLIT_WRITE` must
+     * FAIL, or the gate is asserting something that was never in doubt. */
     if (!L.f) return;
     if (fprintf(L.f, "%s", prefix) < 0 ||
         vfprintf(L.f, fmt, ap) < 0 ||
         fputc('\n', L.f) == EOF) {
+        runlog_fail("write");
+        return;
+    }
+    if (fflush(L.f)) runlog_fail("flush");
+    return;
+#else
+    char line[2048];
+    int pn, bn;
+    size_t len;
+    if (!L.f) return;
+    pn = snprintf(line, sizeof line, "%s", prefix);
+    if (pn < 0) { runlog_fail("format"); return; }
+    if ((size_t)pn >= sizeof line - 1) pn = (int)sizeof line - 2;
+    bn = vsnprintf(line + pn, sizeof line - (size_t)pn - 1, fmt, ap);
+    if (bn < 0) { runlog_fail("format"); return; }
+    if ((size_t)bn > sizeof line - (size_t)pn - 2)
+        bn = (int)(sizeof line - (size_t)pn - 2);
+    len = (size_t)pn + (size_t)bn;
+    line[len++] = '\n';
+    if (fwrite(line, 1, len, L.f) != len) {
         runlog_fail("write");
         return;
     }
@@ -196,6 +233,7 @@ static void runlog_vwrite(const char *prefix, const char *fmt, va_list ap)
      * buffer. No fsync: the .part and its sidecar are the durable artifacts
      * (ckpt.h) and this file is a record of them, not a substitute. */
     if (fflush(L.f)) runlog_fail("flush");
+#endif
 }
 
 void runlog_note(const char *key, const char *fmt, ...)

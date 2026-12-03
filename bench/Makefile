@@ -569,6 +569,12 @@ stoptest: stoptest.c platform.h platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_L
 wdtest: wdtest.c watchdog.h watchdog.o runlog.o platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 	$(CC) $(CFLAGS) -o $@ wdtest.c watchdog.o runlog.o platform.o -ldl -lm -pthread
 
+# The run log under several writers. CPU-only. --instances gives every
+# pipeline thread its own record clock, so concurrent writers to one FILE* are
+# the design, and stdio locks per call rather than per record.
+runlogtest: runlogtest.c runlog.h runlog.o platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -o $@ runlogtest.c runlog.o platform.o -ldl -lm -pthread
+
 # Saved tuning's rules (tuned.c): the file format, the allowlist, the key, each
 # family's explicit-flag rule and the declines. CPU-only, like stoptest.
 tunedtest: tunedtest.c tuned.h tuned.o
@@ -590,14 +596,14 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 -include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d) fbgen_gpu.d
 
 clean:
-	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest wdtest tunedtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest wdtest runlogtest tunedtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck wdcheck tunedcheck tunecheck mulcheck xfcheck cofcheck instcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
+.PHONY: all clean check ckptcheck stopcheck wdcheck runlogcheck tunedcheck tunecheck mulcheck xfcheck cofcheck instcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck wdcheck tunedcheck tunecheck mulcheck xfcheck cofcheck instcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
+check: all ckptcheck stopcheck wdcheck runlogcheck tunedcheck tunecheck mulcheck xfcheck cofcheck instcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
@@ -643,6 +649,23 @@ stopcheck: stoptest
 wdcheck: wdtest
 	@for c in solo mask idle helper; do ./wdtest $$c || exit 1; done
 	@echo "wdcheck: all four cases passed"
+
+# Four threads hammering runlog_record, then every record checked for being
+# ONE whole line. ~1 s, no GPU.
+#
+# THE CONTROL IS `make runlogcheck DEFS=-DRUNLOG_SPLIT_WRITE`, which restores
+# the prefix/body/newline form this replaced and must FAIL. Without it the
+# gate asserts a property that three separate stdio calls can satisfy by luck
+# on a quiet machine.
+# THE LOG GOES TO A LOCAL TEMP DIRECTORY, NOT THE SOURCE TREE, and that is
+# load-bearing rather than tidiness: with the log on a shared network
+# filesystem the control spliced zero of 16,000 records and PASSED. Each
+# record ends in an fflush, so a slow write holds the stream lock far longer
+# than the gaps between the three calls, and the race has no window left.
+# runlogtest.c carries the measurement.
+runlogcheck: runlogtest
+	@d=`mktemp -d`; ./runlogtest $$d/runlog.log; rc=$$?; \
+	 rm -f $$d/runlog.log; rmdir $$d; exit $$rc
 
 # Saved tuning (tuned.h). A CPU gate: no card.
 tunedcheck: tunedtest
