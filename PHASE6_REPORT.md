@@ -2,10 +2,11 @@
 
 Status 2026-12-04. **Items 1 and 3 are done. Item 3 confirms the mechanism
 exactly and finds one bounded edge effect; item 1 has been RE-MEASURED on
-three cards and its first answer was wrong -- the gain is ~25% at k=2, not
-7.4%.** No product code has been changed. Measurements on a T4 (sm_75), an
-A100 (sm_80) and an H200 (sm_90) on Turing, jobs `oracle/input.job` (c183,
-GNFS, logI 15, 288 q) and `oracle/c143.job` (logI 13, 900 q).
+three cards and its first answer was wrong -- the gain is ~24% at k=2 and ~36%
+at k=4, not 7.4%/11.1%.** No product code has been changed. Measurements on a
+T4 (sm_75), an A100 (sm_80) and an H200 (sm_90) on Turing, with every core
+probed first (section 1, error 2), jobs `oracle/input.job` (c183, GNFS, logI
+15, 288 q) and `oracle/c143.job` (logI 13, 900 q).
 
 ---
 
@@ -21,16 +22,16 @@ relations. So
 
 with `A` the algebraic side's sieve cost and `W` the whole wall clock per q.
 
-**THE FIRST VERSION OF THIS SECTION PRICED IT AT 7.4% AND WAS WRONG, FOR TWO
-SEPARATE REASONS. The measurement that was supposed to add a second datapoint
-removed the first one instead.**
+**THE FIRST VERSION OF THIS SECTION PRICED IT AT 7.4% AND WAS WRONG TWICE
+OVER.** Both errors were in the rig, not in the siever, and the second one
+took two tries to find.
 
-### Reason 1: a per-q stage time is not a share of wall when two q overlap
+### Error 1: a per-q stage time is not a share of wall when two q overlap
 
 `--q-pipeline` is on by default and puts two special-q in flight, so a q's
 device stage times include the card being shared with the other q. The band
 summary says so in its own words -- *only wall clock per q is additive*. On the
-H200 the error hid, because there the sieve is a tenth of wall and the
+H200 the error hid, because there the sieve looked like a tenth of wall and the
 overshoot stayed under 100%. On a T4 it went over and became visible:
 
     A 209.5 + R 137.6 = sieve 347.2 ms/q   against   wall 279.5 ms/q
@@ -40,64 +41,73 @@ overshoot stayed under 100%. On a T4 it went over and became visible:
 the result.** Every number below is taken with `--no-q-pipeline`, where the
 stages really are additive, and the shipped-default wall is reported beside it.
 
-### Reason 2: the H200 is not a fast card here, it is a broken measurement
+### Error 2: Slurm pinned every job to one core, and on the H200 node that
+### core is 7.9x slower than the other 63
 
-All three cards do **identical work** -- 82,473.3 two-sided survivors/q,
-1,944.77 cofactorisation candidates/q, 8.281 relations/q, 13,438 relations over
-the band, on the same binary from the same tree. Yet:
+The H200 band reported **81.4 ms/q of `host: unaccounted`** inside the
+TD+classify bracket -- 76% of its wall -- which the T4 and A100 did not have at
+all on identical work. The obvious reading, and the one this report carried for
+one commit, was that the project's fastest card had a host-side performance
+defect.
 
-| c183, 288 q, shipped defaults | T4 (sm_75) | A100 (sm_80) | H200 (sm_90) |
-|---|---|---|---|
-| wall clock per q | 279.46 ms | **35.38 ms** | 106.46 ms |
-| sieve, both sides | 343.78 | 52.49 | 29.11 |
-| TD + classify, wall | 272.49 | 30.88 | 101.44 |
-| ... of which device total | 272.112 | 32.037 | 18.890 |
-| ... of which **host: unaccounted** | **-0.415** | **-1.949** | **+81.382** |
+It did not. On Turing, Slurm narrows only the **affinity mask**: the cgroup
+cpuset is the whole node (`0-63`), and the mask is a **single CPU, the
+highest-numbered one**, whatever `--cpus-per-task` says. `taskset` walks off
+it, and that is what exposed this:
 
-**The H200 has 81.4 ms/q of host time inside the TD+classify bracket that
-neither other card has at all**, and it is 76% of that card's wall. Its sieve
-is the fastest of the three (29.11 ms against the A100's 52.49) and its wall is
-three times the A100's. This reproduces across three independent runs on two
-days, and the node is not CPU-starved (64 cores, 24 allocated, load 8.85).
+| h200-4u-0-1, dependent add chain | cpu 0 | 1 | 8 | 16 | 32 | 48 | **63** |
+|---|---|---|---|---|---|---|---|
+| 300M iterations | 79.0 | 74.2 | 81.0 | 74.1 | 75.2 | 81.3 | **595.1 ms** |
 
-It is **not** "a fast card where host work dominates", which is what the first
-version of this section concluded: the A100 is also fast, also finishes the
-sieve quickly, and shows **zero** unaccounted host time. Whatever it is, it is
-specific to that card or that node, it is not inherent to being fast, and it
-has nothing to do with the symmetry work -- **but it set the price of this
-whole optimisation, because section 1 originally measured only there.**
+**Exactly one bad core in 64, and it is the one Slurm hands out.** Probing all
+cores on each node: the T4 spans 101.5-116.1 ms and the A100 144.5-174.1,
+both uniform; the H200 spans **73.9 to 581.1**, with cpu 63 the sole outlier at
+7.9x. So the H200 node has the **fastest** CPUs of the three and was being
+measured on its only slow one. `scaling_cur_freq` reported 3.9 GHz for that
+core throughout, so the frequency counter is no help.
 
-That is a performance finding this project should want in its own right and is
-not pursued here; see section 12.
+Re-running the identical band with the cores probed and cpu 63 excluded:
 
-### The gain, on the two cards that measure cleanly
+| H200, c183, 288 q | on cpu 63 | on good cores |
+|---|---|---|
+| wall clock per q | 106.46 ms | **21.34 ms** |
+| `host: unaccounted` | +81.382 | **-1.284** |
+| first-q reconstruction gate | 217.9 ms | 26.2 ms |
 
-`--no-q-pipeline`, where `A + R = sieve <= wall`:
+**Five times faster, and the anomaly is gone rather than reduced.** The T4 and
+A100 reruns moved by less than 0.4% -- they were never affected, because their
+nodes have no bad core.
+
+### The gain
+
+`--no-q-pipeline`, where `A + R = sieve <= wall`, all three cards with cores
+probed:
 
 | | A (side 1) | R (side 0) | sieve | wall | sieve/wall | A/(A+R) | **k=2** | **k=4** |
 |---|---|---|---|---|---|---|---|---|
-| **c183, logI 15** | | | | | | | | |
-| T4 | 152.953 | 107.604 | 260.56 | 285.38 | 91.3% | 58.7% | **26.8%** | **40.2%** |
-| A100 | 23.056 | 13.612 | 36.67 | 46.89 | 78.2% | 62.9% | **24.6%** | **36.9%** |
-| *H200* | *13.837* | *8.256* | *22.09* | *212.74* | *10.4%* | *62.6%* | *3.3%* | *4.9%* |
-| **c143, logI 13** | | | | | | | | |
-| T4 | 8.377 | 5.295 | 13.67 | 16.75 | 81.6% | 61.3% | **25.0%** | **37.5%** |
-| A100 | 3.965 | 2.463 | 6.43 | 8.43 | 76.3% | 61.7% | **23.5%** | **35.3%** |
-| *H200* | *2.589* | *1.550* | *4.14* | *44.82* | *9.2%* | *62.6%* | *2.9%* | *4.3%* |
+| **c183, logI 15, 288 q** | | | | | | | | |
+| T4 (sm_75) | 153.336 | 107.657 | 260.99 | 285.14 | 91.5% | 58.8% | **26.9%** | **40.3%** |
+| A100 (sm_80) | 22.983 | 13.756 | 36.74 | 46.91 | 78.3% | 62.6% | **24.5%** | **36.8%** |
+| H200 (sm_90) | 14.206 | 8.243 | 22.45 | 29.68 | 75.6% | 63.3% | **23.9%** | **35.9%** |
+| **c143, logI 13, 900 q** | | | | | | | | |
+| T4 | 8.373 | 5.294 | 13.67 | 16.70 | 81.9% | 61.3% | **25.1%** | **37.6%** |
+| A100 | 3.964 | 2.464 | 6.43 | 8.50 | 75.6% | 61.7% | **23.3%** | **35.0%** |
+| H200 | 2.480 | 1.548 | 4.03 | 5.44 | 74.1% | 61.6% | **22.8%** | **34.2%** |
 
-**The T4 and A100 agree to within 2 points across two jobs and a 17x speed
-range: k=2 is worth about 25% of wall and k=4 about 37%.** The H200 row is
-printed in italics because it is the 81 ms, not the card.
+**All six measurements agree: k=2 is worth 22.8-26.9% of wall and k=4 is worth
+34.2-40.3%, across a 13x range of wall clock per q** (21.34 ms on the H200 to
+279.43 on the T4, shipped defaults). The saving is essentially
+hardware-independent, because `A/(A+R)` sits at 59-63% and `sieve/wall` at
+74-92% on every card.
 
 Priced instead against each card's **shipped-default** wall -- the wall a user
 actually gets, where `--q-pipeline` hides some of the sieve behind other work
--- the same removed work is worth 27.4% / 32.6% at k=2 on c183 and 27.3% /
-36.9% on c143. The true figure is between the two models; both are far above
-7.4%.
+-- the same removed work is worth 27.4% / 32.6% / 33.3% at k=2 on c183. The
+true figure is between the two models; both are far above 7.4%.
 
 **The plan's `A ~ R` guess was right, and its implicit assumption that the
-sieve dominates the q was right too.** The sieve is 76-91% of wall on both
-clean cards. It was the first measurement that said otherwise.
+sieve dominates the q was right too.** The sieve is three quarters of wall or
+more on every card measured. It was only ever the rig that said otherwise.
 
 ### The optimistic branch is still refuted
 
@@ -105,8 +115,7 @@ The plan allowed that "if the linear side is checked only at the symmetric
 side's survivors it approaches `(k-1)/k`". **This tree already does that and it
 does not approach anything of the sort.** `--fill-gate` and `--norm-gate` are
 both on by default and side 0 is still 37-41% of the sieve on every card
-measured. Pricing the gates by turning them off, on the H200 (the gate ratio is
-a device property and survives that card's host problem):
+measured. Pricing the gates by turning them off:
 
 | c183, side 0 | transform | fill | apply | total |
 |---|---|---|---|---|
@@ -245,20 +254,22 @@ which symmetry was detected and the orbit sizes, the way the gate lines do.
 
 ## 5. Where this leaves the decision
 
-On the two cards that measure cleanly the optimisation is worth **about 25% of
-wall at k=2 and 37% at k=4**, against an implementation that touches the
-special-q lattice, the sieve's two-sided structure, and the survivor mapping --
+The optimisation is worth **about 24% of wall at k=2 and 36% at k=4**, and all
+six measurements -- three cards, two jobs, a 13x range of wall clock per q --
+agree inside 4 points. It is against an implementation that touches the
+special-q lattice, the sieve's two-sided structure, and the survivor mapping:
 the areas the merge has just finished moving.
 
 **The recommendation this section used to carry has been carried out, and it
 reversed the recommendation.** It said to repeat the split on a slow card, and
 that if the sieve's share of wall roughly doubled there the work was worth
-scheduling. It more than doubled: 10.4% on the H200 against 91.3% on a T4 and
-78.2% on an A100 -- and the reason is not the card's speed but 81 ms/q of
-unaccounted host time that only the H200 has (section 1).
+scheduling. It went from an apparent 10% to a measured 74-92% on every card
+including the H200 -- and the reason was never the hardware. It was two rig
+errors: per-q stage times summed across an overlapping pipeline, and Slurm
+pinning the job to the one slow core in 64 on the H200 node.
 
-So the idea is **not** smaller than it looks. It was measured once, on the one
-machine in reach that answers this question wrongly.
+So the idea is **not** smaller than it looks. It was measured once, through a
+rig that answered the question wrongly in two independent ways.
 
 ---
 
@@ -529,10 +540,19 @@ decomposition whose parts add up:
     ./bench ... --no-q-pipeline --verbose-q --relations OUT  # A, R, sieve, wall
 
 `A` and `R` are the means of the `side 1:` and `side 0:` lines; `wall clock
-per q` and `sieve, both sides` come from the band summary. **Check that
-`sieve <= wall` before dividing them** -- with `--q-pipeline` on it is not,
-and that is how the first version of section 1 went wrong. The band summary's
-`host: unaccounted` line is what exposed the H200.
+per q` and `sieve, both sides` come from the band summary. **Two checks, both
+of which this report failed once:**
+
+- **`sieve <= wall` before dividing them.** With `--q-pipeline` on it is not,
+  because two q overlap; that is error 1.
+- **Probe the cores and `taskset` onto good ones** before timing anything on
+  Turing, and print what was excluded. Slurm's affinity mask is one core and
+  on `h200-4u-0-1` it is the only slow one in 64; that is error 2. A
+  300M-iteration dependent add chain per core is ~0.1 s, so a 64-core node
+  costs six seconds to clear.
+
+The band summary's own `host: unaccounted` line is what made error 2 visible
+at all -- it was +81.4 ms/q on the bad core and is -1.3 on a good one.
 
 **Seven traps hit while building this, each of which looked like a result:**
 
@@ -597,13 +617,14 @@ bounded.
 What is left is whether it is worth building, and the numbers that decide that
 are all now measured or bounded:
 
-- **About 25% of wall at k=2 and 37% at k=4**, agreeing within 2 points on a
-  T4 and an A100 across two jobs and a 17x speed range. The 7.4% this report
-  carried until the slow-card measurement was an artifact of one node.
+- **About 24% of wall at k=2 and 36% at k=4**, from six measurements -- a T4,
+  an A100 and an H200, two jobs each -- agreeing inside 4 points across a 13x
+  range of wall clock per q. The 7.4% this report carried until the slow-card
+  measurement was two rig errors, not a property of any card.
 - **k=4 only at SNFS difficulty under ~100 or over ~300.** The degree that
   makes an irreducible polynomial both even and reciprocal is a multiple of 4,
   and the middle of the range is degrees 5 and 6. The mid-range jobs get k=2,
-  i.e. ~25%.
+  i.e. ~24%.
 - **Applicability is narrow and structural**: SNFS only, and only where the
   exponent is an exact multiple of the degree, which is also what makes the
   coefficients tiny. No GNFS polynomial from a search will ever be symmetric.
@@ -623,17 +644,19 @@ rather than a prototype of one.
 
 **The recommendation has reversed.** It was "measure a slower card before
 building, and if the sieve's share does not roughly double, record this as
-measured-and-declined". The slower cards were measured and the share went from
-10% to 78-91%. A quarter of wall on every mid-range SNFS job, and well over a
-third on the orbit-4 ones, is worth the implementation -- with the caveat that
-it only ever applies to SNFS polynomials whose exponent is an exact multiple of
-their degree.
+measured-and-declined". It was measured on three cards and the share went from
+an apparent 10% to 74-92% everywhere. A quarter of wall on every mid-range SNFS
+job, and over a third on the orbit-4 ones, is worth the implementation -- with
+the caveat that it only ever applies to SNFS polynomials whose exponent is an
+exact multiple of their degree.
 
-**A separate finding, not part of this decision and worth more than it:** the
-H200 spends **81.4 ms/q of unaccounted host time** inside the TD+classify
-bracket on c183 -- 76% of its wall -- which the T4 and A100 do not spend at all
-on identical work. Its sieve is the fastest of the three and its wall is three
-times the A100's. That is the project's fastest card running at a third of the
-speed of a card two generations older, for reasons that have nothing to do with
-symmetry, and it has been sitting in this report's own first measurement the
-whole time.
+**A measuring-rig finding that is not about this project at all, and cost this
+report a wrong commit:** on Turing, Slurm narrows only the affinity mask --
+the cgroup cpuset is the whole node -- and hands every job the
+highest-numbered core, whatever `--cpus-per-task` says. On `h200-4u-0-1` that
+core, and only that core out of 64, is **7.9x slower than the rest**. It
+tripled the apparent wall clock of a band, produced 81.4 ms/q of
+`host: unaccounted` that read exactly like a defect in this siever on the
+project's fastest card, and reported 3.9 GHz in `scaling_cur_freq` while doing
+it. **Probe the cores and `taskset` before timing anything there.** The probe
+costs six seconds on a 64-core node and says what it excluded.
