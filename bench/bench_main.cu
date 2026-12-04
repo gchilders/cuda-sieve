@@ -337,6 +337,27 @@ static void usage(void)
 "                   [on with several slabs per q, else off]\n"
 "  --resieve-rows / --no-resieve-rows  resieve the --fill-rows tier row by\n"
 "                   row too         [on at logI <= " BENCH_STR(RESIEVE_ROWS_LOGI_MAX) ", else off]\n"
+"  --sym / --no-sym  --pipeline only; when the ALGEBRAIC polynomial is even\n"
+"                   (odd coefficients zero) or reciprocal (c_k == c_{d-k}, at\n"
+"                   skew 1), one algebraic sieve serves a whole orbit of\n"
+"                   special-q: the symmetry carries the q-lattice of one root\n"
+"                   of f mod q onto that of another root of the same q, and\n"
+"                   only the rational side is then sieved per q.  A follower\n"
+"                   is sieved on the leader's basis MAPPED, so its i window\n"
+"                   differs by one column from the basis it would have been\n"
+"                   given: a --sym band is NOT byte-identical to a --no-sym\n"
+"                   one.  Turns --fill-ahead and --slab-fill-ahead off.\n"
+"                   Nothing is shared on a polynomial with no symmetry, where\n"
+"                   the two are the same run.                          [on]\n"
+"  --sym-no-reuse   --sym's CONTROL: group the orbits and map every\n"
+"                   follower's basis exactly as --sym does, but never read a\n"
+"                   leader's sieve back, so every special-q is sieved in\n"
+"                   full.  Differs from --sym in the follower path and in\n"
+"                   nothing else, so the relations must be byte-identical --\n"
+"                   which is what makes a follower that CANNOT share (a\n"
+"                   resume landing mid-orbit, a leader passed over on norm\n"
+"                   width, a leader whose slab overflowed) safe.  Keeps none\n"
+"                   of --sym's saving; a diagnostic, not a tuning knob.\n"
 "  --fill-gate / --no-fill-gate  --pipeline only; side 0's fill stores\n"
 "                   records only under side 1's survivors\n"
 "                   [on, off under --fill-concurrent, which refuses it]\n"
@@ -1935,6 +1956,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
     cfg.row_cap = 1;
     cfg.q_pipeline = -1;   /* resolved with the fill defaults below */
+    cfg.sym = 1;           /* used where the polynomial has a symmetry */
+    cfg.sym_reuse = 1;     /* --sym-no-reuse is --sym's control, not a knob */
+    cfg.sym_have = 0;      /* what poly_symmetry finds, filled after poly_load */
     cfg.cof_async = 1;
     cfg.fill_ahead = -1;   /* resolved with --q-pipeline */
     cfg.slab_fill_ahead = -1;   /* this card's default, resolved at the device query */
@@ -2130,6 +2154,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         }
         else if (!strcmp(argv[i], "--fill-skip57")) { cfg.fill_skip57 = 1; }
         else if (!strcmp(argv[i], "--no-fill-skip57")) { cfg.fill_skip57 = 0; }
+        else if (!strcmp(argv[i], "--sym")) { cfg.sym = 1; }
+        else if (!strcmp(argv[i], "--no-sym")) { cfg.sym = 0; }
+        else if (!strcmp(argv[i], "--sym-no-reuse")) { cfg.sym_reuse = 0; }
         else if (!strcmp(argv[i], "--fill-gate")) { cfg.fill_gate = 1; }
         else if (!strcmp(argv[i], "--no-fill-gate")) { cfg.fill_gate = 0; }
         else if (!strcmp(argv[i], "--resieve-rows")) { cfg.resieve_rows = 1; }
@@ -2990,6 +3017,57 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         fprintf(stderr, "warning: %s has no n: line, so whether its two"
                 " polynomials belong to the same number cannot be checked\n",
                 polypath);
+    /* --sym: a symmetry of the ALGEBRAIC polynomial carries the q-lattice of
+     * one root of f mod q onto that of another root of the same q, so one
+     * algebraic sieve can serve a whole orbit of special-q.  Reported even
+     * when it will not be used: that a job HAS the property is worth knowing,
+     * and it is the only place the reader can see that --no-sym is doing
+     * something.  Tested on the exact integer coefficients (sym.c). */
+    cfg.sym_have = poly_symmetry(&POLY);
+    if (cfg.sym_have)
+        printf("  the algebraic polynomial is %s%s\n", sym_name(cfg.sym_have),
+               cfg.sym ? "" : " -- not used (--no-sym)");
+    if (cfg.sym && cfg.sym_have && cfg.pipeline && cfg.sq_side == 1) {
+        /* THE OVERLAP OPTIONS COME OFF, and this is the one place it is
+         * decided.  Each of them issues side 1 for a DIFFERENT special-q than
+         * the slab loop is working on -- --fill-ahead a whole q early,
+         * --slab-fill-ahead a slab early into the other workspace,
+         * --fill-concurrent before side 1 is joined at all -- and a
+         * follower's side 1 must not be issued at all.  --q-pipeline stays:
+         * it issues both sides of the NEXT q at a point where that q's own
+         * mode is already known, which is the one the sharing can answer for.
+         *
+         * `sq_side == 1` because the sharing itself is gated on it
+         * (pipeline.cuh): the symmetry is the ALGEBRAIC polynomial's, and a
+         * side-0 special-q gets one root per q from a degree-1 polynomial, so
+         * every orbit is a singleton and there is no follower to protect.
+         * Without that test a symmetric poly sieved with --sq-side 0 paid
+         * --fill-ahead's ~3.6% and was refused --fill-concurrent outright,
+         * for a feature that cannot engage.  sq_side is parsed well above
+         * here, so this reads the user's value and not the default.
+         *
+         * Said out loud, with what it costs, rather than resolved silently:
+         * --fill-ahead was measured at ~3.6% of a c135 band, against the
+         * ~24% at orbit size 2 that sharing is for. */
+        if (cfg.fill_concurrent) {
+            fprintf(stderr, "--fill-concurrent cannot run with --sym: it"
+                    " issues side 0 before side 1's bitmap exists, and --sym's"
+                    " followers have no side 1 of their own.\n"
+                    "Drop one of the two (--no-sym keeps --fill-concurrent).\n");
+            return 1;
+        }
+        /* Printed unconditionally, not only when one of them was asked
+         * for.  --slab-fill-ahead is still -1 here -- its default is the
+         * card's and is resolved at the device query, which is BELOW this
+         * point -- so a test of what was asked for cannot see the default it
+         * is about to suppress.  Pinning it to 0 is what suppresses it: the
+         * resolution only fills in a negative. */
+        printf("  --sym: --fill-ahead and --slab-fill-ahead off, because they"
+               " issue a side-1 sieve for a q the slab loop has not reached;"
+               " --q-pipeline is unaffected\n");
+        cfg.fill_ahead = 0;
+        cfg.slab_fill_ahead = 0;
+    }
 
     /* ---- sieve parameters: explicit flag > job file > derived > refuse ----
      *
@@ -3761,7 +3839,10 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 /* One validator serves q-lists, generated ranges and the
                  * single-q path. Besides primality it checks the exact root and
                  * reduces rho before qlat_build can narrow it to int64_t. */
-                qsel_t ent;
+                /* zero-initialised: --sym's grouping fields are the
+                 * pipeline's to fill, and sym_map == 0 is "sieve this q in
+                 * full", which is what every selection starts as. */
+                qsel_t ent = {};
                 ent.q = qq; ent.rho = rr;
                 if (validate_qsel_or_report(&ent, &POLY, cfg.sq_side,
                                             cfg.qlist, lno)) {
@@ -3784,6 +3865,16 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             fclose(f);
             if (!nq) { fprintf(stderr, "%s: no `q rho` pairs\n", cfg.qlist); return 1; }
             printf("band: %u special-q from %s\n", nq, cfg.qlist);
+            /* --sym: into orbit order HERE, before the resume scan below.
+             * That scan drops the already-sieved prefix BY POSITION, so the
+             * list has to be in the order the band consumes it first -- with
+             * the grouping done later, inside the sieve loop, the prefix it
+             * dropped was the wrong set and a resumed band silently skipped
+             * or repeated special-q. */
+            if (cfg.sym && cfg.sym_have &&
+                sym_group_qlist(cfg.sym_have, ql, nq)) {
+                free(ql); return 1;
+            }
             /* A list is resumed by POSITION, not by q: the checkpoint names the
              * exact (q, rho) pair that was next, and the list may legitimately
              * repeat a q with different roots. An entry that is not in this
@@ -3836,6 +3927,13 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             qgen = sqgen_create(&POLY, cfg.sq_side, cfg.qmin, cfg.qmax,
                                 cfg.resume ? 0 : cfg.nq_max);
             if (!qgen) return 1;
+            /* --sym: BEFORE the first pull and before the resume wind below,
+             * so that the stream this winds through is the stream the band
+             * emits.  Set on the generator rather than applied downstream
+             * for exactly that reason. */
+            if (sqgen_set_symmetry(qgen, cfg.sym ? cfg.sym_have : 0u)) {
+                sqgen_free(qgen); return 1;
+            }
             ql = (qsel_t *)malloc(sizeof(*ql));
             if (!ql) { sqgen_free(qgen); return 1; }
             qr = sqgen_next(qgen, ql);
@@ -3903,6 +4001,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         if (!cfg.qlist && !qrange_set) {
             ql = (qsel_t *)malloc(sizeof(*ql));
             if (!ql) return 1;
+            *ql = (qsel_t){};
             ql[0].q = q;
             ql[0].rho = rho;
             if (validate_qsel_or_report(ql, &POLY, cfg.sq_side,

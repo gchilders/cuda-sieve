@@ -41,6 +41,7 @@ bench/slabtest
 bench/tunedtest
 bench/multest
 bench/xftest
+bench/symcheck
 # wintest.bat outputs (cross-platform byte-comparison harness)
 bench/wintest.dat*
 bench/wintest.out

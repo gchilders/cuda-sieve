@@ -325,6 +325,51 @@ int rfb_build(const poly_t *P, uint32_t lim, int maxbits, double scale, fb_t *fb
 
 int poly_load(const char *path, poly_t *P);
 
+/* ---- symmetric algebraic polynomials (sym.c) -------------------------- */
+
+/* F(-a,b) = F(a,b) and F(b,a) = F(a,b).  Each carries the q-lattice of one
+ * root of f mod q onto that of another root of the same q, which lets one
+ * algebraic sieve serve the whole orbit.  See sym.c for why the follower is
+ * given the leader's basis MAPPED rather than its own reduction, and why
+ * SYM_RECIP is refused away from skew 1. */
+#define SYM_EVEN        1u
+#define SYM_RECIP       2u
+/* An orbit has at most 4 members, but a q has up to deg roots and they are
+ * grouped a whole q at a time. */
+#define SYM_MAX_ROOTS   16
+#define SYM_NO_ROOT     (~(uint64_t)0)
+
+/* One special-q of an orbit.  map is 0 for the member that is actually
+ * sieved and the symmetry carrying its basis to this one otherwise;
+ * leader_rho names that member, so a follower's basis can be rebuilt from
+ * nothing but this struct. */
+typedef struct {
+    uint64_t q, rho;
+    uint64_t leader_rho;
+    unsigned map;
+} symq_t;
+
+/* Which symmetries the ALGEBRAIC polynomial has, by exact integer test on
+ * the decimal coefficients poly_load stored.  Never reads P->c. */
+unsigned poly_symmetry(const poly_t *P);
+const char *sym_name(unsigned flags);
+
+/* The root map: SYM_RECIP (rho -> 1/rho) first, then SYM_EVEN (rho -> -rho),
+ * the order sym_map_qlat composes its basis maps in.  SYM_NO_ROOT when the
+ * image is not an affine root (only rho = 0 under SYM_RECIP). */
+uint64_t sym_image_root(unsigned map, uint64_t q, uint64_t rho);
+
+/* Group one q's roots into orbits, leaders first, each leader immediately
+ * followed by its orbit.  Returns the number written, which is n. */
+uint32_t sym_order_roots(unsigned have, uint64_t q, const uint64_t *roots,
+                         uint32_t n, symq_t *out);
+
+/* The leader's reduced basis, mapped: a basis of rho_image's q-lattice in
+ * which cell (i,j) carries the same algebraic norm as the leader's (i,j).
+ * Returns -1 if the result is not a basis of that lattice, which is checked
+ * rather than trusted. */
+int sym_map_qlat(const qlat_t *L, unsigned map, uint64_t rho_image, qlat_t *out);
+
 /* Everything the apply kernel needs to compute log2|F(a,b)| in fp32.
  * See poly.c for why the homogeneous normalisation is mandatory. */
 typedef struct {
@@ -762,6 +807,35 @@ typedef struct {
      * Output-identical by construction. Default on (bench_main resolves -1);
      * off under --fill-concurrent and --qspan. */
     int      q_pipeline;
+    /* --sym / --no-sym: share ONE algebraic sieve across an orbit of special-q
+     * when the algebraic polynomial is symmetric.  sym is what was asked for
+     * (default 1: use it where it exists); sym_have is what poly_symmetry
+     * found, which bench_main fills and the pipeline reports.  See sym.c.
+     *
+     * It changes which (a,b) the band samples -- a follower is given the
+     * leader's basis MAPPED, so its i window differs from the one qlat_build
+     * would have reduced for it by one column -- so a run with it on is NOT
+     * byte-identical to a run with it off.  On a non-symmetric polynomial
+     * sym_have is 0, nothing is shared, and the two are the same run. */
+    int      sym;
+    unsigned sym_have;
+    /* --sym-no-reuse: THE CONTROL FOR --sym, and the only way to exercise its
+     * central invariant deterministically.  The band still detects the
+     * symmetry, still groups each q's roots into orbits, and still hands
+     * every follower the leader's MAPPED basis -- it simply never reads the
+     * leader's sieve back, so every q is sieved in full.
+     *
+     * That makes it the one configuration differing from --sym in the
+     * follower path and in nothing else, so the two must emit byte-identical
+     * relations.  That is what "a follower which cannot share changes
+     * nothing" means, and a resume landing mid-orbit, a leader passed over on
+     * norm width and a leader whose slab overflowed all rest on it.  A stop
+     * point cannot be relied on to produce any of them: an orbit lives
+     * entirely inside one q, so most stops do not cut one at all.
+     *
+     * Default 1.  A diagnostic, not a tuning knob -- with it off the band
+     * does the full sieve and keeps none of --sym's saving. */
+    int      sym_reuse;
     /* --q-prep: where --q-pipeline prepares the next special-q -- before this
      * q's last join (JOIN), during its trial division (TD), or TD only when
      * the sieve has already finished by then and there is no wait to hide
@@ -1322,7 +1396,23 @@ int norm_interp_shape_ok(int logI, int log_region, uint32_t nth)
  * Returns 0 on success. */
 /* One special-q of the band: the prime and a root of f mod it. las prints the
  * pair; the oracle captures carry it in their `# q = (q, rho, side)` headers. */
-typedef struct { uint64_t q, rho; } qsel_t;
+typedef struct {
+    uint64_t q, rho;
+    /* --sym: 0 when this special-q is sieved in full.  Otherwise the
+     * symmetry carrying sym_leader_rho's basis to this one, so that the
+     * algebraic sieve of the orbit's leader serves this member too.
+     *
+     * SET BY THE SOURCE -- sqgen_set_symmetry for a generated range,
+     * sym_group_qlist for a list -- so that the order a band EMITS its
+     * special-q in is the order its source produces them in.  It was once
+     * the sieve loop's, and then the two orders differed: bench_main's
+     * resume winds the source forward to the checkpoint's (q, rho), so a
+     * resumed band skipped the selections the grouping had moved later and
+     * re-sieved the ones it had moved earlier, silently, with exit 0.
+     * qsel_validate leaves these alone. */
+    uint64_t sym_leader_rho;
+    unsigned sym_map;
+} qsel_t;
 
 /* Validate and canonicalise one special-q selection before it is allowed to
  * build a q-lattice. Success reduces rho modulo q. The root is checked against
@@ -1339,6 +1429,14 @@ typedef enum {
 
 qsel_validate_result_t qsel_validate(qsel_t *sel, const poly_t *P, int side);
 
+/* The same grouping applied in place to a --qlist, one maximal run of equal
+ * q at a time (a run longer than SYM_MAX_ROOTS is grouped in pieces, exactly
+ * as a q with more roots than that would be).  Returns -1 if a run does not
+ * group to its own length, which cannot happen and is checked anyway.  Safe
+ * on a list truncated by --nq: a run is reordered within itself, so the set
+ * of selections never changes. */
+int sym_group_qlist(unsigned have, qsel_t *list, uint32_t n);
+
 /* Streaming special-q generator.  The factor base and special-q stream are
  * deliberately independent: lim bounds the ideals used to sieve and trial
  * divide, while this enumerates prime q and computes roots of the selected
@@ -1347,6 +1445,13 @@ qsel_validate_result_t qsel_validate(qsel_t *sel, const poly_t *P, int side);
 typedef struct sqgen sqgen_t;
 sqgen_t *sqgen_create(const poly_t *P, int side, uint64_t qmin, uint64_t qmax,
                       uint32_t nqmax);
+/* --sym: emit each q's roots grouped into symmetry orbits, leader first,
+ * filling sym_map and sym_leader_rho.  Call it before the first sqgen_next;
+ * `have` is what poly_symmetry found, 0 to emit in plain root order.  The
+ * grouping belongs here because the whole root set of one q is in hand at
+ * once, and because a resume winds THIS stream forward to the checkpoint.
+ * Returns -1, and changes nothing, if the generator has already emitted. */
+int sqgen_set_symmetry(sqgen_t *G, unsigned have);
 /* 1 writes the next (q,rho), 0 means exhausted, -1 means failure. */
 int sqgen_next(sqgen_t *G, qsel_t *out);
 void sqgen_free(sqgen_t *G);
