@@ -1,71 +1,124 @@
 # Phase 6, interim report: symmetric algebraic polynomials
 
-Status 2026-12-04. **Items 1 and 3 are done. Item 1 lowers the ceiling;
-item 3 confirms the mechanism exactly and finds one bounded edge effect.**
-Nothing is committed; no code has been changed. Measurements on an H200
-(sm_90) on Turing, jobs `oracle/input.job` (c183, GNFS, logI 15) and
-`oracle/c143.job` (logI 13).
+Status 2026-12-04. **Items 1 and 3 are done. Item 3 confirms the mechanism
+exactly and finds one bounded edge effect; item 1 has been RE-MEASURED on
+three cards and its first answer was wrong -- the gain is ~25% at k=2, not
+7.4%.** No product code has been changed. Measurements on a T4 (sm_75), an
+A100 (sm_80) and an H200 (sm_90) on Turing, jobs `oracle/input.job` (c183,
+GNFS, logI 15, 288 q) and `oracle/c143.job` (logI 13, 900 q).
 
 ---
 
 ## 1. The gain, measured rather than assumed
 
 The optimisation sieves the symmetric side **once per special-q orbit** and the
-linear side **k times**, where k is the orbit size. Everything else — trial
-division, classify, cofactorisation, and the host's per-survivor work — is per
+linear side **k times**, where k is the orbit size. Everything else -- trial
+division, classify, cofactorisation, and the host's per-survivor work -- is per
 special-q and does **not** shrink: an orbit of k genuinely produces k times the
 relations. So
 
     saving  =  (k-1) * A  /  (k * W)
 
 with `A` the algebraic side's sieve cost and `W` the whole wall clock per q.
-Both had to be measured. `A` and `R` come from `--verbose-q`, which already
-reports per side; `W` comes from the **long** bands of gate 522957 (288 q on
-c183, 900 q on c143), because the cofactor queue is cross-q and this project
-has twice been burned by pricing a queued stage from a short band.
 
-| job | A (side 1) | R (side 0) | A/(A+R) | W | sieve as % of W | **k=2** | **k=4** |
-|---|---|---|---|---|---|---|---|
-| c183, logI 15 | 15.60 ms/q | 12.37 ms/q | 55.8% | 105.70 ms/q | 26.5% | **7.4%** | **11.1%** |
-| c143, logI 13 | 2.56 ms/q | 2.15 ms/q | 54.3% | 26.05 ms/q | 18.1% | **4.9%** | **7.4%** |
+**THE FIRST VERSION OF THIS SECTION PRICED IT AT 7.4% AND WAS WRONG, FOR TWO
+SEPARATE REASONS. The measurement that was supposed to add a second datapoint
+removed the first one instead.**
 
-**The plan's `A ≈ R` guess was right; its implicit assumption that the sieve
-dominates the q was not.** The whole two-sided sieve is 26.5% of wall on c183
-and 18.1% on c143, so even making it entirely free caps the win there. That is
-the error the plan warned itself about in its own last paragraph — price it
-against the whole q, not against the sieve — and the measurement is what turns
-the warning into a number.
+### Reason 1: a per-q stage time is not a share of wall when two q overlap
 
-### The optimistic branch is refuted
+`--q-pipeline` is on by default and puts two special-q in flight, so a q's
+device stage times include the card being shared with the other q. The band
+summary says so in its own words -- *only wall clock per q is additive*. On the
+H200 the error hid, because there the sieve is a tenth of wall and the
+overshoot stayed under 100%. On a T4 it went over and became visible:
+
+    A 209.5 + R 137.6 = sieve 347.2 ms/q   against   wall 279.5 ms/q
+    -> "the sieve is 124% of wall"
+
+**Measuring on a slow card paid for itself in the instrument before it paid in
+the result.** Every number below is taken with `--no-q-pipeline`, where the
+stages really are additive, and the shipped-default wall is reported beside it.
+
+### Reason 2: the H200 is not a fast card here, it is a broken measurement
+
+All three cards do **identical work** -- 82,473.3 two-sided survivors/q,
+1,944.77 cofactorisation candidates/q, 8.281 relations/q, 13,438 relations over
+the band, on the same binary from the same tree. Yet:
+
+| c183, 288 q, shipped defaults | T4 (sm_75) | A100 (sm_80) | H200 (sm_90) |
+|---|---|---|---|
+| wall clock per q | 279.46 ms | **35.38 ms** | 106.46 ms |
+| sieve, both sides | 343.78 | 52.49 | 29.11 |
+| TD + classify, wall | 272.49 | 30.88 | 101.44 |
+| ... of which device total | 272.112 | 32.037 | 18.890 |
+| ... of which **host: unaccounted** | **-0.415** | **-1.949** | **+81.382** |
+
+**The H200 has 81.4 ms/q of host time inside the TD+classify bracket that
+neither other card has at all**, and it is 76% of that card's wall. Its sieve
+is the fastest of the three (29.11 ms against the A100's 52.49) and its wall is
+three times the A100's. This reproduces across three independent runs on two
+days, and the node is not CPU-starved (64 cores, 24 allocated, load 8.85).
+
+It is **not** "a fast card where host work dominates", which is what the first
+version of this section concluded: the A100 is also fast, also finishes the
+sieve quickly, and shows **zero** unaccounted host time. Whatever it is, it is
+specific to that card or that node, it is not inherent to being fast, and it
+has nothing to do with the symmetry work -- **but it set the price of this
+whole optimisation, because section 1 originally measured only there.**
+
+That is a performance finding this project should want in its own right and is
+not pursued here; see section 12.
+
+### The gain, on the two cards that measure cleanly
+
+`--no-q-pipeline`, where `A + R = sieve <= wall`:
+
+| | A (side 1) | R (side 0) | sieve | wall | sieve/wall | A/(A+R) | **k=2** | **k=4** |
+|---|---|---|---|---|---|---|---|---|
+| **c183, logI 15** | | | | | | | | |
+| T4 | 152.953 | 107.604 | 260.56 | 285.38 | 91.3% | 58.7% | **26.8%** | **40.2%** |
+| A100 | 23.056 | 13.612 | 36.67 | 46.89 | 78.2% | 62.9% | **24.6%** | **36.9%** |
+| *H200* | *13.837* | *8.256* | *22.09* | *212.74* | *10.4%* | *62.6%* | *3.3%* | *4.9%* |
+| **c143, logI 13** | | | | | | | | |
+| T4 | 8.377 | 5.295 | 13.67 | 16.75 | 81.6% | 61.3% | **25.0%** | **37.5%** |
+| A100 | 3.965 | 2.463 | 6.43 | 8.43 | 76.3% | 61.7% | **23.5%** | **35.3%** |
+| *H200* | *2.589* | *1.550* | *4.14* | *44.82* | *9.2%* | *62.6%* | *2.9%* | *4.3%* |
+
+**The T4 and A100 agree to within 2 points across two jobs and a 17x speed
+range: k=2 is worth about 25% of wall and k=4 about 37%.** The H200 row is
+printed in italics because it is the 81 ms, not the card.
+
+Priced instead against each card's **shipped-default** wall -- the wall a user
+actually gets, where `--q-pipeline` hides some of the sieve behind other work
+-- the same removed work is worth 27.4% / 32.6% at k=2 on c183 and 27.3% /
+36.9% on c143. The true figure is between the two models; both are far above
+7.4%.
+
+**The plan's `A ~ R` guess was right, and its implicit assumption that the
+sieve dominates the q was right too.** The sieve is 76-91% of wall on both
+clean cards. It was the first measurement that said otherwise.
+
+### The optimistic branch is still refuted
 
 The plan allowed that "if the linear side is checked only at the symmetric
 side's survivors it approaches `(k-1)/k`". **This tree already does that and it
 does not approach anything of the sort.** `--fill-gate` and `--norm-gate` are
-both on by default and side 0 is still 44% of the sieve. Pricing the gates by
-turning them off:
+both on by default and side 0 is still 37-41% of the sieve on every card
+measured. Pricing the gates by turning them off, on the H200 (the gate ratio is
+a device property and survives that card's host problem):
 
 | c183, side 0 | transform | fill | apply | total |
 |---|---|---|---|---|
 | gates on | 0.884 | 7.135 | 4.350 | **12.369 ms/q** |
 | `--no-fill-gate --no-norm-gate` | 1.520 | 8.143 | 6.643 | **16.306 ms/q** |
 
-**Apply falls 34%; fill falls only 12%.** The mechanism is visible in that
-split: `--norm-gate` really does skip the norm computation, but the fill gate
-suppresses the record *store* and not the lattice *walk*, and the walk is what
-fill costs. Side 0 has 3,953,784 bucketed factor-base entries against side 1's
-7,601,776 — about half — and that ratio, not the survivor count, is what sets
-its price. A gate on survivors cannot make it cheap, so `A + kR` stays far from
-`A`.
-
-### What would raise these numbers
-
-The H200 is the wrong end of the hardware range for this. Its band spends
-**80.4 ms/q of host time inside TD+classify** on c183 (12.1 ms on c143,
-scaling with survivors/q, so it is per-survivor host work) against a device
-total of 18.7 ms. On a slower card the GPU stages grow while that host cost
-does not, so the sieve's share of wall rises and so does the saving. **The
-H200 figures are therefore a lower bound, and a second datapoint on a slower
-card is needed before quoting a range.** None of this is measured yet.
+**Apply falls 34%; fill falls only 12%.** `--norm-gate` really does skip the
+norm computation, but the fill gate suppresses the record *store* and not the
+lattice *walk*, and the walk is what fill costs. Side 0 has 3,953,784 bucketed
+factor-base entries against side 1's 7,601,776 -- about half -- and that ratio,
+not the survivor count, is what sets its price. A gate on survivors cannot make
+it cheap, so `A + kR` stays far from `A`.
 
 ---
 
@@ -181,8 +234,9 @@ which symmetry was detected and the orbit sizes, the way the gate lines do.
    Measured to cost nothing on a balanced symmetric job -- but it is a hard
    applicability condition, not a preference.
 5. **Orbit 4 is unreachable through the middle of the SNFS range**, section 6
-   fact 3. The 11.1% case needs degree 4 or 8, i.e. SNFS difficulty under
-   ~100 or over ~300.
+   fact 3. The k=4 case (~37% of wall) needs degree 4 or 8, i.e. SNFS
+   difficulty under ~100 or over ~300; the middle of the range gets k=2
+   (~25%).
 6. Still untouched: holding the symmetric side's survivor bitmap across k
    linear passes at large I; and the interaction with duplicate removal,
    checkpointing and output order.
@@ -191,18 +245,20 @@ which symmetry was detected and the orbit sizes, the way the gate lines do.
 
 ## 5. Where this leaves the decision
 
-On the hardware measured, the optimisation is worth **7.4% of wall at k=2 and
-11.1% at k=4** on a c183-sized job, against an implementation that touches the
-special-q lattice, the sieve's two-sided structure, and the survivor mapping —
-the areas the merge has just finished moving. The honest summary is that the
-idea works and is smaller than it looks, and that the case for it rests on
-hardware slower than an H200, which has not been measured.
+On the two cards that measure cleanly the optimisation is worth **about 25% of
+wall at k=2 and 37% at k=4**, against an implementation that touches the
+special-q lattice, the sieve's two-sided structure, and the survivor mapping --
+the areas the merge has just finished moving.
 
-**Recommended next step, cheap and decisive before anything is built:** repeat
-the `--verbose-q` split on a slow card. If the sieve's share of wall roughly
-doubles there, k=4 reaches ~20% and the implementation is worth scheduling; if
-it does not, this should be recorded as measured-and-declined rather than
-built. The measurement is one short band and needs no new code.
+**The recommendation this section used to carry has been carried out, and it
+reversed the recommendation.** It said to repeat the split on a slow card, and
+that if the sieve's share of wall roughly doubled there the work was worth
+scheduling. It more than doubled: 10.4% on the H200 against 91.3% on a T4 and
+78.2% on an A100 -- and the reason is not the card's speed but 81 ms/q of
+unaccounted host time that only the H200 has (section 1).
+
+So the idea is **not** smaller than it looks. It was measured once, on the one
+machine in reach that answers this question wrongly.
 
 ---
 
@@ -244,8 +300,8 @@ SNFS-183, alongside `oracle/input.job`'s c183.
    Degree is chosen to balance the two norms, which ties it to the difficulty:
    degree 4 around SNFS 60-100, 5 and 6 through 100-230, 8 only above ~300.
    `4 | d` leaves degree 4 and degree 8, the two ends. **Everything between
-   gets orbit 2 at best**, so section 1's 11.1% is not available where most
-   SNFS work happens. 7.4% is.
+   gets orbit 2 at best**, so section 1's k=4 figure of ~37% is not available
+   where most SNFS work happens. The k=2 figure of ~25% is.
 
 A fourth fact falls out of the families: **a symmetric SNFS polynomial has
 tiny coefficients by construction.** The symmetry comes from the exponent
@@ -463,6 +519,21 @@ Everything is uncommitted. Nothing in the product changed.
     ./symcheck ../oracle/sym/sym8er.job 13 8192 control < pairs   # must fail all
     locate.py q.list dis.rels | ./symcheck ../oracle/sym/sym4er.job 13 8192 ij
 
+**Section 1's measurement is two commands per card**, and the pair is the
+point -- the first gives the wall a user gets, the second gives a
+decomposition whose parts add up:
+
+    ./bench --pipeline --cofactor --poly ../oracle/input.job \
+            --fb1 ../oracle/c183.fb1 --logI 15 --qrange 120000000: --nq 288 \
+            --verbose-q --relations OUT                     # shipped defaults
+    ./bench ... --no-q-pipeline --verbose-q --relations OUT  # A, R, sieve, wall
+
+`A` and `R` are the means of the `side 1:` and `side 0:` lines; `wall clock
+per q` and `sieve, both sides` come from the band summary. **Check that
+`sieve <= wall` before dividing them** -- with `--q-pipeline` on it is not,
+and that is how the first version of section 1 went wrong. The band summary's
+`host: unaccounted` line is what exposed the H200.
+
 **Seven traps hit while building this, each of which looked like a result:**
 
 - **A comparison by line number.** The first survivor comparison paired the
@@ -523,19 +594,23 @@ relations with **every one of its 161 exceptions located to the single column
 doubt about whether it would work, and the one place it needs care is named and
 bounded.
 
-What is left is whether it is worth building, and the four numbers that decide
-that are all now measured or bounded:
+What is left is whether it is worth building, and the numbers that decide that
+are all now measured or bounded:
 
-- **7.4% of wall at k=2**, on a c183-scale job on an H200, and this is a lower
-  bound -- a slower card spends a larger share of wall in the sieve.
-- **11.1% at k=4, but only at SNFS difficulty under ~100 or over ~300.** The
-  degree that makes an irreducible polynomial both even and reciprocal is a
-  multiple of 4, and the middle of the range is degrees 5 and 6.
+- **About 25% of wall at k=2 and 37% at k=4**, agreeing within 2 points on a
+  T4 and an A100 across two jobs and a 17x speed range. The 7.4% this report
+  carried until the slow-card measurement was an artifact of one node.
+- **k=4 only at SNFS difficulty under ~100 or over ~300.** The degree that
+  makes an irreducible polynomial both even and reciprocal is a multiple of 4,
+  and the middle of the range is degrees 5 and 6. The mid-range jobs get k=2,
+  i.e. ~25%.
 - **Applicability is narrow and structural**: SNFS only, and only where the
   exponent is an exact multiple of the degree, which is also what makes the
   coefficients tiny. No GNFS polynomial from a search will ever be symmetric.
 - **The special-q must sit on the symmetric side**, which costs nothing on a
   balanced job but is a hard condition rather than a preference.
+- **One column, `i = -I/2`, has no orbit partner**, costs relations in
+  proportion to relation density, and must be handled explicitly.
 
 **Not done, deliberately: the in-product prototype.** The shared-sieve path
 belongs in `run_pipeline_impl`'s q loop -- keep `S1.survbits` across an orbit,
@@ -546,8 +621,19 @@ to report back before any large change. Sections 7-9 are the strongest
 validation available without making it, because they test the shipping siever
 rather than a prototype of one.
 
-**The recommendation is unchanged from section 5 and is now better supported:**
-measure the per-side split on a card slower than an H200 before building.
-7.4% is the honest figure on the hardware in hand, the orbit-4 case is out of
-reach for the jobs that matter, and the implementation touches the parts of the
-pipeline the merge has just finished moving.
+**The recommendation has reversed.** It was "measure a slower card before
+building, and if the sieve's share does not roughly double, record this as
+measured-and-declined". The slower cards were measured and the share went from
+10% to 78-91%. A quarter of wall on every mid-range SNFS job, and well over a
+third on the orbit-4 ones, is worth the implementation -- with the caveat that
+it only ever applies to SNFS polynomials whose exponent is an exact multiple of
+their degree.
+
+**A separate finding, not part of this decision and worth more than it:** the
+H200 spends **81.4 ms/q of unaccounted host time** inside the TD+classify
+bracket on c183 -- 76% of its wall -- which the T4 and A100 do not spend at all
+on identical work. Its sieve is the fastest of the three and its wall is three
+times the A100's. That is the project's fastest card running at a third of the
+speed of a card two generations older, for reasons that have nothing to do with
+symmetry, and it has been sitting in this report's own first measurement the
+whole time.
