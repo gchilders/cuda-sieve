@@ -637,8 +637,7 @@ int poly_load(const char *path, poly_t *P)
         } else if (KEY_IS("mfba")) {
             DUP_GUARD(seen_mfba, "mfba");
             if (parse_u32_value(value, &P->mfba)) goto bad_u32;
-        } else if (KEY_IS("n") || KEY_IS("N")) {
-            /* msieve-style files spell it N:; either is the one field. */
+        } else if (KEY_IS("n")) {
             DUP_GUARD(seen_n, "n");
             if (parse_natural(value, P->ns, sizeof P->ns))
                 VALUE_FAIL("n must be a positive decimal integer of at most"
@@ -1122,7 +1121,7 @@ void qlat_build(qlat_t *L, uint64_t q, uint64_t rho, double skew)
  * merely an ordinary q's 10th percentile, and the MEDIAN cell is 191 bits
  * against an ordinary q's ~133 -- 57 bits worse, plus 10 on the rational
  * side. Yield collapses with it, to 0-5% of an ordinary root's two-sided
- * survivors (RESULTS.md finding 116); the case above had none at all, and
+ * survivors (RESULTS.md finding 171); the case above had none at all, and
  * pipeline.cuh's whole-q invariant then failed the band.
  *
  * THE TEST is exactly that geometric condition, I*|u|^2 <= q, in the same

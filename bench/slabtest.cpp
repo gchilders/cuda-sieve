@@ -4,6 +4,9 @@
 #include "td.cuh"
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "vram_model.h"
 
 static int check_plan(void)
 {
@@ -378,11 +381,463 @@ static int check_ss_tail(void)
     return 0;
 }
 
+/* --row-cap's layout (bklay_t, finding 132) against a direct model: each row
+ * class's share of a row's positions counted with fill's own --sieve-skip
+ * predicate, and every region's slots laid end to end in order. A layout
+ * that overlapped two regions would mix their records silently; one that
+ * left a gap would only waste memory, so both directions are checked. */
+static uint32_t bklay_kept(uint32_t j, int logI, int skip)
+{
+    const uint32_t I = 1u << logI, ih3 = (I >> 1) % 3u;
+    uint32_t n = 0;
+    for (uint32_t x = 0; x < I; x++) {
+        if (skip && ((x | j) & 1u) == 0u) continue;
+        if (skip > 1 && j % 3u == 0u && x % 3u == ih3) continue;
+        n++;
+    }
+    return n;
+}
+
+static int check_bklay(void)
+{
+    static const uint32_t caps[] = {257, 300, 3001, 10658, 11315, 11575};
+    static const int geom[][2] = {{16, 14}, {15, 14}, {14, 14}, {13, 13},
+                                  {16, 12}, {12, 12}};
+    unsigned ncase = 0;
+    for (int skip = 1; skip <= 2; skip++) {
+        /* the table is the predicate's share, to within a position */
+        for (uint32_t j = 0; j < 12; j++) {
+            const bklay_t L = bklay_make(11575, 1, skip, 16, 14);
+            const uint64_t kept6 = (uint64_t)bklay_kept(j, 16, skip) * 6u;
+            const uint64_t want6 = (uint64_t)bklay_f(L, j) << 16;
+            if (kept6 + 12 < want6 || kept6 > want6 + 12) {
+                fprintf(stderr, "slabtest: bklay skip %d row %u keeps %llu/6 of"
+                        " 65536 positions, the table says %u sixths\n", skip, j,
+                        (unsigned long long)kept6, bklay_f(L, j));
+                return -1;
+            }
+        }
+        for (const uint32_t cap : caps)
+            for (const auto &g : geom) {
+                const int logI = g[0], lr = g[1];
+                const uint32_t per_row = 1u << (logI - lr);
+                const bklay_t L = bklay_make(cap, 1, skip, logI, lr);
+                if (!L.s || L.m != BKLAY_MARGIN || 6u * L.s + L.m < cap ||
+                    6u * L.s + L.m >= cap + 6u) {
+                    fprintf(stderr, "slabtest: bklay cap %u skip %d: s %u m %u"
+                            " does not give the f = 6 class the capacity\n",
+                            cap, skip, L.s, L.m);
+                    return -1;
+                }
+                static const uint32_t j0s[] = {0, 1, 2, 3, 4, 5, 7, 4096, 8191, 32767};
+                for (const uint32_t j0 : j0s) {
+                    const uint32_t nrow = 13;
+                    const bklay_t A = bklay_at(L, j0);
+                    uint64_t at = 0;
+                    for (uint32_t b = 0; b < nrow * per_row; b++) {
+                        const uint32_t j = j0 + b / per_row;
+                        const uint32_t f = (j & 1u) ? ((skip > 1 && j % 3u == 0u) ? 4u : 6u)
+                                                    : ((skip > 1 && j % 3u == 0u) ? 2u : 3u);
+                        uint32_t c = 0;
+                        const uint64_t base = bklay_base(A, b, &c);
+                        if (base != at || c != L.s * f + L.m) {
+                            fprintf(stderr, "slabtest: bklay cap %u skip %d logI %d"
+                                    " region %d j0 %u: region %u at %llu cap %u,"
+                                    " model %llu cap %u\n", cap, skip, logI, lr, j0,
+                                    b, (unsigned long long)base, c,
+                                    (unsigned long long)at, L.s * f + L.m);
+                            return -1;
+                        }
+                        at += c;
+                        if (bklay_slots(L, b + 1, j0) != at ||
+                            bklay_slots_max(L, b + 1) < at) {
+                            fprintf(stderr, "slabtest: bklay slots for %u regions"
+                                    " from row %u\n", b + 1, j0);
+                            return -1;
+                        }
+                        ncase++;
+                    }
+                }
+            }
+    }
+    /* uniform wherever the class layout does not apply, and b*m there */
+    const bklay_t U[] = {bklay_make(11575, 0, 2, 16, 14),
+                         bklay_make(11575, 1, 0, 16, 14),
+                         bklay_make(11575, 1, 3, 16, 14),
+                         bklay_make(256, 1, 2, 16, 14),
+                         bklay_make(11575, 1, 2, 13, 14),
+                         bklay_uniform(11575)};
+    for (const bklay_t &u : U) {
+        const bklay_t A = bklay_at(u, 12345);
+        for (uint32_t b = 0; b < 4096; b++) {
+            uint32_t c = 0;
+            if (u.s || bklay_base(A, b, &c) != (uint64_t)b * u.m || c != u.m) {
+                fprintf(stderr, "slabtest: bklay uniform layout region %u\n", b);
+                return -1;
+            }
+        }
+    }
+    /* The 32-bit sums against a 64-bit model at the largest array bklay_fits
+     * admits, every region, in both layouts (the uniform one to 2^32 - 1
+     * slots); one region more is refused, and so is the 2^19-region case that
+     * wrapped at ~371,000 regions when bklay_make fell back to uniform. */
+    const bklay_t Z[] = {bklay_make(11575, 1, 2, 16, 14), bklay_uniform(65535)};
+    for (const bklay_t &L : Z) {
+        const uint64_t per = 6u * L.s + L.m;
+        const uint32_t nmax = (uint32_t)((((uint64_t)1 << 32) - 1) / per);
+        if (!bklay_fits(L, nmax) || bklay_fits(L, nmax + 1) ||
+            bklay_fits(L, 1u << 19) || bklay_fits(bklay_uniform(11575), 1u << 19)) {
+            fprintf(stderr, "slabtest: bklay_fits admits the wrong arrays"
+                    " (s %u m %u, %u regions)\n", L.s, L.m, nmax);
+            return -1;
+        }
+        static const uint32_t j0s[] = {0, 1, 5};
+        for (const uint32_t j0 : j0s) {
+            const bklay_t A = bklay_at(L, j0);
+            uint64_t at = 0;
+            for (uint32_t b = 0; b < nmax; b++) {
+                const uint32_t j = j0 + (b >> L.rshift);
+                const uint32_t f = !L.s ? 0u
+                                 : (j & 1u) ? (j % 3u == 0u ? 4u : 6u)
+                                            : (j % 3u == 0u ? 2u : 3u);
+                uint32_t c = 0;
+                if (bklay_base(A, b, &c) != at || c != L.s * f + L.m) {
+                    fprintf(stderr, "slabtest: bklay at %u of %u regions from row"
+                            " %u: %u, model %llu\n", b, nmax, j0,
+                            bklay_base(A, b, &c), (unsigned long long)at);
+                    return -1;
+                }
+                at += c;
+                ncase++;
+            }
+            if (at >= ((uint64_t)1 << 32) || bklay_slots(L, nmax, j0) != at) {
+                fprintf(stderr, "slabtest: bklay slots for %u regions from row"
+                        " %u\n", nmax, j0);
+                return -1;
+            }
+        }
+    }
+    if (ncase < 10000) {
+        fprintf(stderr, "slabtest: bklay checked only %u regions\n", ncase);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- the free-VRAM slab chooser (vram_model.h) --------------------------
+ *
+ * Its errors are invisible on a card: too high a model leaves memory unused,
+ * too low a one spends the memory --q-pipeline, --resieve-scan and
+ * --fill-ahead are granted from, and those three turn themselves OFF rather
+ * than failing. Nothing in a band's output says that happened. So the whole
+ * decision is host-testable on purpose, and this is where it is tested. */
+
+/* A synthetic bucketed factor base: n distinct ascending odd moduli from
+ * `p0`. The model only sums 1/p and counts entries below a bound, and
+ * fb_validate's contract is that the array ascends -- primality is not part
+ * of what is under test here, so these are not primes. */
+static fb_t *mkfb(uint32_t n, uint32_t p0)
+{
+    fb_t *fb = (fb_t *)calloc(1, sizeof *fb);
+    if (!fb) return NULL;
+    fb->primes = (uint32_t *)malloc((size_t)n * 4);
+    if (!fb->primes) { free(fb); return NULL; }
+    for (uint32_t i = 0; i < n; i++) fb->primes[i] = (p0 | 1u) + 2u * i;
+    fb->n = n;
+    return fb;
+}
+
+static void cfg_i16(bench_cfg_t *c)
+{
+    memset(c, 0, sizeof *c);
+    c->logI = 16; c->J = 32768; c->log_region = 14;
+    c->fill_gate = 1; c->fill_gate_shift = 3;
+    c->row_cap = 1; c->sieve_skip = 2;
+}
+
+#define VM(c, j, sl) pipe_vram_model(fb1, fbs, fb0, fbs, (c), (j), (sl))
+
+static int check_vram_model(void)
+{
+    bench_cfg_t c;
+    fb_t *fb1 = mkfb(200000u, 1000u), *fb0 = mkfb(200000u, 1000u);
+    fb_t *fbs = mkfb(2000u, 11u);
+    const uint32_t pmax = fbs->primes[fbs->n - 1];
+    slab_plan_t base;
+    int rc = -1;
+    if (!fb1 || !fb0 || !fbs) goto done;
+    cfg_i16(&c);
+
+    /* 1. The bucket term IS the allocation, not an estimate of it: the same
+     *    three lines pipeline.cuh runs, against pipe_bucket_bytes. A model
+     *    that merely approximates --row-cap's layout would pass every other
+     *    check here and still mis-rank two candidates. */
+    for (uint32_t jmax = 1024; jmax <= 32768u; jmax *= 2) {
+        const uint64_t X = ((uint64_t)1 << c.logI) * jmax;
+        const uint64_t nregion = X >> c.log_region;
+        const uint64_t e1 = pipe_est_records(fb1, (uint32_t)X);
+        const uint64_t e0 = pipe_est_records(fb0, (uint32_t)X);
+        const uint64_t est = e1 > e0 ? e1 : e0;
+        const uint32_t cap = (uint32_t)(est / nregion) + BKLAY_MARGIN;
+        const bklay_t lay = bklay_make(cap, c.row_cap, c.sieve_skip, c.logI,
+                                       c.log_region);
+        const size_t want = bklay_fits(lay, (uint32_t)nregion)
+                          ? (size_t)bklay_slots_max(lay, (uint32_t)nregion) * 4
+                          : 0;
+        if (pipe_bucket_bytes(fb1, fb0, &c, jmax) != want) {
+            fprintf(stderr, "slabtest: bucket bytes at jmax %u\n", jmax);
+            goto done;
+        }
+    }
+
+    /* 2. Monotone in the slab size. "The largest that fits" is only a sound
+     *    rule if a bigger slab never models smaller. */
+    {
+        size_t prev = 0;
+        for (uint32_t jmax = 1024; jmax <= 32768u; jmax *= 2) {
+            const size_t m = VM(&c, jmax, 1);
+            if (m <= prev) {
+                fprintf(stderr, "slabtest: model not monotone at jmax %u\n", jmax);
+                goto done;
+            }
+            prev = m;
+        }
+    }
+
+    /* 3. EVERY optional array that is granted from free VRAM is counted, and
+     *    each by at least a bucket array. This is the finding the model
+     *    exists for: uncounted, the chooser spends their memory and they
+     *    silently do not run. A term dropped in a later edit fails here. */
+    {
+        const size_t bucket = pipe_bucket_bytes(fb1, fb0, &c, 8192u);
+        const size_t basem = VM(&c, 8192u, 1);
+        bench_cfg_t d;
+        struct { const char *what; int rs, fc, qp, sfa; } v[] = {
+            { "--resieve-scan",   1, 0, 0, 0 },
+            { "--fill-concurrent",0, 1, 0, 0 },
+            { "--slab-fill-ahead",0, 0, 1, 1 },
+        };
+        for (unsigned i = 0; i < sizeof v / sizeof *v; i++) {
+            size_t m;
+            d = c;
+            d.resieve_scan = v[i].rs; d.fill_concurrent = v[i].fc;
+            d.q_pipeline = v[i].qp;   d.slab_fill_ahead = v[i].sfa;
+            m = pipe_vram_model(fb1, fbs, fb0, fbs, &d, 8192u, 1);
+            if (m < basem + bucket) {
+                fprintf(stderr, "slabtest: %s adds %.2f GB, under one bucket"
+                        " array (%.2f GB) -- the chooser would spend it\n",
+                        v[i].what, (double)(m - basem) / 1073741824.0,
+                        (double)bucket / 1073741824.0);
+                goto done;
+            }
+        }
+    }
+
+    /* 4. The choice itself, and WHY A CANDIDATE IS REJECTED MATTERS. With no
+     *    memory the default is kept. With a terabyte free this job still
+     *    cannot take the 4x target: at logI 16 one slab is 2^31 positions and
+     *    131072 regions of ~56K records is past bklay_base's 32-bit slot
+     *    addressing, which pipeline.cuh refuses outright. The chooser must
+     *    decline it for that reason and settle on 2x -- a model that returned
+     *    a size for an unrepresentable geometry would hand run_pipeline a
+     *    plan its own allocator rejects. */
+    if (slab_make_plan(c.logI, c.log_region, c.J, pmax, 0u, &base)) {
+        fprintf(stderr, "slabtest: no base plan\n");
+        goto done;
+    }
+    {
+        pipe_slab_choice_t ch;
+        const size_t huge = (size_t)1 << 40;
+        slab_plan_t P4;
+        if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1,
+                             (size_t)1 << 20, huge, &ch) ||
+            ch.plan.jmax != base.jmax || ch.regions != SLAB_PERF_REGIONS) {
+            fprintf(stderr, "slabtest: chooser up-sized with no free VRAM\n");
+            goto done;
+        }
+        if (!slab_make_plan_r(c.logI, c.log_region, c.J, pmax, 0u,
+                              SLAB_PERF_REGIONS << 2, &P4) &&
+            VM(&c, P4.jmax, P4.enabled) != (size_t)-1) {
+            fprintf(stderr, "slabtest: the 4x plan models a size, but %u"
+                    " regions of this job do not fit 32-bit slots\n",
+                    (unsigned)(((uint64_t)1 << c.logI) * P4.jmax
+                               >> c.log_region));
+            goto done;
+        }
+        if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1, huge, huge,
+                              &ch)) {
+            fprintf(stderr, "slabtest: chooser kept the default with 1 TB free\n");
+            goto done;
+        }
+        if (ch.regions != (SLAB_PERF_REGIONS << 1) ||
+            ch.plan.jmax <= base.jmax || ch.model < ch.model_default) {
+            fprintf(stderr, "slabtest: chooser picked %u regions, %u rows/slab\n",
+                    ch.regions, ch.plan.jmax);
+            goto done;
+        }
+        {   /* the winner is the plan builder's own answer at that target */
+            slab_plan_t P;
+            if (slab_make_plan_r(c.logI, c.log_region, c.J, pmax, 0u,
+                                 ch.regions, &P) ||
+                P.jmax != ch.plan.jmax || P.nslab != ch.plan.nslab) {
+                fprintf(stderr, "slabtest: chosen plan is not slab_make_plan_r's\n");
+                goto done;
+            }
+        }
+        /* One byte under its own model and it must fall back, not round. */
+        {
+            pipe_slab_choice_t c2;
+            if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1,
+                                 ch.model - 1, (size_t)1 << 31, &c2) ||
+                c2.regions != SLAB_PERF_REGIONS) {
+                fprintf(stderr, "slabtest: chooser took %u regions below its"
+                        " own modelled size\n", c2.regions);
+                goto done;
+            }
+        }
+    }
+
+    /* 4b. The 4x rung is reachable, on a job whose records fit it. Without
+     *     this the loop could be stuck at 2x and every check above would
+     *     still pass. A sparser base (same count, larger moduli) is what
+     *     brings 131072 regions inside 32-bit addressing. */
+    {
+        fb_t *g1 = mkfb(200000u, 100001u), *g0 = mkfb(200000u, 100001u);
+        pipe_slab_choice_t ch;
+        int bad = 1;
+        if (g1 && g0) {
+            if (pipe_slab_choose(g1, fbs, g0, fbs, &c, pmax, &base, 1,
+                                 (size_t)1 << 40, (size_t)1 << 40, &ch) &&
+                ch.regions == (SLAB_PERF_REGIONS << 2) && ch.plan.nslab == 1u)
+                bad = 0;
+            else
+                fprintf(stderr, "slabtest: the 4x rung is unreachable"
+                        " (picked %u regions, %u slabs)\n",
+                        ch.regions, ch.plan.nslab);
+        }
+        if (g1) { free(g1->primes); free(g1); }
+        if (g0) { free(g0->primes); free(g0); }
+        if (bad) goto done;
+    }
+
+    /* 4c. THE CHOOSER IS OFF UNLESS ASKED. The call site is in pipeline.cuh
+     *     and needs a GPU to reach, so the policy lives in a predicate that
+     *     does not -- a default that flips back silently is the regression
+     *     this gate exists to catch, and it would otherwise be invisible
+     *     until someone timed a band on the wrong card. */
+    {
+        bench_cfg_t g = c;
+        g.slab_vram = 0; g.slab_j = 0; g.tuned_nslab = 0;
+        if (pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: the VRAM slab chooser is ON by"
+                    " default; it must need --slab-vram\n");
+            goto done;
+        }
+        g.slab_vram = 1;
+        if (!pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: --slab-vram does not enable the"
+                    " chooser\n");
+            goto done;
+        }
+        g.slab_j = 4096;                      /* the operator's own plan */
+        if (pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: --slab-j did not suppress the"
+                    " chooser\n");
+            goto done;
+        }
+        g.slab_j = 0; g.tuned_nslab = 4;      /* a measurement of this job */
+        if (pipe_slab_vram_enabled(&g)) {
+            fprintf(stderr, "slabtest: a tuned entry did not suppress the"
+                    " chooser\n");
+            goto done;
+        }
+    }
+
+    /* 4d. --instances: N footprints, ONE headroom. The margin is for the
+     *     display and the model's error, neither of which multiplies with
+     *     the pipeline count -- but the footprints do, and an N that does
+     *     not fit must be reported rather than discovered by an instance
+     *     failing to allocate halfway through setup. Both halves of that
+     *     are checked here: the rung the chooser picks, and `fits`. */
+    {
+        pipe_slab_choice_t one, two;
+        const size_t huge = (size_t)1 << 40;
+        /* Exactly the up-sized footprint plus headroom: one fits, and two
+         * cannot, because the second needs another whole footprint. */
+        if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1, huge,
+                              huge, &one)) {
+            fprintf(stderr, "slabtest: chooser kept the default with 1 TB"
+                    " free\n");
+            goto done;
+        }
+        {
+            const size_t head = pipe_vram_headroom(huge);
+            const size_t freeB = one.model + head;
+            if (!pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 1,
+                                  freeB, huge, &two) ||
+                two.regions != one.regions || !two.fits) {
+                fprintf(stderr, "slabtest: one instance did not get %u"
+                        " regions at exactly its own modelled size\n",
+                        one.regions);
+                goto done;
+            }
+            if (pipe_slab_choose(fb1, fbs, fb0, fbs, &c, pmax, &base, 2,
+                                 freeB, huge, &two) ||
+                two.regions != SLAB_PERF_REGIONS) {
+                fprintf(stderr, "slabtest: two instances took %u regions in"
+                        " one instance's worth of memory\n", two.regions);
+                goto done;
+            }
+            /* Two DEFAULT footprints do not fit there either, and the
+             * chooser must say so rather than silently hand back a plan
+             * that cannot be allocated twice. */
+            if (two.model_default * 2 + head <= freeB) {
+                fprintf(stderr, "slabtest: the 4d fixture is vacuous -- two"
+                        " default footprints fit the free figure\n");
+                goto done;
+            }
+            if (two.fits) {
+                fprintf(stderr, "slabtest: two instances report fits=1 where"
+                        " two footprints plus headroom exceed free\n");
+                goto done;
+            }
+        }
+    }
+
+    /* 5. the default policy is the untouched one: the parameterised plan
+     *    builder at the shipped target must equal the plain one, at every
+     *    geometry check_plan covers. */
+    for (int logI = 14; logI <= 17; logI++)
+        for (int lreg = 12; lreg <= 15; lreg++)
+            for (uint32_t J = 1024; J <= 262144u; J *= 2) {
+                slab_plan_t A, B;
+                const int ra = slab_make_plan(logI, lreg, J, pmax, 0u, &A);
+                const int rb = slab_make_plan_r(logI, lreg, J, pmax, 0u,
+                                                SLAB_PERF_REGIONS, &B);
+                if (ra != rb || (!ra && (A.jmax != B.jmax ||
+                                         A.nslab != B.nslab ||
+                                         A.enabled != B.enabled))) {
+                    fprintf(stderr, "slabtest: parameterised plan differs at"
+                            " logI %d region %d J %u\n", logI, lreg, J);
+                    goto done;
+                }
+            }
+    rc = 0;
+done:
+    if (fb1) { free(fb1->primes); free(fb1); }
+    if (fb0) { free(fb0->primes); free(fb0); }
+    if (fbs) { free(fbs->primes); free(fbs); }
+    return rc;
+}
+#undef VM
+
 int main(void)
 {
     if (check_plan() || check_bkthresh_integration() || check_phase() ||
-        check_magic() || check_ss_tail() || check_walk_continuation()) return 1;
+        check_magic() || check_ss_tail() || check_walk_continuation() ||
+        check_bklay() || check_vram_model()) return 1;
     printf("slabtest: plan, bkthresh wiring, phase, reciprocal, small-sieve tail,"
-           " and continued-walk gates OK\n");
+           " continued-walk, row-class bucket layout and free-VRAM slab gates"
+           " OK\n");
     return 0;
 }

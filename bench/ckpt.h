@@ -103,7 +103,7 @@ static inline int ckpt_path_usable(const char *relations, const char *what)
 }
 
 /* Silent: a caller that skipped ckpt_path_usable() gets a return code, not a
- * message. ckpt_write() runs this on every flush of a multi-day band, so a
+ * message. ckpt_write() runs this at every checkpoint of a multi-day band, so a
  * diagnostic here would repeat until it buried the log. Argument order matches
  * the wrappers below so a misremembered call cannot silently swap the two
  * const char * parameters. */
@@ -206,11 +206,15 @@ static inline void ckpt_job_text(const poly_t *P, const bench_cfg_t *cfg,
      * flush-anchored to a timer. The cofactor method and its bounds decide
      * which cofactors split at all, so they change the yield too. */
     ckpt_fp_cat(out, n, &k,
-                " maxbits=%d cofac=%d ecm=%d b1=%u b2=%u curves=%u"
-                " rounds=%d budget=%u",
+                " maxbits=%d cofac=%d ecm=%d b1=%u/%u b2=%u/%u curves=%u"
+                " abort=%d/%d rounds=%d budget=%u",
                 cfg->fb_maxbits, cfg->cofactor, cfg->cof_ecm,
-                cfg->ecm_b1, cfg->ecm_b2, cfg->ecm_curves,
+                cfg->ecm_b1[0], cfg->ecm_b1[1], cfg->ecm_b2[0], cfg->ecm_b2[1],
+                cfg->ecm_curves, cfg->cof_abort_side[0], cfg->cof_abort_side[1],
                 cfg->cof_rounds, cfg->cof_budget);
+    /* Norm mode (horner vs interp) is deliberately excluded: relations from
+     * both are valid and exact-verified, so checkpoints written before or
+     * across the --norm interp default switch resume seamlessly. */
 }
 
 static inline void ckpt_fingerprint(const poly_t *P, const bench_cfg_t *cfg,
@@ -582,7 +586,14 @@ static inline int inst_manifest_read(const char *path, inst_manifest_t *m)
         }
     }
     fclose(f);
-    if (got != 15 || m->n < 2 || m->n > 4 || m->qmax < m->qmin) {
+    /* PIPE_INSTANCES_MAX, not a literal: this bound is what keeps `n` inside
+     * m->in[], which is declared at that size, and callers then walk
+     * `k < n` over it. A hardcoded 4 is wrong in both directions if anyone
+     * moves the constant -- too small and the feature silently refuses a
+     * manifest it should accept, too large and it hands those callers an
+     * out-of-range index. */
+    if (got != 15 || m->n < 2 || m->n > PIPE_INSTANCES_MAX ||
+        m->qmax < m->qmin) {
         fprintf(stderr, "%s: malformed instance manifest\n", path);
         return -2;
     }

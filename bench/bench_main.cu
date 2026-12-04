@@ -4,6 +4,7 @@
 #include "ckpt.h"
 #include "runlog.h"
 #include "watchdog.h"
+#include "tuned.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,6 +139,20 @@ static void usage(void)
 "                   trigger 2^30, at --region 12 they are 2^27 and 2^28. An\n"
 "                   area below TWICE the target is not split for performance\n"
 "                   alone (deliberate hysteresis)\n"
+"  --slab-vram      pipeline: raise the auto slab target to the largest that\n"
+"                   free VRAM allows, instead of the compiled-in one. Fewer,\n"
+"                   bigger slabs re-walk the factor base fewer times, which\n"
+"                   won on an RTX 4090 -- and LOST on every other card tried\n"
+"                   (V100 +37%%, A10 +56%% of wall, same relations), so it\n"
+"                   is off by default. Time it with bench/tune.sh before\n"
+"                   turning it on. --slab-j overrides both. Same relations\n"
+"  --instances N|auto  pipeline, bounded --qrange: split the band N ways (1-4)\n"
+"                   and sieve the shares concurrently on the one GPU, each with\n"
+"                   its own NAME.inst<k> .part and checkpoint, merged into NAME\n"
+"                   in q order at the end -- the same file. auto: two when two\n"
+"                   fit in VRAM at the slab one would get alone and the band\n"
+"                   holds >= " BENCH_STR(PIPE_INST_AUTO_MIN_Q) " special-q, else one. A band under way\n"
+"                   keeps its N (NAME.instances)                     [auto]\n"
 "  --qspan          pipeline: report each q's GPU-timeline span, which\n"
 "                   splits `unaccounted` into host-with-no-GPU-work-in-\n"
 "                   flight and idle between stages (STATUS item 19)\n"
@@ -164,9 +179,11 @@ static void usage(void)
 "\n"
 "STOPPING AND RESUMING  (--relations runs only)\n"
 "  Relations stage to NAME.part and are renamed to NAME when the band finishes.\n"
-"  After every cofactor flush -- the one instant the file holds a whole number\n"
-"  of special-q -- the .part is fsynced and NAME.part.ckpt records the next\n"
-"  (q, rho), the byte offset and the derived scale. Rerunning the SAME command\n"
+"  At most every 30 s, at a point where the file holds a whole number of\n"
+"  special-q (under --cofactor, a flush landing on one), the .part is fsynced\n"
+"  and NAME.part.ckpt records the next (q, rho), the byte offset and the\n"
+"  derived scale. A crash loses the sieving since then: up to ~30 s at c135,\n"
+"  a minute or more where a q has several slabs. Rerunning the SAME command\n"
 "  resumes there: the .part is truncated to that offset, discarding any torn\n"
 "  final line, and sieving continues. An empty .part with no checkpoint is\n"
 "  discarded automatically. Under a BOINC client, unusable staging/checkpoint\n"
@@ -174,7 +191,9 @@ static void usage(void)
 "  standalone runs still refuse nonempty or mismatched/corrupt artifacts.\n"
 "  SIGINT or SIGTERM stops cleanly at the next special-q, draining the queue\n"
 "  first, so a planned stop loses no work; a second signal exits at once and\n"
-"  falls back to the previous checkpoint.\n"
+"  falls back to the previous checkpoint. A BOINC client quits a GPU task\n"
+"  whenever it suspends it, and this build does not intercept that quit, so\n"
+"  under BOINC every suspend falls back to the previous checkpoint too.\n"
 "  --restart        discard an existing .part and its checkpoint, start over\n"
 "  --stop-file P    stop cleanly once path P exists (for unattended runs)\n"
 "  --watchdog S     report to stderr when the sieve makes no progress for S\n"
@@ -205,14 +224,20 @@ static void usage(void)
 "  --rlim N / --alim N  factor base bounds, side 0 / side 1\n"
 "  --lpb N / --lpb0 N   large-prime bound in bits  [32 side 1, 31 side 0]\n"
 "  --mfb N / --mfb0 N   max cofactor bits          [92 side 1, 60 side 0]\n"
-"  --cof-ecm / --cof-rho   force one method on BOTH sides. The default is\n"
-"                   per-side and automatic: rho for a 2LP side, ECM for a 3LP\n"
-"                   one (ceil(mfb/lpb) >= 3). Measured: rho wins ~1.1x at 2LP,\n"
-"                   ECM wins 2-4x at 3LP. A typical job is one of each.\n"
-"  --ecm-b1 N / --ecm-b2 N / --ecm-curves N   [derived from lpb: B1 200 at\n"
-"                   lpb<=33, 300 at 34-35, 500 at 36+; B2 = 30*B1; 12 curves]\n"
+"  --cof-ecm / --cof-rho   force one method on BOTH sides. The default is ECM\n"
+"                   on both: since the PTX arithmetic it beats rho 1.2-3.3x at\n"
+"                   2LP as well as 2-4x at 3LP (finding 125).\n"
+"  --ecm-b1 N / --ecm-b2 N / --ecm-curves N   [derived per side from its own\n"
+"                   lpb: B1 100 at lpb <=29, 140 at 30-31, 200 at 32-33, 280\n"
+"                   at 34-35, 400 at 36-37, up a sqrt(2) step per 2 bits\n"
+"                   beyond (unmeasured) to 1120, one step more for a 3LP side;\n"
+"                   B2 = 30*B1; 8 curves]. --ecm-b1/-b2 set both sides,\n"
+"                   --ecm-b1-0 / --ecm-b1-1 (and -b2-) one; later flags win\n"
+"  --cof-abort N    on a 3LP ECM side, after N rounds rerun only the records\n"
+"                   that have split once; 0 = off [2] (finding 126). Refused\n"
+"                   where no side is 3LP ECM, as it would do nothing\n"
 "  --cof-limbs N / --cof-limbs0 N   cofactor width in 32-bit limbs\n"
-"                   [narrowest that mfb needs: 3 up to 96 bits, 4 above].\n"
+"                   [narrowest that mfb needs: 3 up to 96 bits, 4 to 127].\n"
 "                   Force it UP to time the same job at both widths; forcing\n"
 "                   it below what mfb needs is refused.\n"
 "  --allowance B / --allowance0 B   survivor cofactor BITS, overriding the\n"
@@ -231,9 +256,11 @@ static void usage(void)
 "                   and should match the maxbits recorded by a cached --fb1 file\n"
 "\n"
 "COFACTORISATION\n"
-"  --cof-rounds N   rho requeue rounds, budget doubling each time\n"
+"  --cof-rounds N   requeue rounds: ECM runs --ecm-curves fresh curves per\n"
+"                   round (on a 3LP side only the first --cof-abort rounds\n"
+"                   rerun every record); rho doubles its budget each round\n"
 "                   [6 for --cofac; 4 for --pipeline --cofactor]\n"
-"  --cof-budget N   rho iterations in the first round\n"
+"  --cof-budget N   rho iterations in the first round (rho sides only)\n"
 "                   [4096 for --cofac; 65536 for --pipeline --cofactor]\n"
 "  --cof-chunk N    cofactor records per launch; 0 = auto [0], sized from the\n"
 "                   device and the measured stage time, never below one record\n"
@@ -243,11 +270,16 @@ static void usage(void)
 "                   launch. Results are identical whatever it is set to.\n"
 "                   Auto-steering is --pipeline only; under --cofac a value\n"
 "                   pins the slice and 0 means one launch per round\n"
-"  --cof-ecm        ECM instead of Pollard-Brent rho; stage 1 alone loses,\n"
-"                   while tuned stage 2 is near rho at matched yield\n"
-"  --ecm-b1 N       ECM stage-1 bound                              [1000]\n"
-"  --ecm-b2 N       ECM stage-2 bound, needs B1 >= 30; 0 disables it   [0]\n"
-"  --ecm-curves N   ECM curves attempted per round                 [16]\n"
+"  --cof-async / --no-cof-async  --pipeline --cofactor only; run the queue\n"
+"                   flush on a host thread so the next special-q sieves\n"
+"                   beside it, at the cost of a second set of queue device\n"
+"                   buffers (0.15 GB on a C194 at logI 16). Flushes stay\n"
+"                   serialised, so the relation file is byte for byte what\n"
+"                   the inline flush writes. Falls back to the inline flush\n"
+"                   when that second set does not fit; an explicit\n"
+"                   --cof-async refuses instead                        [on]\n"
+"  --cof-ecm / --cof-rho / --ecm-* / --cof-abort   as under PARAMETERS above;\n"
+"                   the same derivation applies to --cofac\n"
 "  --candidates F   write the cofactorisation batch here\n"
 "  --cofac FILE     cofactorise a batch written by --candidates and emit the\n"
 "                   relations to --relations; needs no sieving\n"
@@ -278,7 +310,8 @@ static void usage(void)
 #endif
 "  --threads N      threads per block, multiple of 32  [256]\n"
 "  --blocks N       0 = auto (6 per SM)        [0]\n"
-"  --fill-blocks N  fill only; 0 = auto (4608, absolute -- NOT per SM) [0]\n"
+"  --fill-blocks N  fill only; 0 = auto (4608, absolute -- NOT per SM; under\n"
+"                   --pipeline at logI " BENCH_STR(TUNED_CARD_FILL_LOGI) " on sm_86 and sm_89, " BENCH_STR(TUNED_CARD_FILL_BLOCKS) ") [0]\n"
 "  --fill-streams N fill only; N independent workspaces on N streams, timed\n"
 "                   against the same N issued serially and against 1 kernel\n"
 "                   at N x the blocks. 0/1 = off [0]. Costs a bucket array\n"
@@ -286,43 +319,96 @@ static void usage(void)
 "  --fill-concurrent  --pipeline only; sieve the two sides of a slab on two\n"
 "                   streams instead of back to back. Costs a second bucket\n"
 "                   array and is refused if it does not fit [off]\n"
-"  --no-cof-async   --pipeline --cofactor; flush the cofactor queue inline,\n"
-"                   stalling the q loop, instead of on its own stream from a\n"
-"                   host thread (double-buffered, overlapping the next q's\n"
-"                   sieve). Relations are identical either way [async]\n"
-"  --slab-fixed     pipeline: keep the fixed 2^29-position slab target instead\n"
-"                   of the largest (up to 4x) that free VRAM admits [auto]\n"
-"  --no-bucket-resieve  pipeline: re-walk every bucketed lattice to find the\n"
-"                   primes at survivors, instead of reading them back from the\n"
-"                   bucket records that are still resident. Same relations\n"
-"  --no-dual-bucket pipeline, serial sides: share one bucket array between the\n"
-"                   sides even when VRAM has room for a second, which lets side\n"
-"                   1 resieve from its records too. Same relations [dual]\n"
-"  --instances N|auto  pipeline, bounded --qrange: split the band N ways (1-4)\n"
-"                   and sieve the shares concurrently on the one GPU, each with\n"
-"                   its own NAME.inst<k> .part and checkpoint, merged into NAME\n"
-"                   in q order at the end -- the same file. auto: two when two\n"
-"                   fit in VRAM at the slab one would get alone and the band\n"
-"                   holds >= " BENCH_STR(PIPE_INST_AUTO_MIN_Q) " special-q, else one. A band under way\n"
-"                   keeps its N (NAME.instances)                     [auto]\n"
 "  --fill-rows N    --pipeline only; fill bucketed q < N*I row by row in\n"
 "                   bands rather than one thread per q. 0 = off\n"
-"                   [4 at logI <= 15, and at logI 16 on a card with\n"
-"                   >= " BENCH_STR(FILL_ROWS_I16_MIN_SMS) " SMs; else 0]\n"
+"                   [4 at logI <= 15; at logI 16 the card decides, 4 from\n"
+"                   " BENCH_STR(FILL_ROWS_I16_MIN_SMS) " SMs and 0 below;\n"
+"                   0 above logI 16]\n"
 "  --fill-row-bands N  row bands per slab for --fill-rows; 0 = auto  [0]\n"
+"  --fill-merge / --no-fill-merge  one slab per q: the row tier and the walk\n"
+"                   in one launch, blocks interleaved, for less wall. Takes\n"
+"                   --fill-threads as its block; the walk keeps its\n"
+"                   --fill-blocks x --fill-threads threads. Output-identical\n"
+"                   [on with the row tier, off under --fill-concurrent]\n"
+"  --fill-merge-cut N  --fill-merge's row tier, q < N*I, for fill alone;\n"
+"                   resieve stays at --fill-rows. 0 = auto          [" BENCH_STR(FILL_MERGE_CUT_DEFAULT) "]\n"
+"  --fill-skip57 / --no-fill-skip57  fill also drops positions where 5 or 7\n"
+"                   divides both i and j. Needs --sieve-skip 2. Output-identical\n"
+"                   [on with several slabs per q, else off]\n"
 "  --resieve-rows / --no-resieve-rows  resieve the --fill-rows tier row by\n"
 "                   row too         [on at logI <= " BENCH_STR(RESIEVE_ROWS_LOGI_MAX) ", else off]\n"
 "  --fill-gate / --no-fill-gate  --pipeline only; side 0's fill stores\n"
 "                   records only under side 1's survivors\n"
 "                   [on, off under --fill-concurrent, which refuses it]\n"
 "  --fill-gate-shift N  positions per gate bit = 2^N, 0..5        [3]\n"
+"  --norm interp|horner  side 1's apply log-norm method\n"
+"                   [interp on sm_86/89/120 when shape fits, else horner]\n"
+"                   interp uses guarded 128-cell quadratic interpolation with\n"
+"                   exact Horner fallback on steep/sign-change spans\n"
+"                   (approximate; needs --region in 7..logI and 64..960\n"
+"                   words/warp in multiples of 64); horner evaluates\n"
+"                   log2|F(a,b)| at every position (exact)\n"
+"  --norm-gate / --no-norm-gate  --pipeline only; side 0's apply computes\n"
+"                   the log norm only where side 1 has a survivor\n"
+"                   [on with the gate, else off; refused without it]\n"
+"  --sparse-apply / --no-sparse-apply  --pipeline only; side 0's apply runs\n"
+"                   a row-wide sparse kernel over side 1's survivors. Needs\n"
+"                   --norm-gate, logI in 12..16, --region in 6..logI and\n"
+"                   --apply-threads 512. Output-identical  [on with\n"
+"                   --norm-gate on sm_86 (Ampere), sm_89 (Ada) and sm_120\n"
+"                   (Blackwell), where it was timed; off elsewhere until timed]\n"
+"  --sparse-apply-rows N  rows per sparse block: 0=auto, 1, 2         [0]\n"
+"  --resieve-scan / --no-resieve-scan  --pipeline only; side 0's resieve\n"
+"                   reads its pairs from its own gated fill records instead\n"
+"                   of walking its factor base. Costs an index array the size\n"
+"                   of the bucket array; off when it does not fit, and any\n"
+"                   slab that outgrows it is walked [on with the gate, else off]\n"
+"  --resieve-scan-cap N  index slots a region at most; 0 = all of the\n"
+"                   region's (a test knob for the fallback)            [0]\n"
+"  --resieve-scan-pairs N  first capacity of the scan's pair list; 0 =\n"
+"                   auto (a test knob for its growth)                  [0]\n"
 "  --q-pipeline / --no-q-pipeline  --pipeline only; sieve the next slab or\n"
 "                   special-q while this one is trial-divided. Falls back to\n"
 "                   one at a time when its extra VRAM does not fit\n"
 "                   [on, off under --fill-concurrent/--qspan]\n"
-"  --fill-threads N fill only; 0 = auto (32), else a multiple of 32 in\n"
+"  --q-prep join|auto|td  where --q-pipeline prepares the next special-q:\n"
+"                   before this one's last join, during its trial division,\n"
+"                   or (auto) during TD only when the sieve has already\n"
+"                   finished by the join. Output-identical          [auto]\n"
+"  --fill-ahead / --no-fill-ahead  --q-pipeline, one slab per q: run the\n"
+"                   next special-q's transforms and side-1 fill as soon as\n"
+"                   it is prepared, under this one's sieve and TD. Costs a\n"
+"                   second bucket array; off when it does not fit or the\n"
+"                   plan has several slabs per q   [on with --q-pipeline]\n"
+"  --slab-fill-ahead / --no-slab-fill-ahead  --q-pipeline, several slabs\n"
+"                   per q: each later slab's side-1 fill beside the previous\n"
+"                   slab's side-1 apply, at the greatest stream priority.\n"
+"                   Costs a second bucket array and a fourth side-1 cursor\n"
+"                   buffer; off when they do not fit or the plan has one\n"
+"                   slab per q. Output-identical.  [on with --q-pipeline\n"
+"                   and no row tier on sm_120 (Blackwell), where it was\n"
+"                   timed; off elsewhere: bench/tune.sh times it]\n"
+"  --slab-fill-blocks N  --slab-fill-ahead's fill grid, in blocks of " BENCH_STR(FILL_THREADS_DEFAULT) "\n"
+"                   threads   [" BENCH_STR(SLAB_FILL_BLOCKS_DEFAULT) " per " BENCH_STR(SLAB_FILL_DEFAULT_SMS) " SMs, scaled by the card's SMs]\n"
+"  --td-ahead / --no-td-ahead  --q-pipeline: queue trial division's record\n"
+"                   pass and cofactor enqueue before the host reads its\n"
+"                   counts, on a count the card gates as the host would.\n"
+"                   Output-identical; needs --cofactor without --candidates\n"
+"                                                  [on with --q-pipeline]\n"
+"  --fill-threads N fill only; 0 = auto (32, or " BENCH_STR(FILL_MERGE_THREADS) " for --fill-merge's\n"
+"                   blocks), else a multiple of 32 in\n"
 "                   [32,1024]. Independent of --threads: fill wants many\n"
 "                   narrow blocks, the other kernels do not.            [0]\n"
+"  --tuned PATH     saved tuning: bench/tune.sh writes the speed knobs that\n"
+"                   won on this card at this logI, and --pipeline runs apply\n"
+"                   them, all or none: none beside a speed knob given on the\n"
+"                   command line. Every one is output-identical, and the\n"
+"                   banner's tuned: line says what was applied and from where.\n"
+"                   [$XDG_CONFIG_HOME/cuda-sieve/tuned.txt, else\n"
+"                   ~/.config/cuda-sieve/tuned.txt; %%APPDATA%%\\cuda-sieve\\tuned.txt\n"
+"                   on Windows; a BOINC build reads only --tuned]\n"
+"  --no-tuned       apply none of it; the tuned: line still says what would\n"
+"                   apply (tune.sh times its arms this way)\n"
 "  --blocking-sync  yield the CPU while waiting on the GPU instead of spinning.\n"
 "                   CUDA busy-waits by default, so a host thread that is 90%%\n"
 "                   idle still pegs a core; this frees it, at the cost of a\n"
@@ -337,16 +423,29 @@ static void usage(void)
 "  --mode M         atomic | twolevel          [atomic]  (twolevel lost by 2.7x)\n"
 "  --stage S        fill | both | apply        [both]\n"
 "  --cells N        16 | 8 bits per sieve cell [16]  (8 is unsafe; cost only)\n"
-"  --norm M         horner | const             [horner]\n"
+"  --norm M         horner | interp | const    [horner; interp under --pipeline]\n"
 "  --apply-mode M   atomic | plain             [atomic]  (plain is racy)\n"
 "  --apply-threads N  threads per apply block  [512] (max 512)\n"
 "  --reps N         timing repetitions         [3]\n"
 "  --verify         run the CPU cross-check (slow)\n"
 "  --no-smallsieve  skip the p < bkthresh line sieve\n"
+"  --no-tiny-fold   walk the small sieve's power-of-two moduli <= 32 like the\n"
+"                   rest instead of adding them as apply's init writes\n"
+"  --no-tiny-table  walk the small sieve's moduli 3, 5, 7 and 9 instead of\n"
+"                   adding them at apply's init from per-region tables\n"
+"  --ss-block-cut N small-sieve moduli m < N are walked by the whole block\n"
+"                   [36], 33..128; changes no output, only the speed\n"
+"  --ss-warp-cut N  the rest below N by one warp each, above them by one\n"
+"                   thread each [256; " BENCH_STR(TUNED_CARD_SS_WARP_CUT_SM89) " under --pipeline on sm_89],\n"
+"                   above the block cut, <= 32768\n"
 "  --not-both-even  apply las's filter: i,j both even can never survive\n"
 "  --sieve-skip N   pipeline: skip sieve work gcd(i,j) rules out [2]\n"
 "                   0 = off, 1 = both-even positions, 2 = also 3|i and 3|j\n"
 "                   (fill only); relations are identical at every level\n"
+"  --no-row-cap     pipeline: every bucket region gets the same capacity,\n"
+"                   instead of its row's share of the positions --sieve-skip\n"
+"                   keeps (the default's array is 2/3 of this one under\n"
+"                   --sieve-skip 2, 3/4 under 1; output identical)\n"
 "  --survbits FILE  write a survivor bitmap (1 bit/position, x order)\n"
 "  --other-bits F   the other side's bitmap -> device intersect+gcd+compact\n"
 "  --emit FILE      write the compacted survivor list (x, a, b) here\n"
@@ -404,8 +503,10 @@ static int validate_qsel_or_report(qsel_t *sel, const poly_t *P, int side,
  * were a single uint32, which capped lpb at 32. They are 64-bit now, which is
  * why the bound below is 64 and why an NFS@Home C194 (lpba 33, mfba 95) runs.
  * 2026-08-18: the COFACTOR width became a per-side run-time choice between 3
- * and 4 limbs, so mfb is bounded by 32*CF_LMAX rather than by a constant, and
- * this function is where the choice is resolved as well as checked.
+ * and 4 limbs, so mfb is bounded by cf_width_bits(CF_LMAX) rather than by a
+ * constant, and this function is where the choice is resolved as well as
+ * checked. 2026-11-09 (finding 153): that bound is 127, not 128, at 4 limbs --
+ * the even/odd mz_mul<4> needs its modulus below 2^127.
  *
  * This MUST run after the .job file has been read. It used to sit inline in
  * main() ahead of poly_load, so it only ever saw command-line values -- and
@@ -413,6 +514,27 @@ static int validate_qsel_or_report(qsel_t *sel, const poly_t *P, int side,
  * cases (mfba 120 from a job file, or a 4LP mfb/lpb ratio) were exactly the
  * ones it could not see. The RUNBOOK's own SNFS recipe takes mfbr and lpbr
  * from the file. */
+/* Why an mfb has no cofactor width, with the remedy that applies. Three
+ * cases since finding 153: the build's widest width STORES the residual but
+ * its product does not take it (mfb 128 at 4 limbs: lower mfb); a 3-limb
+ * build that a 4-limb one would serve (rebuild); and past every width. */
+static void cf_refuse_mfb(const char *side, uint32_t mfb)
+{
+    const uint32_t wb = cf_width_bits(CF_LMAX);
+    if (mfb <= 32u * CF_LMAX)
+        fprintf(stderr, "%s mfb %u: the %d-limb cofactor product needs residuals"
+                " below 2^%u, so mfb is at most %u\n", side, mfb, CF_LMAX, wb, wb);
+    else if (CF_LMAX < 4 && mfb <= cf_width_bits(4))
+        fprintf(stderr, "%s mfb %u: the widest cofactor this build has is %d"
+                " limbs (%u bits), so a residual above that loses its high limbs"
+                " -- rebuild with CF_LMAX=4 (up to %u bits)\n",
+                side, mfb, CF_LMAX, wb, cf_width_bits(4));
+    else
+        fprintf(stderr, "%s mfb %u: no cofactor width takes more than %u bits"
+                " (4 limbs, whose product needs residuals below 2^%u)\n",
+                side, mfb, cf_width_bits(4), cf_width_bits(4));
+}
+
 /* NAMED FOR WHAT IT DOES: it RESOLVES as well as checks. It fills in
  * cof_limbs0/cof_limbs, cof_meth0/cof_meth1 and the ECM parameters, and both
  * cofq_init() and run_cofac() read those, so this must run before either. A
@@ -438,8 +560,8 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
         bad = 1;
     }
     /* THE COFACTOR WIDTH. Each side runs at the narrowest instantiation that
-     * holds its mfb -- 3 limbs (96 bits) up to a C194's mfba 95, 4 limbs (128)
-     * for a C208 -- unless --cof-limbs/--cof-limbs0 forces it wider. Forcing
+     * holds its mfb -- 3 limbs (96 bits) up to a C194's mfba 95, 4 limbs (to
+     * 127 bits) for a C208 -- unless --cof-limbs/--cof-limbs0 forces it wider. Forcing
      * is only ever upward: a width below what mfb needs is the silent
      * truncation this check exists to refuse, so it is refused whether it
      * comes from a job file or from the command line.
@@ -450,20 +572,8 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
     {
         const int w1 = cf_limbs_for_mfb(mfb1);
         const int w0 = cf_limbs_for_mfb(cfg->mfb0);
-        if (!w1) {
-            fprintf(stderr, "side-1 mfb %u: the widest cofactor this build has"
-                    " is %d limbs (%d bits), so a residual above that loses its"
-                    " high limbs -- rebuild with a larger CF_LMAX\n",
-                    mfb1, CF_LMAX, 32 * CF_LMAX);
-            bad = 1;
-        }
-        if (!w0) {
-            fprintf(stderr, "side-0 mfb %u: the widest cofactor this build has"
-                    " is %d limbs (%d bits), so a residual above that loses its"
-                    " high limbs -- rebuild with a larger CF_LMAX\n",
-                    cfg->mfb0, CF_LMAX, 32 * CF_LMAX);
-            bad = 1;
-        }
+        if (!w1) { cf_refuse_mfb("side-1", mfb1); bad = 1; }
+        if (!w0) { cf_refuse_mfb("side-0", cfg->mfb0); bad = 1; }
         if (cfg->cof_limbs && cfg->cof_limbs < w1) {
             fprintf(stderr, "--cof-limbs %d is narrower than side-1 mfb %u"
                     " needs (%d limbs)\n", cfg->cof_limbs, mfb1, w1);
@@ -479,40 +589,57 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
     }
     /* THE METHOD, per side. Same shape as the width resolution above and for
      * the same reason: this is the one function that has seen both the .job
-     * file and the command line. AUTO picks rho for a 2LP side and ECM for a
-     * 3LP one; --cof-ecm / --cof-rho force both sides, which is what an A/B
-     * measurement needs and what reproduces the pre-2026-08-19 default. */
+     * file and the command line. AUTO is ECM on every side since 2026-10-21
+     * (finding 125; it was rho at 2LP from 2026-08-19); --cof-rho forces rho
+     * on both sides, which is what an A/B measurement needs and what
+     * reproduces the pre-2026-08-19 default. */
     {
-        const int a1 = cof_auto_method(mfb1, lpb1);
-        const int a0 = cof_auto_method(cfg->mfb0, cfg->lpb0);
-        cfg->cof_meth1 = (cfg->cof_ecm == COF_METHOD_AUTO) ? a1 : cfg->cof_ecm;
-        cfg->cof_meth0 = (cfg->cof_ecm == COF_METHOD_AUTO) ? a0 : cfg->cof_ecm;
-        /* ECM parameters follow the lpb of whichever side actually runs ECM;
-         * when both do, the wider one, since a B1 too small loses relations
-         * and one too large only costs time. */
-        if (!cfg->ecm_b1_set) {
-            unsigned lp = 0;
-            if (cfg->cof_meth1 == COF_METHOD_ECM && lpb1 > lp) lp = lpb1;
-            if (cfg->cof_meth0 == COF_METHOD_ECM && cfg->lpb0 > lp) lp = cfg->lpb0;
-            cfg->ecm_b1 = cof_auto_b1(lp ? lp : lpb1);
+        cfg->cof_meth1 = (cfg->cof_ecm == COF_METHOD_AUTO) ? COF_METHOD_ECM : cfg->cof_ecm;
+        cfg->cof_meth0 = (cfg->cof_ecm == COF_METHOD_AUTO) ? COF_METHOD_ECM : cfg->cof_ecm;
+        /* An ECM plan PER SIDE (finding 126), each from that side's own lpb
+         * and large-prime count. Until then one plan served both sides and
+         * followed whichever asked the most, so a 2LP side next to a 3LP one
+         * ran about twice the B1 it needed: 0.46% of wall on I16, 0.8% on
+         * c183. A rho side's plan is derived too, and goes unused. */
+        int s;
+        for (s = 0; s < 2; s++) {
+            const unsigned l = s ? lpb1 : cfg->lpb0;
+            const unsigned m = s ? mfb1 : cfg->mfb0;
+            const uint64_t lm = s ? (cfg->lim ? cfg->lim : alim)
+                                  : (cfg->lim0 ? cfg->lim0 : rlim);
+            const int three = cof_is_3lp(m, l, lm);
+            const int ecm = (s ? cfg->cof_meth1 : cfg->cof_meth0) == COF_METHOD_ECM;
+            if (!cfg->ecm_b1_set[s]) cfg->ecm_b1[s] = cof_auto_b1(three, l);
+            /* Keyed on _set, not on the value: --ecm-b2 0 means "no stage 2"
+             * and must not be filled in merely because it is zero.
+             *
+             * 30*B1, CLAMPED INTO THE VALIDATOR'S OWN RANGE. A derived value
+             * must never be able to fail the check that follows it: 30*B1
+             * above 10^7 exceeds the B2 ceiling -- so an unclamped rule
+             * turned every `--ecm-b1` above 333,333 into a hard refusal
+             * citing an --ecm-b2 the user never passed. Clamp, do not
+             * refuse: the user asked for a B1, not a B2.
+             *
+             * B1 BELOW D/2 USED TO DERIVE B2 = 0 HERE, silently turning
+             * stage 2 off, because the D=60 continuation cannot reach a
+             * prime below D/2 = 30. cf_ecm_s2_lo now folds those primes
+             * into stage 1 instead, so a small B1 is no longer a special
+             * case and derives 30*B1 like every other value. The low end of
+             * --ecm-b1's documented range was the other two thirds that
+             * clamping was meant to recover. */
+            if (!cfg->ecm_b2_set[s]) {
+                const uint32_t b1 = cfg->ecm_b1[s];
+                if (b1 > 10000000u / 30u) cfg->ecm_b2[s] = 10000000u;
+                else                      cfg->ecm_b2[s] = 30u * b1;
+            }
+            /* The abort rule only where a record that has found nothing is a
+             * lost cause: a 3LP ECM side. A 2LP side's unsplit records go on
+             * to split ~60% of the time and keep every round. */
+            cfg->cof_abort_side[s] = (ecm && three)
+                ? (cfg->cof_abort_set ? cfg->cof_abort : COF_AUTO_ABORT) : 0;
         }
-        /* Keyed on _set, not on the value: --ecm-b2 0 means "no stage 2" and
-         * --ecm-curves 0 must stay a refusal, so neither may be filled in
-         * merely because it is zero. */
-        /* 30*B1, CLAMPED INTO THE VALIDATOR'S OWN RANGE. A derived value must
-         * never be able to fail the check that follows it: B1 below
-         * CF_ECM_B1_MIN (30) is outside the continuation's domain, and 30*B1
-         * above 10^7 exceeds
-         * the B2 ceiling -- so an unclamped rule turned `--ecm-b1 2` and every
-         * `--ecm-b1` above 333,333 into a hard refusal citing an --ecm-b2 the
-         * user never passed. Two thirds of --ecm-b1's own documented range was
-         * unusable. Clamp, do not refuse: the user asked for a B1, not a B2. */
-        if (!cfg->ecm_b2_set) {
-            if (cfg->ecm_b1 < CF_ECM_B1_MIN)     cfg->ecm_b2 = 0u;
-            else if (cfg->ecm_b1 > 10000000u / 30u) cfg->ecm_b2 = 10000000u;
-            else                                 cfg->ecm_b2 = 30u * cfg->ecm_b1;
-        }
-        if (!cfg->ecm_curves_set) cfg->ecm_curves = 12u;
+        /* --ecm-curves 0 must stay a refusal, so it is keyed on _set too. */
+        if (!cfg->ecm_curves_set) cfg->ecm_curves = COF_AUTO_CURVES;
     }
     /* ceil(mfb/lpb) parts must fit in CF_MAXFAC. 3LP is what an SNFS job with
      * mfbr 88 / lpbr 31 asks for and is supported; 4LP is not, and it would
@@ -569,9 +696,10 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
         bad = 1;
     }
     /* Validate each method's knobs whenever ANY side uses it. Keyed on the
-     * pair and not on a single flag: the common auto case is rho on one side
-     * and ECM on the other, so an either/or here would skip the rho budget
-     * checks on exactly the jobs that still run rho. */
+     * pair and not on a single flag: AUTO was rho on one side and ECM on the
+     * other until finding 125, and an either/or here skipped the rho budget
+     * checks on exactly the jobs that ran rho. AUTO is ECM on both now, so
+     * the rho checks fire under --cof-rho. */
     if (cfg->cof_meth0 == COF_METHOD_RHO || cfg->cof_meth1 == COF_METHOD_RHO) {
         if (!cof_budget || (uint64_t)cof_budget << (cof_rounds - 1) > 0xFFFFFFFFull) {
             fprintf(stderr, "--cof-budget %u with %d rounds overflows uint32"
@@ -589,28 +717,54 @@ static int resolve_and_check_cofactor_config(bench_cfg_t *cfg, uint32_t alim,
         if (!cfg->ecm_curves) {
             fprintf(stderr, "--ecm-curves 0 attempts no curves\n"); bad = 1;
         }
-        if (cfg->ecm_b1 < 2 || cfg->ecm_b1 > 1000000u) {
-            fprintf(stderr, "--ecm-b1 %u: must be 2..1000000\n", cfg->ecm_b1);
-            bad = 1;
+        for (int s = 0; s < 2; s++) {
+            const uint32_t b1 = cfg->ecm_b1[s], b2 = cfg->ecm_b2[s];
+            if ((s ? cfg->cof_meth1 : cfg->cof_meth0) != COF_METHOD_ECM) continue;
+            if (b1 < 2 || b1 > 1000000u) {
+                fprintf(stderr, "--ecm-b1 %u (side %d): must be 2..1000000\n", b1, s);
+                bad = 1;
+            }
+            /* No lower bound on B1 here: cf_ecm_s2_lo folds the primes
+             * stage 2 cannot reach into stage 1, so B1 below D/2 = 30 is a
+             * supported configuration rather than a refusal. A B2 at or
+             * below D/2 folds ENTIRELY and reports 0 giant steps, which is
+             * legal too -- it is stage-1-only ECM by arithmetic rather than
+             * by a flag. */
+            if (b2 && (b2 <= b1 || b2 > 10000000u)) {
+                fprintf(stderr, "--ecm-b2 %u (side %d): want 0 (disabled), or"
+                        " B1 < B2 <= 10000000\n", b2, s);
+                bad = 1;
+            }
         }
-        if (cfg->ecm_b2 && (cfg->ecm_b1 < CF_ECM_B1_MIN ||
-                            cfg->ecm_b2 <= cfg->ecm_b1 ||
-                            cfg->ecm_b2 > 10000000u)) {
-            fprintf(stderr, "--ecm-b2 %u: want 0 (disabled), or B1 < B2 <="
-                    " 10000000 with B1 >= %u\n", cfg->ecm_b2,
-                    (unsigned)CF_ECM_B1_MIN);
-            bad = 1;
-        }
-    } else if (cfg->ecm_b2_set) {
+    } else if (cfg->ecm_b2_set[0] || cfg->ecm_b2_set[1]) {
         /* Keyed on _set ALONE. Gating this on --cof-rho as well meant a
          * 2LP/2LP job that resolved to rho automatically accepted --ecm-b2 and
          * silently ignored it, which is the failure the diagnostic exists to
          * prevent. _set is already 1 only when the user typed the flag, so a
          * derived value can never reach here. */
-        fprintf(stderr, "--ecm-b2 has no effect: both sides resolved to rho"
-                " (2 large primes each)\n");
+        fprintf(stderr, "--ecm-b2 has no effect: both sides run rho"
+                " (--cof-rho)\n");
         bad = 1;
     }
+    if (cfg->cof_abort < 0 || cfg->cof_abort > 24) {
+        fprintf(stderr, "--cof-abort %d: must be 0 (off) .. 24\n", cfg->cof_abort);
+        bad = 1;
+    } else if (cfg->cof_abort_set && cfg->cof_abort &&
+               !cfg->cof_abort_side[0] && !cfg->cof_abort_side[1]) {
+        /* Same reasoning as --ecm-b2 under rho above: an A/B arm passing it
+         * here would measure nothing. 0 (off) is true of such a job anyway
+         * and stays accepted, so one script can pass it to every job. */
+        fprintf(stderr, "--cof-abort %d has no effect: no side is a 3LP ECM"
+                " side (ceil(mfb/lpb) >= 3 and mfb > 3*log2(lim))\n",
+                cfg->cof_abort);
+        bad = 1;
+    }
+    /* Warned, not refused: scripts across the tree pass --cof-budget with
+     * ECM, and every 3LP-only job ignored it before AUTO went all-ECM. */
+    if (cfg->cof_budget_set && cfg->cof_meth0 != COF_METHOD_RHO &&
+        cfg->cof_meth1 != COF_METHOD_RHO)
+        fprintf(stderr, "note: --cof-budget has no effect: no side runs rho"
+                " (only --cof-rho does)\n");
     return bad;
 }
 
@@ -952,6 +1106,219 @@ static int boinc_discard_bad_resume(const resume_recovery_t *r,
     return 1;
 }
 
+static_assert(TUNED_BLOCKS_MAX == BENCH_BLOCKS_MAX, "tuned.h mirrors bench.h");
+static_assert(TUNED_SS_BLOCK_MIN == SS_BLOCK_CUT_MIN, "tuned.h mirrors bench.h");
+static_assert(TUNED_SS_BLOCK_MAX == SS_BLOCK_CUT_MAX, "tuned.h mirrors bench.h");
+static_assert(TUNED_SS_WARP_MAX == SS_WARP_CUT_MAX, "tuned.h mirrors bench.h");
+static_assert(TUNED_CARD_SS_WARP_CUT_SM89 > SS_BLOCK_CUT_MAX &&
+              TUNED_CARD_SS_WARP_CUT_SM89 <= SS_WARP_CUT_MAX,
+              "the sm_89 warp cut is above every block cut and within bounds");
+static_assert(TUNED_CARD_FILL_BLOCKS <= BENCH_BLOCKS_MAX, "the card fill grid is within bounds");
+
+/* What a saved entry can break that the judge (tuned_judge) is meant to have
+ * ruled out. NULL when the configuration is sound. Run after the merge as an
+ * assertion: a hit is a bug in tuned.c, and the run falls back to the
+ * defaults rather than refusing, since a saved value never refuses a run. */
+static const char *tuned_invalid(const bench_cfg_t *c, const cudaDeviceProp *prop)
+{
+    if (c->fill_blocks > prop->maxGridSize[0])
+        return "the fill grid is above this card's grid limit";
+    if (c->small_sieve && ss_warp_cut(c) <= ss_block_cut(c))
+        return "the warp cut is not above the block cut";
+    if (c->pipeline && c->fill_merge_cut && !c->fill_merge)
+        return "--fill-merge-cut without the merge";
+    if (c->pipeline && c->slab_fill_ahead > 0 && !c->q_pipeline)
+        return "the slab fill ahead without --q-pipeline";
+    if (c->slab_fill_blocks && c->slab_fill_ahead == 0)
+        return "a slab fill-ahead grid with the slab fill ahead off";
+    return NULL;
+}
+
+/* Saved tuning (tuned.h), at the device query: the first point that knows
+ * both the card and the resolved configuration, and before the
+ * --slab-fill-ahead default, which a saved entry overrides. Judges the entry
+ * for this card and logI, applies what fits unless --no-tuned, and prints
+ *   tuned: ...       what happened, in words (also into the run log)
+ *   tuned: note: ... skipped knobs and drift, when there are any
+ *   tuned-run: ...   the same for tune.sh, '|'-separated:
+ *     card|cc|SMs|logI|J|region|side|alim|rlim|policy|maxgrid|maxblocks|
+ *     status|would|overrides|path
+ * so that tune.sh takes its key, its incumbent and its path from bench's own
+ * rules instead of re-implementing them. *applied gets the TUNED_F_* of what
+ * was applied, for the banner's [tuned] tags. */
+static void tuned_step(bench_cfg_t *cfg, const cudaDeviceProp *prop,
+                       int argc, char **argv, const char *path_arg,
+                       int no_tuned, uint32_t alim, uint32_t rlim,
+                       unsigned *applied, char *line, size_t nline)
+{
+    static const char *const STATUS[] = { "nofile", "badfile", "none", "declined", "apply" };
+    char path[1024] = "", over[512], key[320], notes[1024];
+    tuned_run_t run;
+    tuned_verdict_t v;
+    const bench_cfg_t pre = *cfg;
+    *applied = 0;
+    memset(&run, 0, sizeof run);
+    memset(&v, 0, sizeof v);
+    run.card = prop->name;
+    run.cc_major = prop->major; run.cc_minor = prop->minor;
+    run.sms = prop->multiProcessorCount; run.logI = cfg->logI;
+    run.J = cfg->J; run.region = cfg->log_region; run.side = cfg->sq_side;
+    run.alim = alim; run.rlim = rlim;
+    run.pipeline = cfg->pipeline; run.q_pipeline = cfg->q_pipeline;
+    run.small_sieve = cfg->small_sieve; run.fill_gate = cfg->fill_gate;
+    run.fill_merge = cfg->fill_merge;
+    run.ss_block_cut = (int)ss_block_cut(cfg);
+    run.ss_warp_cut = (int)ss_warp_cut(cfg);
+    run.max_grid = prop->maxGridSize[0];
+    run.explicit_mask = tuned_explicit_mask(argc, argv);
+    tuned_overrides(argc, argv, over, sizeof over);
+    snprintf(key, sizeof key, "%s (sm_%d%d, %d SMs) at logI %d", prop->name,
+             prop->major, prop->minor, prop->multiProcessorCount, cfg->logI);
+
+    if (path_arg) snprintf(path, sizeof path, "%s", path_arg);
+#ifndef HAVE_BOINC
+    else if (tuned_default_path(path, sizeof path)) path[0] = 0;
+#endif
+    if (path[0]) tuned_lookup(path, &run, stderr, &v);
+    else v.status = TUNED_NOFILE;
+
+    notes[0] = 0;
+    switch (v.status) {
+    case TUNED_NOFILE:
+        if (path[0])
+            snprintf(line, nline, "tuned: none for %s (no file %s; bench/tune.sh"
+                     " writes it)", key, path);
+        else
+#ifdef HAVE_BOINC
+            snprintf(line, nline, "tuned: none (a BOINC build reads saved tuning"
+                     " only from --tuned PATH)");
+#else
+            snprintf(line, nline, "tuned: none (neither XDG_CONFIG_HOME nor HOME"
+                     " is set; --tuned PATH names a file)");
+#endif
+        break;
+    case TUNED_BADFILE:
+        snprintf(line, nline, "tuned: ignoring %s: %s", path, v.why);
+        fprintf(stderr, "bench: warning: saved tuning %s ignored: %s\n", path, v.why);
+        break;
+    case TUNED_NONE:
+        snprintf(line, nline, "tuned: none for %s in %s", key, path);
+        break;
+    case TUNED_DECLINED:
+        snprintf(line, nline, "tuned: not using %s line %u for %s: %s", path,
+                 v.e.line, key, v.why);
+        break;
+    default:
+        if (!v.e.flags[0])
+            snprintf(line, nline, "tuned: the defaults for %s: %s line %u found"
+                     " nothing faster [%s]", key, path, v.e.line, v.e.note);
+        else if (!v.applied[0])
+            snprintf(line, nline, "tuned: nothing of %s line %u (%s) fits this"
+                     " run [%s]", path, v.e.line, v.e.flags, v.e.note);
+        else
+            snprintf(line, nline, "tuned: %s %s for %s from %s line %u [%s]",
+                     no_tuned ? "would apply (but --no-tuned)" : "applied",
+                     v.applied, key, path, v.e.line, v.e.note);
+        snprintf(notes, sizeof notes, "%s", v.notes);
+        if (over[0]) {
+            size_t k = strlen(notes);
+            snprintf(notes + k, sizeof notes - k, "%sthis run also sets %s, which"
+                     " saved entries are not tuned with", k ? "; " : "", over);
+        }
+        break;
+    }
+    /* Apply, and check what that leaves, before saying anything, so the
+     * banner, the tuned-run line and the run log all describe the
+     * configuration that runs. */
+    if (v.status == TUNED_APPLY && !no_tuned && v.applied[0]) {
+        const tuned_knobs_t *a = &v.apply;
+        const char *bad;
+        if (a->fill_blocks) { cfg->fill_blocks = a->fill_blocks; *applied |= TUNED_F_FILL_BLOCKS; }
+        if (a->ss_block_cut) { cfg->ss_block_cut = (uint32_t)a->ss_block_cut; *applied |= TUNED_F_SS; }
+        if (a->ss_warp_cut) { cfg->ss_warp_cut = (uint32_t)a->ss_warp_cut; *applied |= TUNED_F_SS; }
+        if (a->fill_gate_shift >= 0) { cfg->fill_gate_shift = a->fill_gate_shift; *applied |= TUNED_F_GATE_SHIFT; }
+        if (a->no_fill_merge) { cfg->fill_merge = 0; *applied |= TUNED_F_MERGE; }
+        if (a->slab_fill_ahead >= 0) {
+            cfg->slab_fill_ahead = a->slab_fill_ahead;
+            cfg->slab_fill_blocks = a->slab_fill_blocks;
+            cfg->slab_fill_saved = 1;
+            *applied |= TUNED_F_SFA;
+        }
+        cfg->tuned_nslab = v.e.nslab;
+        if ((bad = tuned_invalid(cfg, prop)) != NULL) {
+            fprintf(stderr, "bench: internal error: saved tuning %s left %s;"
+                    " running on the defaults instead\n", v.applied, bad);
+            *cfg = pre;
+            *applied = 0;
+            snprintf(line, nline, "tuned: not using %s line %u for %s: applying"
+                     " %s left %s, an internal error; running on the defaults",
+                     path, v.e.line, key, v.applied, bad);
+            v.status = TUNED_DECLINED;
+        }
+    }
+    printf("%s\n", line);
+    if (notes[0]) printf("tuned: note: %s\n", notes);
+    printf("tuned-run: %s|%d.%d|%d|%d|%u|%d|%d|%u|%u|%d|%d|%d|%s|%s|%s|%s\n",
+           prop->name, prop->major, prop->minor, prop->multiProcessorCount,
+           cfg->logI, cfg->J, cfg->log_region, cfg->sq_side, alim, rlim,
+           TUNED_POLICY, prop->maxGridSize[0], prop->maxBlocksPerMultiProcessor,
+           STATUS[v.status], v.status == TUNED_APPLY ? v.applied : "", over,
+           path);
+    if (notes[0]) {
+        size_t k = strlen(line);
+        snprintf(line + k, nline - k, "; note: %s", notes);
+    }
+}
+
+/* The row tier's dependents: --fill-merge's default, and the sub-options that
+ * are refused rather than ignored when the tier is off -- a sub-option without
+ * its option is a run quoted as something it was not.
+ *
+ * ONE definition and two call sites, because --fill-rows' default at logI 16
+ * is the CARD's (FILL_ROWS_I16_MIN_SMS) and does not settle with the rest of
+ * the argument defaults: it settles at the device query, some six hundred
+ * lines later. Two copies of these five tests would be two copies that drift.
+ * Returns nonzero when the caller should return 1. */
+static int fill_rows_dependents(bench_cfg_t *cfg, int fill_row_bands_set)
+{
+    /* --fill-merge (finding 150): wherever the row tier is, but for
+     * --fill-concurrent, whose sides have streams of their own. Several slabs
+     * per q turn it off in run_pipeline_impl, which says so. */
+    if (cfg->fill_merge < 0)
+        cfg->fill_merge = (cfg->pipeline && cfg->fill_rows &&
+                           !cfg->fill_concurrent) ? 1 : 0;
+    /* Under --pipeline only: without it these all resolve off, and the
+     * pipeline_only check names the real cause. */
+    if (!cfg->pipeline) return 0;
+    if (!cfg->fill_rows) {
+        if (fill_row_bands_set) {
+            fprintf(stderr, "--fill-row-bands needs the row tier; it is off"
+                    " (--fill-rows 0, logI > 16, or logI 16 on a card with"
+                    " fewer than %d SMs)\n", FILL_ROWS_I16_MIN_SMS);
+            return 1;
+        }
+        if (cfg->resieve_rows) {
+            fprintf(stderr, "--resieve-rows uses the --fill-rows tier; give both\n");
+            return 1;
+        }
+        if (cfg->fill_merge) {
+            fprintf(stderr, "--fill-merge needs the row tier; it is off"
+                    " (--fill-rows 0, logI > 16, or logI 16 on a card with"
+                    " fewer than %d SMs)\n", FILL_ROWS_I16_MIN_SMS);
+            return 1;
+        }
+    }
+    if (cfg->fill_merge && cfg->fill_concurrent) {
+        fprintf(stderr, "--fill-merge and --fill-concurrent exclude each other\n");
+        return 1;
+    }
+    if (cfg->fill_merge_cut && !cfg->fill_merge) {
+        fprintf(stderr, "--fill-merge-cut needs --fill-merge; it is off\n");
+        return 1;
+    }
+    return 0;
+}
+
 /* `outcome` is an OUT-PARAMETER and not the return value, because the return
  * value is the process exit status and 1 and 2 are already spoken for there by
  * the argument checks. main() supplies the default -- OK on a zero status,
@@ -970,328 +1337,332 @@ static int boinc_discard_bad_resume(const resume_recovery_t *r,
 static int resume_prepare(bench_cfg_t *c, const poly_t *POLY, int qrange_set,
                           int *scale_restored)
 {
-    char part[CKPT_PATH_MAX], cpath[CKPT_PATH_MAX];
-    char fp[17];
-    bench_stat_t st;
-    ckpt_t ck;
-    if (ckpt_part_path(c->relations, part, sizeof part) ||
-        ckpt_ckpt_path(c->relations, cpath, sizeof cpath))
-        return 1;
-    ckpt_fingerprint(POLY, c, fp);
-    resume_recovery_t recovery;
-    int part_exists;
+        char part[CKPT_PATH_MAX], cpath[CKPT_PATH_MAX];
+        char fp[17];
+        bench_stat_t st;
+        ckpt_t ck;
+        if (ckpt_part_path(c->relations, part, sizeof part) ||
+            ckpt_ckpt_path(c->relations, cpath, sizeof cpath))
+            return 1;
+        ckpt_fingerprint(POLY, c, fp);
+        resume_recovery_t recovery;
+        int part_exists;
 
-    if (resume_recovery_init(&recovery, c, part, cpath)) return 1;
-    if (bench_stat_path(part, &st) == 0)
-        part_exists = 1;
-    else if (errno == ENOENT)
-        part_exists = 0;
-    else {
-        perror(part);
-        return 1;
-    }
+        if (resume_recovery_init(&recovery, c, part, cpath)) return 1;
+        if (bench_stat_path(part, &st) == 0)
+            part_exists = 1;
+        else if (errno == ENOENT)
+            part_exists = 0;
+        else {
+            perror(part);
+            return 1;
+        }
 
 #define BOINC_RECOVER_OR_RETURN(why) do {                              \
-        const int br_ = boinc_discard_bad_resume(&recovery, why); \
-        if (br_ < 0) return 1;                                 \
-        if (br_ > 0) return 0;              \
-    } while (0)
+            const int br_ = boinc_discard_bad_resume(&recovery, why); \
+            if (br_ < 0) return 1;                                 \
+            if (br_ > 0) return 0;                            \
+        } while (0)
 
-    /* A hard kill can land after fopen(NAME.part, "wb") creates the
-     * staging file but before the first cofactor flush writes a
-     * checkpoint. There is no resume ambiguity when that file is
-     * empty: it contains no relation and restarting from the band's
-     * beginning cannot duplicate or lose work. Heal that state here
-     * so an unattended BOINC relaunch does not fail forever.
-     *
-     * A nonempty candidates .part is different: it may contain useful
-     * uncheckpointed output even while the relations file is empty.
-     * Preserve the old refusal in that case rather than silently
-     * overwriting it. An absent or empty candidates file is safe to
-     * restart alongside the empty relations file. */
-    if (!c->restart && part_exists && st.st_size == 0) {
-        bench_stat_t sidecar_st;
-        int sidecar_missing = 0;
-        int candidates_empty = 1, candidates_present = 0;
-        char candidates_part[CKPT_PATH_MAX] = "";
+        /* A hard kill can land after fopen(NAME.part, "wb") creates the
+         * staging file but before the first cofactor flush writes a
+         * checkpoint. There is no resume ambiguity when that file is
+         * empty: it contains no relation and restarting from the band's
+         * beginning cannot duplicate or lose work. Heal that state here
+         * so an unattended BOINC relaunch does not fail forever.
+         *
+         * A nonempty candidates .part is different: it may contain useful
+         * uncheckpointed output even while the relations file is empty.
+         * Preserve the old refusal in that case rather than silently
+         * overwriting it. An absent or empty candidates file is safe to
+         * restart alongside the empty relations file. */
+        if (!c->restart && part_exists && st.st_size == 0) {
+            bench_stat_t sidecar_st;
+            int sidecar_missing = 0;
+            int candidates_empty = 1, candidates_present = 0;
+            char candidates_part[CKPT_PATH_MAX] = "";
 
-        if (bench_stat_path(cpath, &sidecar_st)) {
-            if (errno == ENOENT)
-                sidecar_missing = 1;
-            else {
+            if (bench_stat_path(cpath, &sidecar_st)) {
+                if (errno == ENOENT)
+                    sidecar_missing = 1;
+                else {
+                    perror(cpath);
+                    return 1;
+                }
+            }
+            if (sidecar_missing && c->candidates) {
+                bench_stat_t candidates_st;
+                if (ckpt_part_path(c->candidates, candidates_part,
+                                   sizeof candidates_part))
+                    return 1;
+                if (bench_stat_path(candidates_part, &candidates_st) == 0) {
+                    candidates_present = 1;
+                    candidates_empty = candidates_st.st_size == 0;
+                } else if (errno != ENOENT) {
+                    perror(candidates_part);
+                    return 1;
+                }
+            }
+            if (sidecar_missing && candidates_empty) {
+                printf("resume: discarding empty uncheckpointed %s; "
+                       "starting the band from the beginning\n", part);
+                if (remove(part)) {
+                    perror(part);
+                    return 1;
+                }
+                if (candidates_present && remove(candidates_part)) {
+                    perror(candidates_part);
+                    return 1;
+                }
+                part_exists = 0;
+            }
+        }
+        if (c->restart) {
+            const char *restart_paths[6] = {
+                part, cpath, recovery.ckpt_tmp,
+                recovery.candidates_part, recovery.retry,
+                recovery.retry_tmp
+            };
+            if (part_exists)
+                printf("resume: --restart, discarding %s (%lld bytes)\n",
+                       part, (long long)st.st_size);
+            for (unsigned ri = 0; ri < 6; ri++) {
+                if (!restart_paths[ri][0]) continue;
+                if (remove(restart_paths[ri]) && errno != ENOENT) {
+                    perror(restart_paths[ri]);
+                    return 1;
+                }
+            }
+            part_exists = 0;
+        } else if (part_exists) {
+            const int r = ckpt_read(c->relations, &ck);
+            /* Every branch here refuses rather than guesses. An existing
+             * .part is either resumable work or somebody else's data; the
+             * one thing this must never do is silently truncate it. */
+            if (r == -1) {
+                BOINC_RECOVER_OR_RETURN("the .part has no checkpoint");
+                fprintf(stderr,
+                    "bench: %s exists but %s does not.\n"
+                    "  That file cannot be resumed automatically -- the"
+                    " special-q that produced a relation\n"
+                    "  cannot be recovered from the relation itself under"
+                    " the full factor base (a line\n"
+                    "  carries ~1.8 in-band primes and none of them is"
+                    " marked). Move it aside, or pass\n"
+                    "  --restart to discard it.\n", part, cpath);
+                return 1;
+            }
+            if (r == -2) {              /* ckpt_read explained why */
+                BOINC_RECOVER_OR_RETURN("the checkpoint is malformed");
+                return 1;
+            }
+            if (r == -3) return 1;       /* unreadable: ckpt_read explained */
+            if (!c->candidates && ck.cand_bytes &&
+                bench_boinc_is_managed()) {
+                const int cr =
+                    resume_recovery_add_checkpoint_candidate(&recovery,
+                                                             &ck);
+                if (cr < 0) return 1;
+                recovery.checkpoint_candidate_required = 1;
+                recovery.checkpoint_candidate_known = cr > 0;
+            }
+            if (strcmp(ck.fp, fp)) {
+                BOINC_RECOVER_OR_RETURN(
+                    "the checkpoint belongs to a different job");
+                fprintf(stderr,
+                    "bench: %s belongs to a different job.\n"
+                    "  checkpoint fingerprint %s, this run %s.\n"
+                    "  Appending would produce a file whose lines all"
+                    " verify and whose yield means\n"
+                    "  nothing. Check the polynomial, lim/lpb/mfb, logI/J"
+                    " and --sq-side, and the cofactor\n"
+                    "  method, ECM plan, --cof-abort and --cof-rounds"
+                    " (a different binary's defaults\n"
+                    "  change those too), or --restart.\n",
+                    cpath, ck.fp, fp);
+                return 1;
+            }
+            if (ck.rel_bytes > (unsigned long long)st.st_size) {
+                BOINC_RECOVER_OR_RETURN(
+                    "the relation file is shorter than its checkpoint");
+                fprintf(stderr,
+                    "bench: %s is %lld bytes but %s claims %llu.\n"
+                    "  The relation file has been truncated or replaced"
+                    " since the checkpoint.\n",
+                    part, (long long)st.st_size, cpath, ck.rel_bytes);
+                return 1;
+            }
+            /* The candidates .part is truncated to a recorded offset just
+             * like the relations one, so it needs the same guard. Two ways
+             * it goes wrong unguarded: a short file is EXTENDED by
+             * ftruncate and the gap is a run of NULs no parser survives;
+             * and because --candidates is not part of the fingerprint, a
+             * resume that omitted it records cand_bytes = 0, so the next
+             * resume that supplies it again truncates the whole file away. */
+            {
+                bench_stat_t cst;
+                int cpart_exists = 0;
+                const char *cpart = recovery.candidates_part;
+                if (c->candidates) {
+                    if (bench_stat_path(cpart, &cst) == 0)
+                        cpart_exists = 1;
+                    else if (errno != ENOENT) {
+                        perror(cpart);
+                        return 1;
+                    }
+                }
+                if (c->candidates && !ck.cand_bytes &&
+                    cpart_exists && cst.st_size > 0) {
+                    BOINC_RECOVER_OR_RETURN(
+                        "candidate output is not represented by the checkpoint");
+                    fprintf(stderr,
+                        "bench: %s holds %lld bytes but the checkpoint"
+                        " records none.\n"
+                        "  It was written by a session run without"
+                        " --candidates. Resuming would\n"
+                        "  discard it; drop --candidates, or move the file"
+                        " aside.\n", cpart, (long long)cst.st_size);
+                    return 1;
+                }
+                if (c->candidates && ck.cand_bytes &&
+                    (!cpart_exists || (unsigned long long)cst.st_size
+                                      < ck.cand_bytes)) {
+                    BOINC_RECOVER_OR_RETURN(
+                        "candidate output is shorter than its checkpoint");
+                    fprintf(stderr,
+                        "bench: %s is missing or shorter than the %llu"
+                        " bytes the checkpoint records.\n", cpart,
+                        ck.cand_bytes);
+                    return 1;
+                }
+                if (!c->candidates && ck.cand_bytes) {
+                    BOINC_RECOVER_OR_RETURN(
+                        "the checkpoint requires candidate output not supplied by this launch");
+                    fprintf(stderr,
+                        "bench: the checkpoint records %llu bytes of"
+                        " candidates but --candidates was not given.\n"
+                        "  Resuming would strand them. Pass the same"
+                        " --candidates path, or --restart.\n",
+                        ck.cand_bytes);
+                    return 1;
+                }
+            }
+            {   /* Cheap, host-only, and it catches the case the
+                 * fingerprint cannot: a .part that was hand-edited, or
+                 * concatenated from another job, under a checkpoint that
+                 * still matches. Proves the polynomial only.
+                 *
+                 * Skipped when the checkpoint records no relations
+                 * (rel_bytes 0, the band's seed among others): resume
+                 * truncates the whole .part, so nothing in it is kept.
+                 * Sampling it read the torn final line of a kill -9 and
+                 * refused a sound resume of any crash before the first
+                 * in-loop checkpoint, 30 s into the band (finding 138). */
+                uint32_t nchecked = 0;
+                int bad = 0;
+                if (!ck.rel_bytes)
+                    printf("  resume: the checkpoint records no relations;"
+                           " none of %s is kept\n", part);
+                else
+                    bad = check_relations_sample(part, POLY, c->lpb0,
+                                                 c->lpb, 8, ck.rel_bytes,
+                                                 &nchecked);
+                if (bad < 0) return 1;
+                if (bad > 0) {
+                    BOINC_RECOVER_OR_RETURN(
+                        "sampled relations do not reconstruct");
+                    fprintf(stderr,
+                        "bench: %d of %u sampled relations in %s do not"
+                        " reconstruct.\n"
+                        "  Refusing to append to it.\n", bad, nchecked,
+                        part);
+                    return 1;
+                }
+            }
+            /* The single-q fallback builds ql[0] from --q/--rho and never
+             * consults the checkpoint, so resuming into it would truncate
+             * the .part, sieve one unrelated q, decide the band finished
+             * normally, rename over the final name and delete the sidecar
+             * -- presenting a multi-day partial band as complete. The band
+             * source is not in the fingerprint, so only this check stops
+             * it. */
+            if (!c->qlist && !qrange_set) {
+                fprintf(stderr,
+                    "bench: %s is a resumable band, but neither --qlist nor"
+                    " --qrange was given.\n"
+                    "  The single-q path cannot continue it. Supply the"
+                    " original band, or --restart.\n", part);
+                return 1;
+            }
+            c->resume = 1;
+            c->resume_q = ck.next_q;
+            c->resume_rho = ck.next_rho;
+            c->resume_rel_bytes = ck.rel_bytes;
+            c->resume_cand_bytes = ck.cand_bytes;
+            c->resume_nrel = ck.nrel;
+            c->resume_nq = ck.nqdone;
+            /* The gate must not move mid-run. scale/allowance are derived
+             * once from the band's FIRST q and held band-wide; re-deriving
+             * them here from the resume q would sieve the rest of the job
+             * against a different survivor bound than the part already on
+             * disk. Carried in the checkpoint, restored here, and marked
+             * as explicit so the derivation below leaves them alone. */
+            c->scale = ck.scale;
+            c->scale0 = ck.scale0;
+            c->allowance = ck.allowance;
+            c->allowance0 = ck.allowance0;
+            *scale_restored = 1;
+            if (qrange_set && c->qmin > ck.next_q) {
+                fprintf(stderr,
+                    "bench: --qrange starts at %llu but the checkpoint"
+                    " resumes at %llu.\n"
+                    "  The gap would never be sieved.\n",
+                    (unsigned long long)c->qmin,
+                    (unsigned long long)ck.next_q);
+                return 1;
+            }
+            if (qrange_set) {
+                /* Before the overwrite, not after: this is the only
+                 * record of where the band began, and the progress
+                 * estimator needs it or a resumed run's bar restarts at 0
+                 * and climbs through the REMAINING span. */
+                c->resume_qmin = c->qmin;
+                c->qmin = ck.next_q;
+            }
+            /* --nq counts this session's q, so a resumed run must not be
+             * handed the whole original budget again. */
+            if (c->nq_max) {
+                c->nq_max = ck.nqdone >= c->nq_max
+                    ? 0 : (uint32_t)(c->nq_max - ck.nqdone);
+                if (!c->nq_max) {
+                    printf("resume: --nq already satisfied by %llu"
+                           " completed q; nothing to do\n", ck.nqdone);
+                    return 2;
+                }
+            }
+            printf("resume: %s at q=%llu rho=%llu -- %llu relations,"
+                   " %llu q done, %llu bytes kept\n",
+                   part, (unsigned long long)ck.next_q,
+                   (unsigned long long)ck.next_rho,
+                   ck.nrel, ck.nqdone, ck.rel_bytes);
+            printf("        scale %.4f/%.4f allowance %.2f/%.2f restored"
+                   " from the checkpoint\n",
+                   c->scale, c->scale0, c->allowance, c->allowance0);
+        } else {
+            bench_stat_t checkpoint_st;
+            if (bench_stat_path(cpath, &checkpoint_st) == 0) {
+                BOINC_RECOVER_OR_RETURN(
+                    "a checkpoint exists without its relation file");
+                fprintf(stderr,
+                    "bench: %s exists but %s does not. Remove the checkpoint"
+                    " to start fresh.\n", cpath, part);
+                return 1;
+            }
+            if (errno != ENOENT) {
                 perror(cpath);
                 return 1;
             }
         }
-        if (sidecar_missing && c->candidates) {
-            bench_stat_t candidates_st;
-            if (ckpt_part_path(c->candidates, candidates_part,
-                               sizeof candidates_part))
-                return 1;
-            if (bench_stat_path(candidates_part, &candidates_st) == 0) {
-                candidates_present = 1;
-                candidates_empty = candidates_st.st_size == 0;
-            } else if (errno != ENOENT) {
-                perror(candidates_part);
-                return 1;
-            }
-        }
-        if (sidecar_missing && candidates_empty) {
-            printf("resume: discarding empty uncheckpointed %s; "
-                   "starting the band from the beginning\n", part);
-            if (remove(part)) {
-                perror(part);
-                return 1;
-            }
-            if (candidates_present && remove(candidates_part)) {
-                perror(candidates_part);
-                return 1;
-            }
-            part_exists = 0;
-        }
-    }
-    if (c->restart) {
-        const char *restart_paths[6] = {
-            part, cpath, recovery.ckpt_tmp,
-            recovery.candidates_part, recovery.retry,
-            recovery.retry_tmp
-        };
-        if (part_exists)
-            printf("resume: --restart, discarding %s (%lld bytes)\n",
-                   part, (long long)st.st_size);
-        for (unsigned ri = 0; ri < 6; ri++) {
-            if (!restart_paths[ri][0]) continue;
-            if (remove(restart_paths[ri]) && errno != ENOENT) {
-                perror(restart_paths[ri]);
-                return 1;
-            }
-        }
-        part_exists = 0;
-    } else if (part_exists) {
-        const int r = ckpt_read(c->relations, &ck);
-        /* Every branch here refuses rather than guesses. An existing
-         * .part is either resumable work or somebody else's data; the
-         * one thing this must never do is silently truncate it. */
-        if (r == -1) {
-            BOINC_RECOVER_OR_RETURN("the .part has no checkpoint");
-            fprintf(stderr,
-                "bench: %s exists but %s does not.\n"
-                "  That file cannot be resumed automatically -- the"
-                " special-q that produced a relation\n"
-                "  cannot be recovered from the relation itself under"
-                " the full factor base (a line\n"
-                "  carries ~1.8 in-band primes and none of them is"
-                " marked). Move it aside, or pass\n"
-                "  --restart to discard it.\n", part, cpath);
-            return 1;
-        }
-        if (r == -2) {              /* ckpt_read explained why */
-            BOINC_RECOVER_OR_RETURN("the checkpoint is malformed");
-            return 1;
-        }
-        if (r == -3) return 1;       /* unreadable: ckpt_read explained */
-        if (!c->candidates && ck.cand_bytes &&
-            bench_boinc_is_managed()) {
-            const int cr =
-                resume_recovery_add_checkpoint_candidate(&recovery,
-                                                         &ck);
-            if (cr < 0) return 1;
-            recovery.checkpoint_candidate_required = 1;
-            recovery.checkpoint_candidate_known = cr > 0;
-        }
-        if (strcmp(ck.fp, fp)) {
-            BOINC_RECOVER_OR_RETURN(
-                "the checkpoint belongs to a different job");
-            fprintf(stderr,
-                "bench: %s belongs to a different job.\n"
-                "  checkpoint fingerprint %s, this run %s.\n"
-                "  Appending would produce a file whose lines all"
-                " verify and whose yield means\n"
-                "  nothing. Check the polynomial, lim/lpb/mfb, logI/J"
-                " and --sq-side, or --restart.\n",
-                cpath, ck.fp, fp);
-            return 1;
-        }
-        if (ck.rel_bytes > (unsigned long long)st.st_size) {
-            BOINC_RECOVER_OR_RETURN(
-                "the relation file is shorter than its checkpoint");
-            fprintf(stderr,
-                "bench: %s is %lld bytes but %s claims %llu.\n"
-                "  The relation file has been truncated or replaced"
-                " since the checkpoint.\n",
-                part, (long long)st.st_size, cpath, ck.rel_bytes);
-            return 1;
-        }
-        /* The candidates .part is truncated to a recorded offset just
-         * like the relations one, so it needs the same guard. Two ways
-         * it goes wrong unguarded: a short file is EXTENDED by
-         * ftruncate and the gap is a run of NULs no parser survives;
-         * and because --candidates is not part of the fingerprint, a
-         * resume that omitted it records cand_bytes = 0, so the next
-         * resume that supplies it again truncates the whole file away. */
-        {
-            bench_stat_t cst;
-            int cpart_exists = 0;
-            const char *cpart = recovery.candidates_part;
-            if (c->candidates) {
-                if (bench_stat_path(cpart, &cst) == 0)
-                    cpart_exists = 1;
-                else if (errno != ENOENT) {
-                    perror(cpart);
-                    return 1;
-                }
-            }
-            if (c->candidates && !ck.cand_bytes &&
-                cpart_exists && cst.st_size > 0) {
-                BOINC_RECOVER_OR_RETURN(
-                    "candidate output is not represented by the checkpoint");
-                fprintf(stderr,
-                    "bench: %s holds %lld bytes but the checkpoint"
-                    " records none.\n"
-                    "  It was written by a session run without"
-                    " --candidates. Resuming would\n"
-                    "  discard it; drop --candidates, or move the file"
-                    " aside.\n", cpart, (long long)cst.st_size);
-                return 1;
-            }
-            if (c->candidates && ck.cand_bytes &&
-                (!cpart_exists || (unsigned long long)cst.st_size
-                                  < ck.cand_bytes)) {
-                BOINC_RECOVER_OR_RETURN(
-                    "candidate output is shorter than its checkpoint");
-                fprintf(stderr,
-                    "bench: %s is missing or shorter than the %llu"
-                    " bytes the checkpoint records.\n", cpart,
-                    ck.cand_bytes);
-                return 1;
-            }
-            if (!c->candidates && ck.cand_bytes) {
-                BOINC_RECOVER_OR_RETURN(
-                    "the checkpoint requires candidate output not supplied by this launch");
-                fprintf(stderr,
-                    "bench: the checkpoint records %llu bytes of"
-                    " candidates but --candidates was not given.\n"
-                    "  Resuming would strand them. Pass the same"
-                    " --candidates path, or --restart.\n",
-                    ck.cand_bytes);
-                return 1;
-            }
-        }
-        /* Cheap, host-only, and it catches the case the fingerprint
-         * cannot: a .part that was hand-edited, or concatenated from another
-         * job, under a checkpoint that still matches. Proves the polynomial
-         * only.
-         *
-         * NOT when the checkpointed prefix is empty. The resume truncates the
-         * .part to nothing, so there is nothing to prove -- and
-         * check_relations_sample reads a limit of 0 as "the whole file",
-         * where a kill -9 has left the first flush's relations and a torn
-         * last line. That is a kill between the first cofactor flush and the
-         * next checkpoint (under --cof-async the checkpoint for a flush is
-         * written at the following one), and it used to refuse the resume:
-         * a stuck standalone band, a discarded and recomputed BOINC task. */
-        if (ck.rel_bytes) {
-            uint32_t nchecked = 0;
-            const int bad = check_relations_sample(part, POLY,
-                                                   c->lpb0, c->lpb,
-                                                   8, ck.rel_bytes,
-                                                   &nchecked);
-            if (bad < 0) return 1;
-            if (bad > 0) {
-                BOINC_RECOVER_OR_RETURN(
-                    "sampled relations do not reconstruct");
-                fprintf(stderr,
-                    "bench: %d of %u sampled relations in %s do not"
-                    " reconstruct.\n"
-                    "  Refusing to append to it.\n", bad, nchecked,
-                    part);
-                return 1;
-            }
-        }
-        /* The single-q fallback builds ql[0] from --q/--rho and never
-         * consults the checkpoint, so resuming into it would truncate
-         * the .part, sieve one unrelated q, decide the band finished
-         * normally, rename over the final name and delete the sidecar
-         * -- presenting a multi-day partial band as complete. The band
-         * source is not in the fingerprint, so only this check stops
-         * it. */
-        if (!c->qlist && !qrange_set) {
-            fprintf(stderr,
-                "bench: %s is a resumable band, but neither --qlist nor"
-                " --qrange was given.\n"
-                "  The single-q path cannot continue it. Supply the"
-                " original band, or --restart.\n", part);
-            return 1;
-        }
-        c->resume = 1;
-        c->resume_q = ck.next_q;
-        c->resume_rho = ck.next_rho;
-        c->resume_rel_bytes = ck.rel_bytes;
-        c->resume_cand_bytes = ck.cand_bytes;
-        c->resume_nrel = ck.nrel;
-        c->resume_nq = ck.nqdone;
-        /* The gate must not move mid-run. scale/allowance are derived
-         * once from the band's FIRST q and held band-wide; re-deriving
-         * them here from the resume q would sieve the rest of the job
-         * against a different survivor bound than the part already on
-         * disk. Carried in the checkpoint, restored here, and marked
-         * as explicit so the derivation below leaves them alone. */
-        c->scale = ck.scale;
-        c->scale0 = ck.scale0;
-        c->allowance = ck.allowance;
-        c->allowance0 = ck.allowance0;
-        *scale_restored = 1;
-        if (qrange_set && c->qmin > ck.next_q) {
-            fprintf(stderr,
-                "bench: --qrange starts at %llu but the checkpoint"
-                " resumes at %llu.\n"
-                "  The gap would never be sieved.\n",
-                (unsigned long long)c->qmin,
-                (unsigned long long)ck.next_q);
-            return 1;
-        }
-        if (qrange_set) {
-            /* Before the overwrite, not after: this is the only
-             * record of where the band began, and the progress
-             * estimator needs it or a resumed run's bar restarts at 0
-             * and climbs through the REMAINING span. */
-            c->resume_qmin = c->qmin;
-            c->qmin = ck.next_q;
-        }
-        /* --nq counts this session's q, so a resumed run must not be
-         * handed the whole original budget again. */
-        if (c->nq_max) {
-            c->nq_max = ck.nqdone >= c->nq_max
-                ? 0 : (uint32_t)(c->nq_max - ck.nqdone);
-            if (!c->nq_max) {
-                printf("resume: --nq already satisfied by %llu"
-                       " completed q; nothing to do\n", ck.nqdone);
-                return 2;
-            }
-        }
-        printf("resume: %s at q=%llu rho=%llu -- %llu relations,"
-               " %llu q done, %llu bytes kept\n",
-               part, (unsigned long long)ck.next_q,
-               (unsigned long long)ck.next_rho,
-               ck.nrel, ck.nqdone, ck.rel_bytes);
-        printf("        scale %.4f/%.4f allowance %.2f/%.2f restored"
-               " from the checkpoint\n",
-               c->scale, c->scale0, c->allowance, c->allowance0);
-    } else {
-        bench_stat_t checkpoint_st;
-        if (bench_stat_path(cpath, &checkpoint_st) == 0) {
-            BOINC_RECOVER_OR_RETURN(
-                "a checkpoint exists without its relation file");
-            fprintf(stderr,
-                "bench: %s exists but %s does not. Remove the checkpoint"
-                " to start fresh.\n", cpath, part);
-            return 1;
-        }
-        if (errno != ENOENT) {
-            perror(cpath);
-            return 1;
-        }
-    }
     return 0;
 #undef BOINC_RECOVER_OR_RETURN
 }
@@ -1541,7 +1912,10 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * level lost by 2.7x (RESULTS.md finding 1) and 2^15 regions lost to 2^14
      * (finding 8); leaving those as defaults meant the commands in RESULTS
      * reproduced a path nobody would ship. */
-    cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.log_region = 14;
+    cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.slab_vram = 0;
+    cfg.instances = 0;      /* auto: two when they fit, see run_pipeline */
+    cfg.inst = NULL;
+    cfg.log_region = 14;
     cfg.record_bytes = 4; cfg.fill_mode = FILL_ATOMIC; cfg.fill_streams = 0;
     /* Every field gets its default HERE; the zero-init above is only a floor.
      * This one was omitted when the flag landed, and before the zero-init that
@@ -1552,23 +1926,34 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * prevent. Non-deterministic across builds, so it passes locally and fires
      * on a rented card. */
     cfg.fill_concurrent = 0;
-    cfg.cof_async = 1;
-    cfg.slab_fixed = 0;
-    cfg.bucket_resieve = 1;
-    cfg.dual_bucket = 1;
-    cfg.instances = 0;      /* auto: two when they fit, see run_pipeline */
     /* -1 = resolved below once logI and --fill-concurrent are known */
-    cfg.fill_rows = FILL_ROWS_UNSET; cfg.fill_row_bands = 0; cfg.resieve_rows = -1;
+    cfg.fill_rows = -1; cfg.fill_row_bands = 0; cfg.resieve_rows = -1;
+    cfg.fill_merge = -1; cfg.fill_merge_cut = 0; cfg.fill_skip57 = -1;
     cfg.fill_gate = -1; cfg.fill_gate_shift = 3;
+    cfg.resieve_scan = -1; cfg.resieve_scan_cap = 0; cfg.resieve_scan_pairs = 0;
+    cfg.norm_gate = -1;
+    cfg.sparse_apply = -1; cfg.sparse_apply_default = 0; cfg.sparse_apply_rows = 0;
+    cfg.row_cap = 1;
     cfg.q_pipeline = -1;   /* resolved with the fill defaults below */
+    cfg.cof_async = 1;
+    cfg.fill_ahead = -1;   /* resolved with --q-pipeline */
+    cfg.slab_fill_ahead = -1;   /* this card's default, resolved at the device query */
+    cfg.slab_fill_default = 0; cfg.slab_fill_blocks = 0;
+    cfg.slab_fill_saved = 0; cfg.tuned_nslab = 0;
+    cfg.td_ahead = -1;     /* resolved with --q-pipeline */
+    cfg.q_prep = PIPE_QPREP_AUTO;
     cfg.qspan = 0;
     cfg.threads = 256; cfg.blocks = 0; cfg.fill_blocks = 0; cfg.fill_threads = 0;
+    /* this card's defaults (tuned_card_defaults), resolved at the device
+     * query under --pipeline only; 0 = bench.h's */
+    cfg.fill_blocks_card = 0; cfg.ss_warp_cut_card = 0;
 
     cfg.reps = 3; cfg.verify = 0;
-    cfg.stage = STAGE_BOTH; cfg.cell_bits = 16; cfg.norm_mode = NORM_HORNER;
+    cfg.stage = STAGE_BOTH; cfg.cell_bits = 16;
+    cfg.norm_mode = -1; cfg.norm_mode_default = 0;
     cfg.apply_atomic = 1; cfg.apply_threads = 0; cfg.allowance = 3.5 * 32.0;
     cfg.td_record_scalar = 0;
-    cfg.small_sieve = 1; cfg.side = 1;
+    cfg.small_sieve = 1; cfg.tiny_fold = 1; cfg.tiny_table = 1; cfg.side = 1;
     cfg.scale = 1.0; cfg.dump = NULL; cfg.cadofb = NULL;
     cfg.probe_i = 0; cfg.probe_j = 0xFFFFFFFFu;
     cfg.survbits = NULL; cfg.not_both_even = 0; cfg.sieve_skip = 2;
@@ -1587,11 +1972,14 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.relations = NULL; cfg.candidates = NULL;
     cfg.qlist = NULL; cfg.nq_max = 0; cfg.verbose_q = 0; cfg.td_verify = 1;
     cfg.qmin = 0; cfg.qmax = 0; cfg.target_rels = 0;
-    /* 4 rounds, not 2. ECM is the default method on a 3LP side now and its
-     * escalation is CURVES-per-round, so 2 rounds is 24 curves and reaches
-     * only 4,050 of AS276's 4,089 relations; 4 rounds is 48 and reaches all.
+    /* 4 rounds, not 2. ECM escalates by CURVES-per-round, and on 2026-08-19
+     * (12 curves) 2 rounds reached only 4,050 of AS276's 4,089 relations, 4
+     * all. Since finding 126 a 3LP side reruns every record only for the first
+     * --cof-abort rounds (2), and rounds 3-4 there carry only records that have
+     * split once; a 2LP side runs all 4 for every unresolved record.
      *
-     * IT IS NOT FREE FOR A RHO SIDE, and an earlier version of this comment
+     * IT IS NOT FREE FOR A RHO SIDE (--cof-rho; AUTO runs no rho since finding
+     * 125), and an earlier version of this comment
      * wrongly said it was. rho escalates by DOUBLING (`budget << r`), so a
      * lane that stays stuck costs 65536+131072 = 196,608 iterations at 2
      * rounds and 983,040 at 4 -- 5x. Only already-resolved records fall
@@ -1602,12 +1990,16 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * to tune ECM multiplies a rho side's budget exponentially. If that ever
      * bites, the fix is a separate curve-escalation count, not a bigger
      * shared one. */
-    cfg.cofactor = 0; cfg.cof_rounds = 4; cfg.cof_budget = 65536;
+    cfg.cofactor = 0; cfg.cof_rounds = 4; cfg.cof_budget = 65536; cfg.cof_budget_set = 0;
     cfg.cof_chunk = 0;
-    cfg.cof_ecm = COF_METHOD_AUTO;  /* per side, by LP count; --cof-ecm/--cof-rho force */
-    cfg.ecm_b1 = 0; cfg.ecm_b2 = 0; cfg.ecm_curves = 0;   /* 0 = derive */
+    cfg.cof_ecm = COF_METHOD_AUTO;  /* ECM on both sides; --cof-rho/--cof-ecm force */
+    cfg.ecm_b1[0] = cfg.ecm_b1[1] = 0; cfg.ecm_b2[0] = cfg.ecm_b2[1] = 0;
+    cfg.ecm_curves = 0;                                    /* 0 = derive */
+    cfg.cof_abort = 0; cfg.cof_abort_set = 0;
     cfg.cof_meth0 = cfg.cof_meth1 = COF_METHOD_RHO;
-    cfg.ecm_b1_set = cfg.ecm_b2_set = cfg.ecm_curves_set = 0;
+    cfg.ecm_b1_set[0] = cfg.ecm_b1_set[1] = 0;
+    cfg.ecm_b2_set[0] = cfg.ecm_b2_set[1] = 0;
+    cfg.ecm_curves_set = 0;
     cfg.fb_maxbits = 0;
     cfg.resume = 0; cfg.restart = 0; cfg.stopfile = NULL;
     /* 300 s is ~864 records over a three-day band, which is why runlog.h needs
@@ -1617,12 +2009,20 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.resume_rel_bytes = 0; cfg.resume_cand_bytes = 0;
     cfg.resume_nrel = 0; cfg.resume_nq = 0;
     int maxbits = 0, maxbits_set = 0;
-    int sieve_skip_set = 0;
-    int fill_row_bands_set = 0, fill_gate_shift_set = 0;
+    int sieve_skip_set = 0, tiny_fold_set = 0, tiny_table_set = 0, row_cap_set = 0;
+    int fill_row_bands_set = 0, fill_gate_shift_set = 0, resieve_scan_knob = 0;
+    int sparse_apply_rows_set = 0;
+    int q_prep_set = 0;
     int allowance_set = 0, allowance0_set = 0, scale0_set = 0;
     const char *cofac_in = NULL;
     const char *check_rel = NULL;
     int blocking_sync = 0;
+    /* Saved tuning (tuned.h): --tuned PATH names the file, --no-tuned judges
+     * the entry and prints what would apply without applying it. */
+    const char *tuned_path_arg = NULL;
+    int no_tuned = 0;
+    char tuned_line[1024] = "";
+    unsigned tuned_applied = 0;
     int cuda_device = -1;       /* -1 = ask BOINC, else CUDA's default */
     /* Which values the COMMAND LINE supplied. Precedence is
      *      explicit flag  >  job file  >  derived  >  refuse
@@ -1648,6 +2048,16 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--slab-j") && i + 1 < argc) {
             if (parse_u32_range_arg("--slab-j", argv[++i], 0u, UINT32_MAX,
                                     &cfg.slab_j)) return 1;
+        }
+        else if (!strcmp(argv[i], "--slab-vram")) { cfg.slab_vram = 1; }
+        else if (!strcmp(argv[i], "--instances") && i + 1 < argc) {
+            uint32_t ni = 1;
+            g_instances_set = 1;
+            if (!strcmp(argv[++i], "auto")) cfg.instances = 0;
+            else if (parse_u32_range_arg("--instances", argv[i], 1u,
+                                         (uint32_t)PIPE_INSTANCES_MAX, &ni))
+                return 1;
+            else cfg.instances = (int)ni;
         }
         else if (!strcmp(argv[i], "--region") && i + 1 < argc) cfg.log_region = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bkthresh") && i + 1 < argc) {
@@ -1703,20 +2113,6 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         }
         else if (!strcmp(argv[i], "--qspan")) { cfg.qspan = 1; }
         else if (!strcmp(argv[i], "--fill-concurrent")) { cfg.fill_concurrent = 1; }
-        else if (!strcmp(argv[i], "--cof-async")) { cfg.cof_async = 1; }
-        else if (!strcmp(argv[i], "--no-cof-async")) { cfg.cof_async = 0; }
-        else if (!strcmp(argv[i], "--slab-fixed")) { cfg.slab_fixed = 1; }
-        else if (!strcmp(argv[i], "--no-bucket-resieve")) { cfg.bucket_resieve = 0; }
-        else if (!strcmp(argv[i], "--no-dual-bucket")) { cfg.dual_bucket = 0; }
-        else if (!strcmp(argv[i], "--instances") && i + 1 < argc) {
-            uint32_t ni = 1;
-            g_instances_set = 1;
-            if (!strcmp(argv[++i], "auto")) cfg.instances = 0;
-            else if (parse_u32_range_arg("--instances", argv[i], 1u,
-                                         (uint32_t)PIPE_INSTANCES_MAX, &ni))
-                return 1;
-            else cfg.instances = (int)ni;
-        }
         else if (!strcmp(argv[i], "--fill-rows") && i + 1 < argc) {
             if (parse_int_range_arg("--fill-rows", argv[++i], 0, 256,
                                     &cfg.fill_rows)) return 1;
@@ -1726,16 +2122,69 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                                     &cfg.fill_row_bands)) return 1;
             fill_row_bands_set = 1;
         }
+        else if (!strcmp(argv[i], "--fill-merge")) { cfg.fill_merge = 1; }
+        else if (!strcmp(argv[i], "--no-fill-merge")) { cfg.fill_merge = 0; }
+        else if (!strcmp(argv[i], "--fill-merge-cut") && i + 1 < argc) {
+            if (parse_int_range_arg("--fill-merge-cut", argv[++i], 0, 256,
+                                    &cfg.fill_merge_cut)) return 1;
+        }
+        else if (!strcmp(argv[i], "--fill-skip57")) { cfg.fill_skip57 = 1; }
+        else if (!strcmp(argv[i], "--no-fill-skip57")) { cfg.fill_skip57 = 0; }
         else if (!strcmp(argv[i], "--fill-gate")) { cfg.fill_gate = 1; }
         else if (!strcmp(argv[i], "--no-fill-gate")) { cfg.fill_gate = 0; }
         else if (!strcmp(argv[i], "--resieve-rows")) { cfg.resieve_rows = 1; }
         else if (!strcmp(argv[i], "--no-resieve-rows")) { cfg.resieve_rows = 0; }
+        else if (!strcmp(argv[i], "--cof-async")) { cfg.cof_async = 1; cfg.cof_async_set = 1; }
+        else if (!strcmp(argv[i], "--no-cof-async")) { cfg.cof_async = 0; cfg.cof_async_set = 1; }
         else if (!strcmp(argv[i], "--q-pipeline")) { cfg.q_pipeline = 1; }
         else if (!strcmp(argv[i], "--no-q-pipeline")) { cfg.q_pipeline = 0; }
+        else if (!strcmp(argv[i], "--q-prep") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "join")) cfg.q_prep = PIPE_QPREP_JOIN;
+            else if (!strcmp(v, "auto")) cfg.q_prep = PIPE_QPREP_AUTO;
+            else if (!strcmp(v, "td")) cfg.q_prep = PIPE_QPREP_TD;
+            else {
+                fprintf(stderr, "--q-prep %s: expected join, auto or td\n", v);
+                return 1;
+            }
+            q_prep_set = 1;
+        }
+        else if (!strcmp(argv[i], "--fill-ahead")) { cfg.fill_ahead = 1; }
+        else if (!strcmp(argv[i], "--no-fill-ahead")) { cfg.fill_ahead = 0; }
+        else if (!strcmp(argv[i], "--slab-fill-ahead")) { cfg.slab_fill_ahead = 1; }
+        else if (!strcmp(argv[i], "--no-slab-fill-ahead")) { cfg.slab_fill_ahead = 0; }
+        else if (!strcmp(argv[i], "--slab-fill-blocks") && i + 1 < argc) {
+            if (parse_int_range_arg("--slab-fill-blocks", argv[++i], 1,
+                                    BENCH_BLOCKS_MAX,
+                                    &cfg.slab_fill_blocks)) return 1;
+        }
+        else if (!strcmp(argv[i], "--td-ahead")) { cfg.td_ahead = 1; }
+        else if (!strcmp(argv[i], "--no-td-ahead")) { cfg.td_ahead = 0; }
         else if (!strcmp(argv[i], "--fill-gate-shift") && i + 1 < argc) {
             if (parse_int_range_arg("--fill-gate-shift", argv[++i], 0, 5,
                                     &cfg.fill_gate_shift)) return 1;
             fill_gate_shift_set = 1;
+        }
+        else if (!strcmp(argv[i], "--resieve-scan")) { cfg.resieve_scan = 1; }
+        else if (!strcmp(argv[i], "--no-resieve-scan")) { cfg.resieve_scan = 0; }
+        else if (!strcmp(argv[i], "--norm-gate")) { cfg.norm_gate = 1; }
+        else if (!strcmp(argv[i], "--no-norm-gate")) { cfg.norm_gate = 0; }
+        else if (!strcmp(argv[i], "--sparse-apply")) { cfg.sparse_apply = 1; }
+        else if (!strcmp(argv[i], "--no-sparse-apply")) { cfg.sparse_apply = 0; }
+        else if (!strcmp(argv[i], "--sparse-apply-rows") && i + 1 < argc) {
+            if (parse_int_range_arg("--sparse-apply-rows", argv[++i], 0, 2,
+                                    &cfg.sparse_apply_rows)) return 1;
+            sparse_apply_rows_set = 1;
+        }
+        else if (!strcmp(argv[i], "--resieve-scan-cap") && i + 1 < argc) {
+            if (parse_u32_range_arg("--resieve-scan-cap", argv[++i], 0u,
+                                    UINT32_MAX, &cfg.resieve_scan_cap)) return 1;
+            resieve_scan_knob = 1;
+        }
+        else if (!strcmp(argv[i], "--resieve-scan-pairs") && i + 1 < argc) {
+            if (parse_u32_range_arg("--resieve-scan-pairs", argv[++i], 0u,
+                                    UINT32_MAX, &cfg.resieve_scan_pairs)) return 1;
+            resieve_scan_knob = 1;
         }
         else if (!strcmp(argv[i], "--fill-streams") && i + 1 < argc) {
             if (parse_int_range_arg("--fill-streams", argv[++i], 0,
@@ -1768,8 +2217,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             const char *m = argv[++i];
             if (!strcmp(m, "const")) cfg.norm_mode = NORM_CONST;
             else if (!strcmp(m, "horner")) cfg.norm_mode = NORM_HORNER;
+            else if (!strcmp(m, "interp")) cfg.norm_mode = NORM_INTERP;
             else {
-                fprintf(stderr, "--norm: want const or horner, got %s\n", m);
+                fprintf(stderr, "--norm: want horner, interp or const, got %s\n", m);
                 return 1;
             }
         }
@@ -1796,6 +2246,20 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             allowance_set = 1;
         }
         else if (!strcmp(argv[i], "--no-smallsieve")) cfg.small_sieve = 0;
+        else if (!strcmp(argv[i], "--no-tiny-fold")) { cfg.tiny_fold = 0; tiny_fold_set = 1; }
+        else if (!strcmp(argv[i], "--no-tiny-table")) { cfg.tiny_table = 0; tiny_table_set = 1; }
+        else if (!strcmp(argv[i], "--ss-block-cut") && i + 1 < argc) {
+            int v;
+            if (parse_int_range_arg("--ss-block-cut", argv[++i], SS_BLOCK_CUT_MIN,
+                                    SS_BLOCK_CUT_MAX, &v)) return 1;
+            cfg.ss_block_cut = (uint32_t)v;
+        }
+        else if (!strcmp(argv[i], "--ss-warp-cut") && i + 1 < argc) {
+            int v;
+            if (parse_int_range_arg("--ss-warp-cut", argv[++i], SS_BLOCK_CUT_MIN + 1,
+                                    SS_WARP_CUT_MAX, &v)) return 1;
+            cfg.ss_warp_cut = (uint32_t)v;
+        }
         else if (!strcmp(argv[i], "--side") && i + 1 < argc) {
             if (parse_int_range_arg("--side", argv[++i], 0, 1, &cfg.side))
                 return 1;
@@ -1854,7 +2318,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         }
         else if (!strcmp(argv[i], "--cofactor")) cfg.cofactor = 1;
         else if (!strcmp(argv[i], "--cof-rounds") && i + 1 < argc) { cof_rounds = atoi(argv[++i]); cfg.cof_rounds = cof_rounds; }
-        else if (!strcmp(argv[i], "--cof-budget") && i + 1 < argc) { cof_budget = (uint32_t)strtoul(argv[++i], 0, 10); cfg.cof_budget = cof_budget; }
+        else if (!strcmp(argv[i], "--cof-budget") && i + 1 < argc) { cof_budget = (uint32_t)strtoul(argv[++i], 0, 10); cfg.cof_budget = cof_budget; cfg.cof_budget_set = 1; }
         else if (!strcmp(argv[i], "--cof-chunk") && i + 1 < argc) {
             /* Through the shared parser, not a bare strtoul: strtoul maps
              * "abc" and "-1" to 0 and 4294967295 silently, and 0 is AUTO --
@@ -1874,8 +2338,12 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             fprintf(stderr, "note: --auto-params is the default now and is"
                             " ignored; drop it\n");
         else if (!strcmp(argv[i], "--blocking-sync")) blocking_sync = 1;
+        /* NOT through bench_boinc_resolve_path: the file is the host's, like
+         * --stop-file, not a workunit file with a logical name. */
+        else if (!strcmp(argv[i], "--tuned") && i + 1 < argc) tuned_path_arg = argv[++i];
+        else if (!strcmp(argv[i], "--no-tuned")) no_tuned = 1;
         else if (!strcmp(argv[i], "--lpb0") && i + 1 < argc) { long v = strtol(argv[++i], 0, 10); if (v < 1 || v > 64) { fprintf(stderr, "--lpb0 %ld out of range 1..64\n", v); return 1; } cfg.lpb0 = (uint32_t)v; lpb0_set = 1; }
-        else if (!strcmp(argv[i], "--mfb0") && i + 1 < argc) { long v = strtol(argv[++i], 0, 10); if (v < 1 || v > 32 * CF_LMAX) { fprintf(stderr, "--mfb0 %ld out of range 1..%d\n", v, 32 * CF_LMAX); return 1; } cfg.mfb0 = (uint32_t)v; mfb0_set = 1; }
+        else if (!strcmp(argv[i], "--mfb0") && i + 1 < argc) { long v = strtol(argv[++i], 0, 10); if (v < 1 || v > (long)cf_width_bits(CF_LMAX)) { fprintf(stderr, "--mfb0 %ld out of range 1..%u\n", v, cf_width_bits(CF_LMAX)); return 1; } cfg.mfb0 = (uint32_t)v; mfb0_set = 1; }
         /* Cofactor width in 32-bit limbs, per side. Only useful FORCED UPWARD
          * -- the default already picks the narrowest width mfb needs -- and
          * that is the point: it is what lets the same job be timed at 3 limbs
@@ -1914,8 +2382,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--check-relations") && i + 1 < argc) {
             if (bench_boinc_resolve_path("--check-relations", argv[++i], &check_rel)) return 1;
         }
-        else if (!strcmp(argv[i], "--ecm-b1") && i + 1 < argc) { cfg.ecm_b1 = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_b1_set = 1; }
-        else if (!strcmp(argv[i], "--ecm-b2") && i + 1 < argc) { cfg.ecm_b2 = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_b2_set = 1; }
+        else if (!strcmp(argv[i], "--ecm-b1") && i + 1 < argc) { cfg.ecm_b1[0] = cfg.ecm_b1[1] = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_b1_set[0] = cfg.ecm_b1_set[1] = 1; }
+        else if (!strcmp(argv[i], "--ecm-b2") && i + 1 < argc) { cfg.ecm_b2[0] = cfg.ecm_b2[1] = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_b2_set[0] = cfg.ecm_b2_set[1] = 1; }
+        else if ((!strcmp(argv[i], "--ecm-b1-0") || !strcmp(argv[i], "--ecm-b1-1")) && i + 1 < argc) { const int sd = argv[i][9] - '0'; cfg.ecm_b1[sd] = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_b1_set[sd] = 1; }
+        else if ((!strcmp(argv[i], "--ecm-b2-0") || !strcmp(argv[i], "--ecm-b2-1")) && i + 1 < argc) { const int sd = argv[i][9] - '0'; cfg.ecm_b2[sd] = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_b2_set[sd] = 1; }
+        else if (!strcmp(argv[i], "--cof-abort") && i + 1 < argc) { cfg.cof_abort = atoi(argv[++i]); cfg.cof_abort_set = 1; }
         else if (!strcmp(argv[i], "--ecm-curves") && i + 1 < argc) { cfg.ecm_curves = (uint32_t)strtoul(argv[++i], 0, 10); cfg.ecm_curves_set = 1; }
         else if (!strcmp(argv[i], "--qlist") && i + 1 < argc) {
             if (bench_boinc_resolve_path("--qlist", argv[++i], &cfg.qlist)) return 1;
@@ -2038,7 +2509,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             cfg.log_every_s = v;
         }
         else if (!strcmp(argv[i], "--lpb") && i + 1 < argc) { long v = strtol(argv[++i], 0, 10); if (v < 1 || v > 64) { fprintf(stderr, "--lpb %ld out of range 1..64\n", v); return 1; } cfg.lpb = (uint32_t)v; lpb_set = 1; }
-        else if (!strcmp(argv[i], "--mfb") && i + 1 < argc) { long v = strtol(argv[++i], 0, 10); if (v < 1 || v > 32 * CF_LMAX) { fprintf(stderr, "--mfb %ld out of range 1..%d\n", v, 32 * CF_LMAX); return 1; } cfg.mfb = (uint32_t)v; mfb_set = 1; }
+        else if (!strcmp(argv[i], "--mfb") && i + 1 < argc) { long v = strtol(argv[++i], 0, 10); if (v < 1 || v > (long)cf_width_bits(CF_LMAX)) { fprintf(stderr, "--mfb %ld out of range 1..%u\n", v, cf_width_bits(CF_LMAX)); return 1; } cfg.mfb = (uint32_t)v; mfb_set = 1; }
         else if (!strcmp(argv[i], "--cofgate") && i + 1 < argc) {
             if (bench_boinc_resolve_path("--cofgate", argv[++i], &cfg.cofgate)) return 1;
         }
@@ -2046,6 +2517,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
             if (bench_boinc_resolve_path("--emit-cof", argv[++i], &cfg.emit_cof)) return 1;
         }
         else if (!strcmp(argv[i], "--not-both-even")) cfg.not_both_even = 1;
+        else if (!strcmp(argv[i], "--no-row-cap")) { cfg.row_cap = 0; row_cap_set = 1; }
         else if (!strcmp(argv[i], "--sieve-skip") && i + 1 < argc) {
             if (parse_int_range_arg("--sieve-skip", argv[++i], 0, 2,
                                     &cfg.sieve_skip))
@@ -2092,31 +2564,70 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         fprintf(stderr, "--sieve-skip applies to --pipeline only\n");
         return 1;
     }
+    /* Without the skip every row keeps all of its positions, so the layout
+     * is uniform either way (bklay_make). */
+    if (row_cap_set && cfg.sieve_skip == 0) {
+        fprintf(stderr, "--no-row-cap changes nothing under --sieve-skip 0\n");
+        return 1;
+    }
+    /* Without the small sieve there is nothing to fold, and a run logged
+     * with the flag would claim a configuration it did not have. */
+    if (tiny_fold_set && !cfg.small_sieve) {
+        fprintf(stderr, "--no-tiny-fold changes nothing under --no-smallsieve\n");
+        return 1;
+    }
+    if (tiny_table_set && !cfg.small_sieve) {
+        fprintf(stderr, "--no-tiny-table changes nothing under --no-smallsieve\n");
+        return 1;
+    }
+    if ((cfg.ss_block_cut || cfg.ss_warp_cut) && !cfg.small_sieve) {
+        fprintf(stderr, "--ss-block-cut and --ss-warp-cut change nothing under"
+                " --no-smallsieve\n");
+        return 1;
+    }
+    /* Checked on the resolved pair: --ss-warp-cut 35 passes its own range
+     * check but sits below the default block cut. */
+    if (ss_warp_cut(&cfg) <= ss_block_cut(&cfg)) {
+        fprintf(stderr, "the warp cut (%u) must be above the block cut (%u)\n",
+                ss_warp_cut(&cfg), ss_block_cut(&cfg));
+        return 1;
+    }
     /* Defaults of record (RESULTS finding 107), resolved only under --pipeline
      * because nothing else reads them. All three are output-identical, so
      * they are policy, not part of the resume fingerprint:
      *   - the row tier wherever k_fill_atomic's longest walk (xmax/I hits) is
      *     many times its average thread's: ~29x at logI 13, ~17x at 14, ~8x
-     *     at 15, ~4x at 16, where the row kernel no longer pays (c194 +1-3%
-     *     fill);
+     *     at 15, ~4x at 16 -- where whether the row kernel still pays is the
+     *     CARD's answer and not logI's, so logI 16 defers to the device query
+     *     (FILL_ROWS_CARD, FILL_ROWS_I16_MIN_SMS);
      *   - its resieve only where that tail is long enough to pay;
      *   - the gate whenever the sides run back to back. --fill-concurrent
      *     overlaps them, so there the default is off and an explicit
      *     --fill-gate is refused below. */
-    /* logI 16 is the device's call (FILL_ROWS_I16_MIN_SMS): BY_DEVICE here,
-     * settled once the card is known, below. It reads as on until then, so
-     * the two checks that need the tier are repeated there. */
+    /* logI 16 is the card's call and parks at FILL_ROWS_CARD; see bench.h and
+     * the device query below. Everything here that reads cfg.fill_rows must
+     * therefore test it as > 0 or defer, because the sentinel is truthy. */
     /* Only a --pipeline band can be split; --instances itself is refused
      * outside one (pipeline_only), so this only settles the default. */
     if (!cfg.pipeline) cfg.instances = 1;
-    if (cfg.fill_rows == FILL_ROWS_UNSET)
-        cfg.fill_rows = !cfg.pipeline ? 0 : cfg.logI <= 15 ? 4
-                      : cfg.logI == 16 ? FILL_ROWS_BY_DEVICE : 0;
+    if (cfg.fill_rows < 0)
+        cfg.fill_rows = !cfg.pipeline ? 0
+                      : cfg.logI <= 15 ? 4
+                      : cfg.logI == 16 ? FILL_ROWS_CARD : 0;
     if (cfg.resieve_rows < 0)
-        cfg.resieve_rows = (cfg.fill_rows &&
+        cfg.resieve_rows = (cfg.fill_rows > 0 &&
                             cfg.logI <= RESIEVE_ROWS_LOGI_MAX) ? 1 : 0;
     if (cfg.fill_gate < 0)
         cfg.fill_gate = (cfg.pipeline && !cfg.fill_concurrent) ? 1 : 0;
+    /* --resieve-scan: wherever the gate is, since only gated side-0 records
+     * are sparse enough to scan (finding 118). */
+    if (cfg.resieve_scan < 0)
+        cfg.resieve_scan = (cfg.pipeline && cfg.fill_gate) ? 1 : 0;
+    /* --norm-gate: likewise, since it reads the gate's bitmap (finding 140) */
+    if (cfg.norm_gate < 0)
+        cfg.norm_gate = (cfg.pipeline && cfg.fill_gate) ? 1 : 0;
+    /* --sparse-apply: default (-1) needs the card (tuned_card_defaults) and
+     * resolves at the device query below, beside --slab-fill-ahead. */
     /* --q-pipeline (findings 108-109): on wherever it can run. Its VRAM check
      * happens in run_pipeline_impl and falls back to one q at a time;
      * --fill-concurrent and --qspan exclude it, so there the default is off
@@ -2124,22 +2635,93 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     if (cfg.q_pipeline < 0)
         cfg.q_pipeline = (cfg.pipeline && !cfg.fill_concurrent && !cfg.qspan)
                          ? 1 : 0;
+    /* --fill-ahead (finding 123): wherever --q-pipeline is. run_pipeline_impl
+     * turns it off, and says why, on a plan of several slabs per q or when
+     * its VRAM does not fit; an explicit --fill-ahead without the pipeline
+     * is refused below. */
+    if (cfg.fill_ahead < 0)
+        cfg.fill_ahead = cfg.q_pipeline;
+    /* --td-ahead (finding 135): likewise wherever --q-pipeline is; it also
+     * needs inline cofactorisation with no candidate file, and turns itself
+     * off without them (pipe_td_perq) */
+    if (cfg.td_ahead < 0)
+        cfg.td_ahead = cfg.q_pipeline;
     /* Refused rather than ignored: a sub-option without its option, or a gate
      * whose side 0 would be issued before side 1's bitmap exists, is a run
      * quoted as something it was not. Under --pipeline only: without it these
      * all resolve off, and the pipeline_only check below names the real cause. */
-    if (cfg.pipeline && fill_row_bands_set && !cfg.fill_rows) {
-        fprintf(stderr, "--fill-row-bands needs the row tier; it is off"
-                " (--fill-rows 0, or logI > 15)\n");
+    /* The row tier's own five go through fill_rows_dependents, and at logI 16
+     * they wait for the card: --fill-merge's default and every one of the five
+     * answers turns on whether the tier is on, which FILL_ROWS_CARD says is
+     * not yet known. */
+    if (cfg.fill_rows != FILL_ROWS_CARD &&
+        fill_rows_dependents(&cfg, fill_row_bands_set)) return 1;
+    if (cfg.pipeline && cfg.fill_skip57 > 0 && cfg.sieve_skip != 2) {
+        fprintf(stderr, "--fill-skip57 needs --sieve-skip 2\n");
         return 1;
     }
-    if (cfg.pipeline && cfg.resieve_rows && !cfg.fill_rows) {
-        fprintf(stderr, "--resieve-rows uses the --fill-rows tier; give both\n");
+    if (cfg.pipeline && cfg.resieve_scan && !cfg.fill_gate) {
+        fprintf(stderr, "--resieve-scan reads side 0's gated fill records; it"
+                " needs the gate, which is off (--no-fill-gate, or"
+                " --fill-concurrent)\n");
+        return 1;
+    }
+    if (cfg.pipeline && cfg.norm_gate && !cfg.fill_gate) {
+        fprintf(stderr, "--norm-gate reads side 1's survivors through the fill"
+                " gate, which is off (--no-fill-gate, or --fill-concurrent)\n");
+        return 1;
+    }
+    /* an explicit request only: the default (-1) resolves at the device query
+     * below, where tuned_card_defaults says whether this architecture enables
+     * --sparse-apply by default. */
+    if (cfg.pipeline && cfg.sparse_apply > 0 && !cfg.norm_gate) {
+        fprintf(stderr, "--sparse-apply needs --norm-gate, which is off"
+                " (--no-norm-gate, --no-fill-gate, or --fill-concurrent)\n");
+        return 1;
+    }
+    if (cfg.pipeline && sparse_apply_rows_set && cfg.sparse_apply == 0) {
+        fprintf(stderr, "--sparse-apply-rows needs --sparse-apply, which is off\n");
+        return 1;
+    }
+    if (cfg.pipeline && resieve_scan_knob && !cfg.resieve_scan) {
+        fprintf(stderr, "--resieve-scan-cap and --resieve-scan-pairs need the"
+                " scan; it is off (--no-resieve-scan, or no fill gate)\n");
         return 1;
     }
     if (cfg.pipeline && fill_gate_shift_set && !cfg.fill_gate) {
         fprintf(stderr, "--fill-gate-shift needs the gate; it is off"
                 " (--no-fill-gate, or --fill-concurrent)\n");
+        return 1;
+    }
+    if (cfg.pipeline && cfg.fill_ahead && !cfg.q_pipeline) {
+        fprintf(stderr, "--fill-ahead fills the next special-q under this one;"
+                " the pipeline is off (--no-q-pipeline, --fill-concurrent or"
+                " --qspan)\n");
+        return 1;
+    }
+    /* an explicit request only: the default (-1) resolves off without the
+     * pipeline, at the device query below */
+    if (cfg.pipeline && cfg.slab_fill_ahead > 0 && !cfg.q_pipeline) {
+        fprintf(stderr, "--slab-fill-ahead fills the next slab under this one;"
+                " the pipeline is off (--no-q-pipeline, --fill-concurrent or"
+                " --qspan)\n");
+        return 1;
+    }
+    if (cfg.pipeline && cfg.slab_fill_blocks && !cfg.slab_fill_ahead) {
+        fprintf(stderr, "--slab-fill-blocks sets --slab-fill-ahead's grid;"
+                " add --slab-fill-ahead\n");
+        return 1;
+    }
+    if (cfg.pipeline && cfg.td_ahead && !cfg.q_pipeline) {
+        fprintf(stderr, "--td-ahead queues trial division's record pass under"
+                " --q-pipeline; the pipeline is off (--no-q-pipeline,"
+                " --fill-concurrent or --qspan)\n");
+        return 1;
+    }
+    if (cfg.pipeline && q_prep_set && !cfg.q_pipeline) {
+        fprintf(stderr, "--q-prep places --q-pipeline's next special-q; the"
+                " pipeline is off (--no-q-pipeline, --fill-concurrent or"
+                " --qspan)\n");
         return 1;
     }
     if (cfg.pipeline && cfg.q_pipeline && (cfg.fill_concurrent || cfg.qspan)) {
@@ -2164,6 +2746,23 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         fprintf(stderr, "--bkthresh %u is below I = 2^%d: the lattice walk"
                         " needs p >= I and would miss hits\n",
                 bkthresh, cfg.logI);
+        return 1;
+    }
+    /* And J <= bkthresh for anything that writes relations or candidates
+     * (finding 156). A bucketed prime whose transformed root is projective
+     * (row divisor g = p) hits only rows j = 0 (mod p) and gets no walk
+     * (k_transform). With p >= bkthresh >= J that is row 0 alone, which
+     * k_intersect_compact drops. With J > bkthresh it is also rows p, 2p, ...:
+     * trial division there never sees p, and mz_split's "below lim^2 is
+     * prime" rule can write two such primes as one large prime, which CADO's
+     * dup2 aborts on. A sieve-only run may go on: its survivor counts just
+     * miss those positions, as the single-side harness reports (finding 1). */
+    if (cfg.J > bkthresh && (cfg.relations || cfg.candidates || cfg.cofactor)) {
+        fprintf(stderr, "--J %u is above the bucket threshold %u (I = 2^%d"
+                        " unless --bkthresh): rows j >= %u can miss trial"
+                        " division by bucketed primes, so a relation-producing"
+                        " run needs J <= %u\n",
+                cfg.J, bkthresh, cfg.logI, bkthresh, bkthresh);
         return 1;
     }
     if (!fbbound && cfg.side == 1 && !cfg.pipeline)
@@ -2260,9 +2859,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 " have\n", cfg.threads);
         return 1;
     }
-    /* Fill has no warp-collective code, so a partial warp here would not be
-     * wrong -- just wasteful, since the tail lanes are launched and idle. The
-     * range matters more: 0 means "auto" so it can never be passed through, and
+    /* The multiple of 32 is safety, not tidiness: --fill-merge runs the row
+     * tier in these blocks, and its full-mask ballot needs whole warps. The
+     * range matters too: 0 means "auto" so it can never be passed through, and
      * above 1024 every launch fails at runtime with a message that does not
      * mention this flag. */
     if (cfg.fill_threads != 0 &&
@@ -2305,6 +2904,36 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 cfg.pipeline ? "the slabbed pipeline" : "the fused small sieve",
                 cfg.logI, cfg.pipeline ? "" : ", or --no-smallsieve");
         return 1;
+    }
+    {
+        const uint32_t athr = (uint32_t)(cfg.apply_threads ? cfg.apply_threads : 512);
+        /* --norm default (finding 167): exact Horner in the standalone harness
+         * (for --verify); under --pipeline it needs the card
+         * (tuned_card_defaults) and resolves at the device query below, beside
+         * --sparse-apply. An explicit --norm interp is validated here so
+         * unsupported shapes fail before touching the GPU. */
+        if (!cfg.pipeline && cfg.norm_mode < 0) {
+            cfg.norm_mode = NORM_HORNER;
+        }
+        if (cfg.norm_mode == NORM_INTERP) {
+            if (!norm_interp_shape_ok(cfg.logI, cfg.log_region, athr)) {
+                fprintf(stderr, "--norm interp needs --region in [7, logI] with"
+                        " 64..960 words/warp in multiples of 64 (got logI=%d,"
+                        " --region %d, --apply-threads %u)\n",
+                        cfg.logI, cfg.log_region, athr);
+                return 1;
+            }
+            if (!cfg.pipeline && (cfg.cell_bits != 16 || !cfg.apply_atomic)) {
+                fprintf(stderr, "--norm interp needs 16-bit cells and"
+                        " --apply-mode atomic\n");
+                return 1;
+            }
+            if (!cfg.pipeline && cfg.verify) {
+                fprintf(stderr, "--verify checks exact Horner cells and does not"
+                        " apply to --norm interp\n");
+                return 1;
+            }
+        }
     }
     /* Scale is free with 16-bit cells (see k_apply), but not unbounded: the
      * norm must fit under CINIT and each ideal's log must fit in the uint8
@@ -2635,6 +3264,126 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         dev_ordinal = dev;
         dev_count = ndev;
 
+        /* Built-in defaults by card (tuned_card_defaults, tuned.h; STATUS row
+         * 44): the pipeline only, like saved tuning, so harness numbers stay
+         * reproducible. Resolved BEFORE saved tuning so its checks see the
+         * warp cut this run would use. A flag or an applied entry still wins:
+         * they set cfg.ss_warp_cut / cfg.fill_blocks, which ss_warp_cut() and
+         * fill_blocks_auto() read first. */
+        tuned_card_defaults_t card_def;
+        tuned_card_defaults(prop.major, prop.minor, cfg.logI, &card_def);
+        if (cfg.pipeline) {
+            cfg.ss_warp_cut_card = (uint32_t)card_def.ss_warp_cut;
+            cfg.fill_blocks_card = card_def.fill_blocks;
+        }
+
+        /* --fill-rows at logI 16: the one row-tier default that is the
+         * card's rather than logI's (FILL_ROWS_I16_MIN_SMS; bench.h carries
+         * the measurement, and why it is an SM count and not a
+         * tuned_card_defaults row). Settled HERE, where the card is first
+         * known and BEFORE saved tuning, so tuned_step's claim to see a
+         * resolved configuration stays true and everything below it reads one
+         * answer. Its dependents -- --fill-merge's default and the five
+         * refusals -- could not be answered in the argument block, and follow
+         * it now. */
+        if (cfg.fill_rows == FILL_ROWS_CARD) {
+            cfg.fill_rows = prop.multiProcessorCount >= FILL_ROWS_I16_MIN_SMS
+                          ? 4 : 0;
+            printf("--fill-rows %d at logI 16 (%d SMs; on from %d)\n",
+                   cfg.fill_rows, prop.multiProcessorCount,
+                   FILL_ROWS_I16_MIN_SMS);
+            if (fill_rows_dependents(&cfg, fill_row_bands_set)) return 1;
+        }
+
+        /* Saved tuning: the pipeline only. The harness reproduces RESULTS
+         * numbers and must not pick up a machine's tuning. */
+        if (cfg.pipeline)
+            tuned_step(&cfg, &prop, argc, argv, tuned_path_arg, no_tuned,
+                       alim, rlim, &tuned_applied, tuned_line, sizeof tuned_line);
+
+        /* --slab-fill-ahead's default, which needs the card: on only on the
+         * architecture where it won, sm_120 (tuned_card_defaults: the RTX
+         * 5070 -7.2% on the I16 NFS@Home job, finding 160; the 5060 -4.44%,
+         * STATUS row 44), under --q-pipeline, and with no row tier
+         * (--fill-rows; at I16 that is the card's call and 0 only below
+         * FILL_ROWS_I16_MIN_SMS SMs), whose kernels the ahead fill does not
+         * confine. Its grid is a count of slots per SM (SLAB_FILL_BLOCKS_DEFAULT
+         * per SLAB_FILL_DEFAULT_SMS, scaled), and at three times the right
+         * grid it lost to off. Ada and the 3060 lost with it beside their best
+         * fill grid, so other cards keep it off until timed there (bench/tune.sh
+         * does that). Then the grid's refusal, which the default could not
+         * answer before. */
+        if (cfg.slab_fill_ahead < 0) {
+            cfg.slab_fill_default = 1;
+            cfg.slab_fill_ahead = cfg.pipeline && cfg.q_pipeline && !cfg.fill_rows &&
+                card_def.slab_fill_ahead;
+        }
+        if (cfg.pipeline && cfg.slab_fill_blocks && !cfg.slab_fill_ahead) {
+            fprintf(stderr, "--slab-fill-blocks sets --slab-fill-ahead's grid, and"
+                    " it is off%s; add --slab-fill-ahead\n",
+                    cfg.slab_fill_default ? " by default on this card" : "");
+            return 1;
+        }
+
+        /* --sparse-apply's default (finding 164): on only on the architectures
+         * where it was timed, sm_86, sm_89 and sm_120 (tuned_card_defaults),
+         * wherever --norm-gate is on and the launch shape fits (logI in 12..16,
+         * region in 6..logI, 512 apply threads); off elsewhere until timed on
+         * Turing/Hopper/A100. An explicit --sparse-apply on an unsupported
+         * shape is refused rather than silently running dense while the banner
+         * and run log say sparse-apply=1. */
+        {
+            const int athr = cfg.apply_threads ? cfg.apply_threads : 512;
+            const int sp_shape_ok = (cfg.logI >= SPARSE_APPLY_LOGI_MIN &&
+                                     cfg.logI <= SPARSE_APPLY_LOGI_MAX &&
+                                     cfg.log_region >= SPARSE_APPLY_REGION_MIN &&
+                                     cfg.log_region <= cfg.logI &&
+                                     athr == 512);
+            if (cfg.sparse_apply < 0) {
+                cfg.sparse_apply_default = 1;
+                cfg.sparse_apply = (cfg.pipeline && cfg.norm_gate && sp_shape_ok &&
+                                    card_def.sparse_apply) ? 1 : 0;
+            }
+            if (cfg.pipeline && cfg.sparse_apply && !sp_shape_ok) {
+                fprintf(stderr, "--sparse-apply needs logI in [%d, %d],"
+                        " --region in [%d, logI], and --apply-threads 512"
+                        " (got logI=%d, --region %d, --apply-threads %d)\n",
+                        SPARSE_APPLY_LOGI_MIN, SPARSE_APPLY_LOGI_MAX,
+                        SPARSE_APPLY_REGION_MIN, cfg.logI, cfg.log_region, athr);
+                return 1;
+            }
+            if (cfg.pipeline && sparse_apply_rows_set && !cfg.sparse_apply) {
+                if (!cfg.norm_gate)
+                    fprintf(stderr, "--sparse-apply-rows needs --sparse-apply,"
+                            " which is off (--norm-gate is off)\n");
+                else if (!sp_shape_ok)
+                    fprintf(stderr, "--sparse-apply-rows needs --sparse-apply,"
+                            " which is off (needs logI in [%d, %d], --region"
+                            " in [%d, logI], and --apply-threads 512)\n",
+                            SPARSE_APPLY_LOGI_MIN, SPARSE_APPLY_LOGI_MAX,
+                            SPARSE_APPLY_REGION_MIN);
+                else
+                    fprintf(stderr, "--sparse-apply-rows needs --sparse-apply,"
+                            " which is off%s\n",
+                            cfg.sparse_apply_default
+                                ? " by default on this card; add --sparse-apply"
+                                : "");
+                return 1;
+            }
+        }
+
+        /* --norm default under --pipeline (finding 167): guarded 128-cell
+         * quadratic log-norm interpolation on the timed architectures (sm_86,
+         * sm_89, sm_120 via tuned_card_defaults) whenever the launch shape
+         * fits; exact Horner elsewhere until timed on Turing/Hopper/A100. */
+        if (cfg.norm_mode < 0) {
+            const uint32_t athr = (uint32_t)(cfg.apply_threads ? cfg.apply_threads : 512);
+            cfg.norm_mode_default = 1;
+            cfg.norm_mode = (cfg.pipeline && card_def.norm_interp &&
+                             norm_interp_shape_ok(cfg.logI, cfg.log_region, athr))
+                                ? NORM_INTERP : NORM_HORNER;
+        }
+
         /* Armed HERE, not later: everything above this point is argument
          * checking that cannot stall for two minutes, and everything below it
          * -- factor-base generation, the GPU root finder, resume, and the band
@@ -2667,27 +3416,6 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         fprintf(stderr, "BOINC: running on CUDA device %d of %d: %s\n",
                 dev, ndev, prop.name);
 #endif
-        /* --fill-rows at logI 16: the tail the row tier removes is one
-         * thread's walk of xmax/I dependent steps -- the same time on any card
-         * -- while the bulk of the fill finishes sooner the more SMs there
-         * are. So the tier pays at logI 16 on a wide card and not a narrow
-         * one: measured neutral to +1-3% fill on a 48-SM RTX 5070 (c194,
-         * finding 107) and -15% fill, -8.7% band on a 128-SM RTX 4090
-         * (2,1147+). Between the two is unmeasured; see the define. */
-        if (cfg.fill_rows == FILL_ROWS_BY_DEVICE) {
-            cfg.fill_rows = prop.multiProcessorCount >= FILL_ROWS_I16_MIN_SMS
-                          ? 4 : 0;
-            printf("--fill-rows %d at logI 16 (%d SMs; on from %d)\n",
-                   cfg.fill_rows, prop.multiProcessorCount,
-                   FILL_ROWS_I16_MIN_SMS);
-            if (!cfg.fill_rows && (fill_row_bands_set || cfg.resieve_rows)) {
-                fprintf(stderr, "%s needs the row tier, which is off on this"
-                        " card at logI 16; give --fill-rows N as well\n",
-                        fill_row_bands_set ? "--fill-row-bands"
-                                           : "--resieve-rows");
-                return 1;
-            }
-        }
         {
             const uint64_t ab = (uint64_t)prop.multiProcessorCount * 6u;
             if (!ab || ab > BENCH_BLOCKS_MAX ||
@@ -2705,8 +3433,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                     cfg.blocks, prop.maxGridSize[0]);
             return 1;
         }
-        effective_fill_blocks = cfg.fill_blocks ? cfg.fill_blocks
-                                                : FILL_BLOCKS_DEFAULT;
+        effective_fill_blocks = fill_blocks_auto(&cfg);
         if (effective_fill_blocks > prop.maxGridSize[0]) {
             fprintf(stderr, "fill grid %d exceeds this device's grid-x limit %d\n",
                     effective_fill_blocks, prop.maxGridSize[0]);
@@ -2743,11 +3470,19 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * need. Every ?: at a launch site is therefore live, not a dead
          * fallback -- and there is exactly one place per kernel that knows its
          * own default. */
-        printf("grid: %d x %d for fill (absolute, not per SM)%s%s\n",
-               cfg.fill_blocks  ? cfg.fill_blocks  : FILL_BLOCKS_DEFAULT,
+        printf("grid: %d x %d for fill (absolute, not per SM)%s%s%s\n",
+               fill_blocks_auto(&cfg),
                cfg.fill_threads ? cfg.fill_threads : FILL_THREADS_DEFAULT,
-               cfg.fill_blocks  ? "  [--fill-blocks]"  : "",
-               cfg.fill_threads ? "  [--fill-threads]" : "");
+               !cfg.fill_blocks ? (cfg.fill_blocks_card ? "  [this card's default]" : "") :
+               (tuned_applied & TUNED_F_FILL_BLOCKS) ? "  [tuned]" : "  [--fill-blocks]",
+               cfg.fill_threads ? "  [--fill-threads]" : "",
+               cfg.fill_merge ? "; on a one-slab plan, as --fill-merge reports" : "");
+        if (cfg.small_sieve)
+            printf("small sieve tiers: block m < %u, warp m < %u%s%s\n",
+                   ss_block_cut(&cfg), ss_warp_cut(&cfg),
+                   !cfg.ss_block_cut ? "" : (tuned_applied & TUNED_F_SS) ? "  [tuned]" : "  [--ss-block-cut]",
+                   !cfg.ss_warp_cut  ? (cfg.ss_warp_cut_card ? "  [this card's default]" : "")
+                                     : (tuned_applied & TUNED_F_SS) ? "  [tuned]" : "  [--ss-warp-cut]");
         /* A knob the banner does not name is a knob a log cannot prove was
          * live -- the --fill-blocks lesson (bench_kernels.cu, twolevel note).
          * --fill-streams reaches k_fill_atomic only, so say so HERE rather
@@ -2771,7 +3506,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                          cfg.lim, cfg.lpb, cof_rounds, cof_budget,
                          cfg.blocks ? cfg.blocks : 48 * 6, cfg.threads,
                          cfg.cof_meth0, cfg.cof_meth1, cfg.ecm_b1,
-                         cfg.ecm_b2, cfg.ecm_curves,
+                         cfg.ecm_b2, cfg.ecm_curves, cfg.cof_abort_side,
                          cfg.cof_limbs0, cfg.cof_limbs,
                          cfg.cof_chunk) ? 1 : 0;
     }
@@ -2790,13 +3525,21 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * still freeze forever. --watchdog itself is NOT here; its
              * reporting works in any mode. */
             "--watchdog-kill",
-            "--slab-j", "--qspan", "--fill-concurrent", "--cof-async",
-            "--no-cof-async", "--slab-fixed", "--no-bucket-resieve",
-            "--no-dual-bucket", "--instances",
+            "--slab-j", "--slab-vram", "--qspan", "--fill-concurrent",
+            "--instances",
             "--fill-rows", "--fill-row-bands", "--fill-gate", "--resieve-rows",
+            "--fill-merge", "--no-fill-merge", "--fill-merge-cut",
+            "--fill-skip57", "--no-fill-skip57",
             "--no-fill-gate", "--no-resieve-rows", "--q-pipeline",
-            "--no-q-pipeline",
-            "--fill-gate-shift", NULL
+            "--cof-async", "--no-cof-async",
+            "--no-q-pipeline", "--q-prep", "--fill-ahead", "--no-fill-ahead",
+            "--slab-fill-ahead", "--no-slab-fill-ahead", "--slab-fill-blocks",
+            "--td-ahead", "--no-td-ahead",
+            "--fill-gate-shift", "--resieve-scan", "--no-resieve-scan",
+            "--resieve-scan-cap", "--resieve-scan-pairs", "--no-row-cap",
+            "--norm-gate", "--no-norm-gate",
+            "--sparse-apply", "--no-sparse-apply", "--sparse-apply-rows",
+            "--tuned", "--no-tuned", NULL
         };
         int nbad = 0;
         for (int i = 1; i < argc; i++)
@@ -2818,8 +3561,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         int fb1_generated = 0;
         /* Options that belong to the measurement harness only. The pipeline
          * runs ONE configuration -- the one every gate was closed against:
-         * single-level atomic fill, 4 B records, 16-bit cells, the fp32/fp64
-         * Horner norm, both stages, no repetitions, side 1 then side 0. Taking
+         * single-level atomic fill, 4 B records, 16-bit cells, guarded
+         * quadratic log-norm interpolation (or --norm horner), both stages, no
+         * repetitions, side 1 then side 0. Taking
          * a flag that changes none of that and running anyway is how a run gets
          * quoted as something it was not, so it is an error rather than a
          * silent no-op. */
@@ -2830,7 +3574,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * stream -- a log that proves a configuration the run did not
              * have, which is the exact defect this list exists to prevent. */
             "--fill-streams",
-            "--record-bytes", "--mode", "--cells", "--norm", "--apply-mode",
+            "--record-bytes", "--mode", "--cells", "--apply-mode",
             "--stage", "--reps", "--verify", "--verify-only", "--side", "--dump", "--probe",
             "--survbits", "--other-bits", "--emit", "--emit-cof", "--td",
             "--ab-resieve", "--resieve-sweep", NULL
@@ -2845,6 +3589,11 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                 }
         if (nbad) {
             fprintf(stderr, "  drop --pipeline to use them, or drop them.\n");
+            return 2;
+        }
+        if (cfg.norm_mode == NORM_CONST) {
+            fprintf(stderr, "bench --pipeline: --norm const applies to the"
+                    " benchmark harness, not the pipeline (use horner or interp)\n");
             return 2;
         }
         /* The pipeline uses the FULL factor base up to each side's lim; the
@@ -3486,13 +4235,29 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * the number belongs in the run's own record and not only in the
              * source defaults. */
             runlog_note("geometry", "logI=%d J=%u (I%de, area %.4g) region=2^%d"
-                        " maxbits=%d blocks=%d threads=%d fill=%dx%d",
+                        " maxbits=%d blocks=%d threads=%d fill=%dx%d%s",
                         cfg.logI, cfg.J, cfg.logI,
                         (double)(1u << cfg.logI) * cfg.J, cfg.log_region,
                         maxbits, cfg.blocks, cfg.threads,
-                        cfg.fill_blocks ? cfg.fill_blocks : FILL_BLOCKS_DEFAULT,
+                        fill_blocks_auto(&cfg),
                         cfg.fill_threads ? cfg.fill_threads
-                                         : FILL_THREADS_DEFAULT);
+                                         : FILL_THREADS_DEFAULT,
+                        cfg.fill_merge ? " (or merged: # fill-merge)" : "");
+            /* The small-sieve cuts and where each came from. A card's own
+             * warp cut (Ada's 1024) is in no flag and no saved entry, so
+             * without this the log could not show which one ran. */
+            if (cfg.small_sieve)
+                runlog_note("small-sieve", "block m < %u (%s), warp m < %u (%s)",
+                            ss_block_cut(&cfg),
+                            !cfg.ss_block_cut ? "bench.h"
+                            : (tuned_applied & TUNED_F_SS) ? "tuned" : "--ss-block-cut",
+                            ss_warp_cut(&cfg),
+                            cfg.ss_warp_cut ? ((tuned_applied & TUNED_F_SS) ? "tuned" : "--ss-warp-cut")
+                            : cfg.ss_warp_cut_card ? "this card's default" : "bench.h");
+            else
+                runlog_note("small-sieve", "off");
+            /* what saved tuning did, since the geometry above includes it */
+            if (tuned_line[0]) runlog_note("tuned", "%s", tuned_line);
             /* The factor-base convention, spelled out rather than implied. The
              * pipeline runs the FULL base while GGNFS truncates at q, and the
              * ratio between the two is 2.54x at q=50M and 1.03x at 130M on the
@@ -3516,9 +4281,14 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * free VRAM after setup, so run_pipeline_impl writes its own
              * `q-pipeline` line with what was granted. */
             runlog_note("fill", "rows<%d*I bands=%d resieve-rows=%d"
-                        " gate=%d shift=%d", cfg.fill_rows,
-                        cfg.fill_row_bands, cfg.resieve_rows, cfg.fill_gate,
-                        cfg.fill_gate ? cfg.fill_gate_shift : 0);
+                        " gate=%d shift=%d resieve-scan=%d norm-gate=%d"
+                        " sparse-apply=%d sparse-rows=%d norm=%s",
+                        cfg.fill_rows, cfg.fill_row_bands, cfg.resieve_rows,
+                        cfg.fill_gate, cfg.fill_gate ? cfg.fill_gate_shift : 0,
+                        cfg.resieve_scan, cfg.norm_gate,
+                        cfg.sparse_apply,
+                        cfg.sparse_apply ? cfg.sparse_apply_rows : 0,
+                        cfg.norm_mode == NORM_INTERP ? "interp" : "horner");
             if (cfg.resume)
                 runlog_note("resume", "at q=%llu rho=%llu after %llu q,"
                             " %llu relations",

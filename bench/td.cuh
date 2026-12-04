@@ -163,7 +163,8 @@ TD_MOD_HD uint32_t td_mod_magic(uint32_t w, uint32_t m,
  * finding 111). The bloat argument above did land, in a different form: the
  * tail is a k_apply template parameter (SSTAIL), so each pipeline
  * specialisation ships twice -- 11 k_apply instances instead of 9 in every
- * arch of a fat build -- and the source writes the magic path twice
+ * arch of a fat build (15 since --norm-gate's NGATE doubled the four
+ * pipeline ones, finding 141) -- and the source writes the magic path twice
  * (ss_first's one- and two-step forms). That was the price of keeping one
  * thread-tier loop per instance: two loops in one kernel lost reconvergence
  * and cost apply +24% at I16. */
@@ -344,19 +345,42 @@ static inline int ss_needs_tail(uint32_t nsplit, uint32_t nsmall)
 
 #if defined(__CUDACC__)
 
+static inline uint32_t td_inv_odd32(uint32_t m)
+{
+    uint32_t x = m;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    return x;
+}
+
+#ifndef TD_SMHIT_K
+#define TD_SMHIT_K 24u
+#endif
+static_assert(TD_SMHIT_K >= 1u && TD_SMHIT_K < 255u,
+              "TD_SMHIT_K must be in [1, 254] so hit_cnt == 255 remains a distinct overflow sentinel");
+
 /* Move the direct-test congruence origin forward by delta_j global rows. This
  * is deliberately a separate tiny kernel: it performs one 64-bit modulo per
  * small-prime ENTRY per slab so the billions-of-tests k_td loop stays on its
  * original 32-bit multiply/high-multiply sequence. */
-__global__ void k_tdsmall_advance(tdsmall_t *__restrict sm, uint32_t n,
+__global__ void k_tdsmall_advance(tdsmall_t *__restrict sm,
+                                  uint4 *__restrict sm_fast,
+                                  uint32_t n, uint32_t nfast,
                                   uint32_t delta_j)
 {
     const uint64_t stride = bench_grid_stride_x();
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         tdsmall_t v = sm[t];
-        if (v.magic) v.cst = slab_phase_cst(v.cst, v.rt, v.m, delta_j);
-        sm[t] = v;
+        if (v.magic) {
+            v.cst = slab_phase_cst(v.cst, v.rt, v.m, delta_j);
+            sm[t] = v;
+            if (sm_fast && t < nfast)
+                sm_fast[t].y = (v.cst == 0u) ? 0u : (v.m - v.cst);
+        }
     }
 }
 
@@ -408,9 +432,11 @@ __global__ void k_cand_stats(uint32_t n,
                              const uint32_t *__restrict fn0,
                              const uint32_t *__restrict fn1,
                              uint32_t lpb0, uint32_t lpb1, uint32_t fmax,
-                             uint32_t *__restrict out)
+                             uint32_t *__restrict out,
+                             const uint32_t *__restrict dn = nullptr)
 {
     const uint64_t stride = bench_grid_stride_x();
+    if (dn) n = min(n, *dn);
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         if (fn0[t] > fmax || fn1[t] > fmax) { atomicAdd(&out[2], 1u); continue; }
@@ -594,8 +620,19 @@ __global__ void k_emit_ranked(const uint32_t *__restrict bits,
  * any of them multiplies memory-level parallelism per warp by UNROLL. The walk
  * itself is pure register arithmetic, so running ahead costs nothing and needs
  * no speculation.
+ *
+ * AT I16 THE BOUND IS DIFFERENT, and COARSE is for it. Measured 2026-10-16
+ * (ncu, NFS@Home lpba-34 job, 2^29-position slabs): L2 throughput 78-89% of
+ * peak with issue active 21-26%, ~0.83 L2 sectors per step and an L1 hit rate
+ * of 23% -- the 1 MB summary of a slab no longer sits close, so every probe is
+ * a 32-byte L2 sector for one bit. COARSE puts a bitmap of the summary's
+ * nonzero words (one bit per 2048 positions, 32 KB per such slab) in shared
+ * memory and loads the summary only where that bit is set. Unlike the global
+ * pre-filter above, a rejecting probe here costs no L2 traffic at all. The
+ * set of (survivor, prime) pairs is unchanged: a coarse bit is clear only
+ * when every summary bit under it is.
  */
-template <int UNROLL, bool SLABBED = false>
+template <int UNROLL, bool SLABBED = false, bool COARSE = false>
 __global__ void k_resieve_scatter(const plat_t *__restrict plat,
                                   const uint32_t *__restrict primes,
                                   const uint8_t *__restrict ispow,
@@ -608,12 +645,23 @@ __global__ void k_resieve_scatter(const plat_t *__restrict plat,
                                   uint32_t K,
                                   unsigned long long *__restrict noverflow,
                                   int log_gran,
-                                  const uint64_t *__restrict walk_cur)
+                                  const uint64_t *__restrict walk_cur,
+                                  const uint32_t *__restrict coarse = nullptr,
+                                  uint32_t ncoarse = 0, int cshift = 0)
 {
     const uint32_t Imask = (1u << logI) - 1;
     const uint32_t NONE = 0xFFFFFFFFu;      /* local x < 2^31, cannot collide */
     const uint64_t stride = bench_grid_stride_x();
     unsigned long long ovf = 0;
+    /* COARSE: one bit per 2^cshift summary words, set when any is nonzero
+     * (k_build_summary_g over the summary, wper = 2^cshift), copied to
+     * shared memory once per block. See the note above. */
+    extern __shared__ uint32_t s_coarse[];
+    if constexpr (COARSE) {
+        for (uint32_t w = threadIdx.x; w < ncoarse; w += blockDim.x)
+            s_coarse[w] = coarse[w];
+        __syncthreads();
+    }
 
     for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
         const uint32_t k = (uint32_t)kk;
@@ -639,12 +687,30 @@ __global__ void k_resieve_scatter(const plat_t *__restrict plat,
                 if (x < xmax) { xs[u] = (uint32_t)x; x = pl_next64(x, &P, Imask); }
                 else xs[u] = NONE;
             }
-            /* every one of these is independent, so they issue together */
-            #pragma unroll
-            for (int u = 0; u < UNROLL; u++) {
-                uint32_t sb = xs[u] >> log_gran;
-                hit[u] = (xs[u] == NONE) ? 0u
-                                         : ((summary[sb >> 5] >> (sb & 31u)) & 1u);
+            if constexpr (COARSE) {
+                /* shared memory first; only a step whose coarse bit is set
+                 * loads its summary word. The loads stay independent, so
+                 * they still issue together. */
+                uint32_t pass[UNROLL];
+                #pragma unroll
+                for (int u = 0; u < UNROLL; u++) {
+                    const uint32_t c = (xs[u] >> (log_gran + 5)) >> cshift;
+                    pass[u] = (xs[u] == NONE) ? 0u
+                                              : ((s_coarse[c >> 5] >> (c & 31u)) & 1u);
+                }
+                #pragma unroll
+                for (int u = 0; u < UNROLL; u++) {
+                    uint32_t sb = xs[u] >> log_gran;
+                    hit[u] = pass[u] ? ((summary[sb >> 5] >> (sb & 31u)) & 1u) : 0u;
+                }
+            } else {
+                /* every one of these is independent, so they issue together */
+                #pragma unroll
+                for (int u = 0; u < UNROLL; u++) {
+                    uint32_t sb = xs[u] >> log_gran;
+                    hit[u] = (xs[u] == NONE) ? 0u
+                                             : ((summary[sb >> 5] >> (sb & 31u)) & 1u);
+                }
             }
             #pragma unroll
             for (int u = 0; u < UNROLL; u++) {
@@ -735,10 +801,98 @@ __global__ void k_resieve_rows(const uint32_t *__restrict primes,
     if (ovf) atomicAdd(noverflow, ovf);
 }
 
+/* ---- --resieve-scan: side 0's resieve from its own records ------------- *
+ *
+ * Under the fill gate side 0 writes a bucket record only within 2^shift
+ * positions of a side-1 survivor, and every two-sided survivor is one. Gate
+ * and --sieve-skip drop no record on a two-sided survivor, and fill and
+ * resieve walk the same entries from the same cursors. So side 0's records
+ * on two-sided survivors are exactly the pairs its walk would find: equal
+ * survivor by survivor on five jobs (finding 118). Yet they are 1-6% of side
+ * 0's records, which are themselves a few percent of side 1's. A record
+ * carries log p, not the prime (finding 130), so side 0's fill also stores
+ * each record's factor-base index at the same (region, slot) of `index`
+ * (fill_store_index).
+ *
+ * k_record_scan runs right after the intersection. Under --q-pipeline the
+ * next slab's fill reuses the bucket array before this slab's TD, so the scan
+ * copies each record on a two-sided survivor out as (position, prime) into a
+ * list it owns. k_pair_scatter then does in TD what k_resieve_scatter does
+ * with a pair: rank the position, append the prime. Only the order of primes
+ * within a survivor's list changes. Nothing downstream sees it: k_td divides
+ * them in any order, and both writers sort each factor list.
+ *
+ * One block per region, whole warps per pass so the ballot has every lane.
+ * The index shares the bucket's layout (finding 132); a test's
+ * --resieve-scan-cap limits it to icap slots a region. Slots past that have no
+ * index. The fill counted them, and the host walks that slab instead, so the
+ * scan stops there. *npair is the true total even past pcap, so the host can
+ * grow the list. */
+__global__ void k_record_scan(const uint32_t *__restrict bucket,
+                              const uint32_t *__restrict cursor, bklay_t lay,
+                              const uint32_t *__restrict index, uint32_t icap,
+                              int log_region,
+                              const uint32_t *__restrict two,
+                              const uint32_t *__restrict primes,
+                              uint32_t *__restrict px, uint32_t *__restrict pp,
+                              uint32_t pcap, uint32_t *__restrict npair)
+{
+    const uint32_t b = blockIdx.x;
+    const uint32_t offmask = (1u << log_region) - 1u;
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t cap;
+    const uint32_t at = bklay_base(lay, b, &cap);
+    const uint32_t *rec = bucket + at;
+    const uint32_t *idx = index + at;
+    const uint32_t m = min(cursor[b], min(cap, icap));
+
+    for (uint32_t base = threadIdx.x & ~31u; base < m; base += blockDim.x) {
+        const uint32_t k = base + lane;
+        uint32_t x = 0;
+        bool hit = false;
+        if (k < m) {
+            x = (b << log_region) | (rec[k] & offmask);
+            hit = (two[x >> 5] >> (x & 31u)) & 1u;
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (!mask) continue;
+        uint32_t slot = 0;
+        if (lane == 0) slot = atomicAdd(npair, (uint32_t)__popc(mask));
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0) + __popc(mask & ((1u << lane) - 1u));
+        if (hit && slot < pcap) { px[slot] = x; pp[slot] = primes[idx[k]]; }
+    }
+}
+
+/* k_resieve_scatter's append, for the pairs k_record_scan copied out. */
+__global__ void k_pair_scatter(const uint32_t *__restrict px,
+                               const uint32_t *__restrict pp, uint32_t n,
+                               const uint32_t *__restrict bits,
+                               const uint32_t *__restrict gbase,
+                               uint32_t *__restrict plist,
+                               uint32_t *__restrict pcnt, uint32_t K,
+                               unsigned long long *__restrict noverflow)
+{
+    const uint64_t stride = bench_grid_stride_x();
+    unsigned long long ovf = 0;
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        const uint32_t idx = td_rank(bits, gbase, px[t]);
+        const uint32_t slot = atomicAdd(&pcnt[idx], 1u);
+        if (slot < K) plist[(size_t)idx * K + slot] = pp[t];
+        else ovf++;
+    }
+    if (ovf) atomicAdd(noverflow, ovf);
+}
+
 /* ---- the trial-division kernel ----------------------------------------- */
 
 #define TDF_NORM_OVERFLOW  1u
 #define TDF_LIST_TRUNCATED 2u
+/* The flags pipe_td_perq refuses a slab on (fails the band, or skips the
+ * slab). k_scatter_sel zeroes its device count on these, so a flag added to
+ * the host's refusals belongs here too; pipe_td_perq checks the device's
+ * count against its own decision on every slab and fails on a mismatch. */
+#define TDF_REFUSE (TDF_NORM_OVERFLOW | TDF_LIST_TRUNCATED)
 
 /* One thread per survivor. The norm is built in registers, divided down in
  * place, and only the residual cofactor is written out -- a 224-bit norm never
@@ -923,6 +1077,406 @@ __global__ void k_td(const int64_t *__restrict A, const int64_t *__restrict B,
     if (nhit && hits) atomicAdd(nhit, hits);
 }
 
+/* ---- Row 60: decoupled high-occupancy small-prime TD scan + div -------- *
+ *
+ * Finding 169 showed k_td spent ~92% of its time in the small-prime scan at
+ * 31% occupancy (94 regs, because bn_t N and hitp/hitr stayed live across the
+ * loop) while branching on (g > 1) and (magic != 0) and running td_mod_magic
+ * on all ~6,635 entries. Partitioning odd g==1 entries into 16-byte uint4
+ * {rt, neg_cst, inv_m, 0xFFFFFFFFu/m} enables Granlund-Montgomery exact
+ * divisibility ((rt*j + hi + neg_cst) * inv_m <= lim) in 4 instructions at
+ * 100% occupancy (34-40 regs, 0 spills), followed by k_td_norm_and_div.
+ *
+ * Bounds proof: slab_td_jmax enforces rt*j_local + hi <= 2^31 - 1, and
+ * neg_cst < m <= 2^30 (bkthresh cap), so u = rt*j_local + hi + neg_cst <
+ * 3*2^30 < 2^32 (no unsigned wrap). Because m is odd, u*inv_m mod 2^32 <=
+ * floor((2^32-1)/m) iff m | u. Rare >TD_SMHIT_K overflows set hit_cnt = 255
+ * and fall back to an inline exact scan in k_td_norm_and_div. */
+
+template <bool SLABBED = false>
+__global__ __launch_bounds__(256, 6)
+void k_td_scan_1x(const uint32_t *__restrict X, uint32_t n, int logI,
+                  const uint4 *__restrict sm_fast, uint32_t nfast,
+                  const tdsmall_t *__restrict sm_slow, uint32_t nslow,
+                  uint16_t *__restrict hit_idx, uint8_t *__restrict hit_cnt,
+                  uint32_t j_base)
+{
+    __shared__ uint4 tile[TD_TILE];
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool active = (t < n);
+    const uint32_t x = active ? X[t] : 0u;
+    const uint32_t jlocal = x >> logI;
+    const uint32_t hi = I - (x & Imask);
+    uint32_t nh = 0;
+
+    for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+        const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
+        __syncthreads();
+        for (uint32_t k = threadIdx.x; k < cnt; k += 256u)
+            tile[k] = sm_fast[base + k];
+        __syncthreads();
+        if (!active) continue;
+        uint32_t e = 0;
+        for (; e + 4u <= cnt; e += 4u) {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) {
+                const uint4 f = tile[e + u];
+                if ((f.x * jlocal + (hi + f.y)) * f.z <= f.w) {
+                    if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(base + e + u);
+                    nh++;
+                }
+            }
+        }
+        for (; e < cnt; e++) {
+            const uint4 f = tile[e];
+            if ((f.x * jlocal + (hi + f.y)) * f.z <= f.w) {
+                if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(base + e);
+                nh++;
+            }
+        }
+    }
+    if (active) {
+        const uint32_t jg = SLABBED ? (jlocal + j_base) : jlocal;
+        for (uint32_t e = 0; e < nslow; e++) {
+            const tdsmall_t s = sm_slow[e];
+            uint32_t jp = jlocal;
+            if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+            if (s.magic) {
+                if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+            }
+            if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(nfast + e);
+            nh++;
+        }
+        hit_cnt[t] = (nh > TD_SMHIT_K) ? 255u : (uint8_t)nh;
+    }
+}
+
+template <bool SLABBED = false>
+__global__ __launch_bounds__(256, 6)
+void k_td_scan_2x(const uint32_t *__restrict X, uint32_t n, int logI,
+                  const uint4 *__restrict sm_fast, uint32_t nfast,
+                  const tdsmall_t *__restrict sm_slow, uint32_t nslow,
+                  uint16_t *__restrict hit_idx, uint8_t *__restrict hit_cnt,
+                  uint32_t j_base)
+{
+    __shared__ uint4 tile[TD_TILE];
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
+    const uint32_t t0 = (blockIdx.x * blockDim.x + threadIdx.x) << 1;
+    const uint32_t t1 = t0 + 1u;
+    const bool a0 = (t0 < n), a1 = (t1 < n);
+    const uint32_t x0 = a0 ? X[t0] : 0u;
+    const uint32_t x1 = a1 ? X[t1] : 0u;
+    const uint32_t j0 = x0 >> logI, j1 = x1 >> logI;
+    const uint32_t h0 = I - (x0 & Imask);
+    const uint32_t h1 = I - (x1 & Imask);
+    const bool same_j = (__all_sync(0xFFFFFFFFu, !a1 || (j0 == j1)) != 0);
+    uint32_t nh0 = 0, nh1 = 0;
+
+    for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+        const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
+        __syncthreads();
+        for (uint32_t k = threadIdx.x; k < cnt; k += 256u)
+            tile[k] = sm_fast[base + k];
+        __syncthreads();
+        if (!a0) continue;
+        if (same_j) {
+            uint32_t e = 0;
+            for (; e + 4u <= cnt; e += 4u) {
+                #pragma unroll
+                for (uint32_t u = 0; u < 4u; u++) {
+                    const uint4 f = tile[e + u];
+                    const uint32_t b = f.x * j0 + f.y;
+                    if ((b + h0) * f.z <= f.w) {
+                        if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e + u);
+                        nh0++;
+                    }
+                    if (a1 && (b + h1) * f.z <= f.w) {
+                        if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e + u);
+                        nh1++;
+                    }
+                }
+            }
+            for (; e < cnt; e++) {
+                const uint4 f = tile[e];
+                const uint32_t b = f.x * j0 + f.y;
+                if ((b + h0) * f.z <= f.w) {
+                    if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e);
+                    nh0++;
+                }
+                if (a1 && (b + h1) * f.z <= f.w) {
+                    if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e);
+                    nh1++;
+                }
+            }
+        } else {
+            uint32_t e = 0;
+            for (; e + 4u <= cnt; e += 4u) {
+                #pragma unroll
+                for (uint32_t u = 0; u < 4u; u++) {
+                    const uint4 f = tile[e + u];
+                    if ((f.x * j0 + (h0 + f.y)) * f.z <= f.w) {
+                        if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e + u);
+                        nh0++;
+                    }
+                    if (a1 && (f.x * j1 + (h1 + f.y)) * f.z <= f.w) {
+                        if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e + u);
+                        nh1++;
+                    }
+                }
+            }
+            for (; e < cnt; e++) {
+                const uint4 f = tile[e];
+                if ((f.x * j0 + (h0 + f.y)) * f.z <= f.w) {
+                    if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e);
+                    nh0++;
+                }
+                if (a1 && (f.x * j1 + (h1 + f.y)) * f.z <= f.w) {
+                    if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e);
+                    nh1++;
+                }
+            }
+        }
+    }
+    auto do_slow = [&](uint32_t t, uint32_t jl, uint32_t hi, uint32_t nh) {
+        const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+        for (uint32_t e = 0; e < nslow; e++) {
+            const tdsmall_t s = sm_slow[e];
+            uint32_t jp = jl;
+            if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+            if (s.magic) {
+                if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+            }
+            if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(nfast + e);
+            nh++;
+        }
+        hit_cnt[t] = (nh > TD_SMHIT_K) ? 255u : (uint8_t)nh;
+    };
+    if (a0) do_slow(t0, j0, h0, nh0);
+    if (a1) do_slow(t1, j1, h1, nh1);
+}
+
+template <int G, bool SLABBED = false>
+__global__ __launch_bounds__(256, 6)
+void k_td_scan_subwarp_2x(const uint32_t *__restrict X, uint32_t n, int logI,
+                          const uint4 *__restrict sm_fast, uint32_t nfast,
+                          const tdsmall_t *__restrict sm_slow, uint32_t nslow,
+                          uint16_t *__restrict hit_idx, uint8_t *__restrict hit_cnt,
+                          uint32_t j_base)
+{
+    __shared__ uint4 tile[TD_TILE];
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t p = gid / (uint32_t)G;
+    const uint32_t t0 = p << 1;
+    const uint32_t t1 = t0 + 1u;
+    const uint32_t sub = gid & (uint32_t)(G - 1);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gmask = ((1u << G) - 1u) << (lane & ~(uint32_t)(G - 1));
+    const bool a0 = (t0 < n), a1 = (t1 < n);
+    const uint32_t x0 = a0 ? X[t0] : 0u;
+    const uint32_t x1 = a1 ? X[t1] : 0u;
+    const uint32_t j0 = x0 >> logI, j1 = x1 >> logI;
+    const uint32_t h0 = I - (x0 & Imask);
+    const uint32_t h1 = I - (x1 & Imask);
+    const bool same_j = (__all_sync(0xFFFFFFFFu, !a1 || (j0 == j1)) != 0);
+
+    uint64_t b00 = 0, b01 = 0, b10 = 0, b11 = 0;
+    uint32_t n0 = 0, n1 = 0;
+
+    for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+        const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
+        __syncthreads();
+        for (uint32_t k = threadIdx.x; k < cnt; k += 256u)
+            tile[k] = sm_fast[base + k];
+        __syncthreads();
+        if (!a0) continue;
+        if (same_j) {
+            uint32_t e = sub;
+            for (; e + 4u * (uint32_t)G <= cnt; e += 4u * (uint32_t)G) {
+                #pragma unroll
+                for (uint32_t u = 0; u < 4u; u++) {
+                    const uint32_t idx = e + u * (uint32_t)G;
+                    const uint4 f = tile[idx];
+                    const uint32_t b = f.x * j0 + f.y;
+                    if ((b + h0) * f.z <= f.w) {
+                        const uint64_t v = (uint64_t)(base + idx);
+                        if (n0 < 4u) b00 |= v << (n0 * 16u);
+                        else if (n0 < 8u) b01 |= v << ((n0 - 4u) * 16u);
+                        n0++;
+                    }
+                    if (a1 && (b + h1) * f.z <= f.w) {
+                        const uint64_t v = (uint64_t)(base + idx);
+                        if (n1 < 4u) b10 |= v << (n1 * 16u);
+                        else if (n1 < 8u) b11 |= v << ((n1 - 4u) * 16u);
+                        n1++;
+                    }
+                }
+            }
+            for (; e < cnt; e += (uint32_t)G) {
+                const uint4 f = tile[e];
+                const uint32_t b = f.x * j0 + f.y;
+                if ((b + h0) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n0 < 4u) b00 |= v << (n0 * 16u);
+                    else if (n0 < 8u) b01 |= v << ((n0 - 4u) * 16u);
+                    n0++;
+                }
+                if (a1 && (b + h1) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n1 < 4u) b10 |= v << (n1 * 16u);
+                    else if (n1 < 8u) b11 |= v << ((n1 - 4u) * 16u);
+                    n1++;
+                }
+            }
+        } else {
+            for (uint32_t e = sub; e < cnt; e += (uint32_t)G) {
+                const uint4 f = tile[e];
+                if ((f.x * j0 + (h0 + f.y)) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n0 < 4u) b00 |= v << (n0 * 16u);
+                    else if (n0 < 8u) b01 |= v << ((n0 - 4u) * 16u);
+                    n0++;
+                }
+                if (a1 && (f.x * j1 + (h1 + f.y)) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n1 < 4u) b10 |= v << (n1 * 16u);
+                    else if (n1 < 8u) b11 |= v << ((n1 - 4u) * 16u);
+                    n1++;
+                }
+            }
+        }
+    }
+
+    if (!a0) return;
+
+    if (sub == 0u) {
+        auto do_slow = [&](uint32_t jl, uint32_t hi, uint32_t &mn,
+                           uint64_t &lo, uint64_t &hi64) {
+            const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+            for (uint32_t e = 0; e < nslow; e++) {
+                const tdsmall_t s = sm_slow[e];
+                uint32_t jp = jl;
+                if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+                if (s.magic) {
+                    if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+                }
+                const uint64_t v = (uint64_t)(nfast + e);
+                if (mn < 4u) lo |= v << (mn * 16u);
+                else if (mn < 8u) hi64 |= v << ((mn - 4u) * 16u);
+                mn++;
+            }
+        };
+        do_slow(j0, h0, n0, b00, b01);
+        if (a1) do_slow(j1, h1, n1, b10, b11);
+    }
+
+    auto flush = [&](uint32_t t, uint32_t mn, uint64_t lo, uint64_t hi64) {
+        uint32_t sc = mn;
+        #pragma unroll
+        for (int off = 1; off < G; off <<= 1) {
+            const uint32_t v = __shfl_up_sync(gmask, sc, off, G);
+            if (sub >= (uint32_t)off) sc += v;
+        }
+        const uint32_t tot = __shfl_sync(gmask, sc, G - 1, G);
+        const uint32_t ovf = __ballot_sync(gmask, mn > 8u);
+        if (tot <= TD_SMHIT_K && ovf == 0u) {
+            uint16_t *out = hit_idx + (size_t)t * TD_SMHIT_K + (sc - mn);
+            const uint32_t c0 = min(mn, 4u);
+            for (uint32_t k = 0; k < c0; k++) { out[k] = (uint16_t)lo; lo >>= 16; }
+            for (uint32_t k = 4u; k < mn; k++) { out[k] = (uint16_t)hi64; hi64 >>= 16; }
+            if (sub == 0u) hit_cnt[t] = (uint8_t)tot;
+        } else if (sub == 0u) {
+            hit_cnt[t] = 255u;
+        }
+    };
+    flush(t0, n0, b00, b01);
+    if (a1) flush(t1, n1, b10, b11);
+}
+
+template <bool SLABBED = false>
+__global__ void k_td_norm_and_div(
+    const int64_t *__restrict A, const int64_t *__restrict B,
+    const uint32_t *__restrict X, uint32_t n, int logI,
+    const tdpoly_t *__restrict P, uint32_t sq,
+    const uint32_t *__restrict plist, const uint32_t *__restrict pcnt, uint32_t K,
+    const tdsmall_t *__restrict sm, const uint4 *__restrict sm_fast,
+    uint32_t nfast, uint32_t nsm,
+    const uint16_t *__restrict hit_idx, const uint8_t *__restrict hit_cnt,
+    bn_t *__restrict cof, uint8_t *__restrict cofbits,
+    uint32_t *__restrict flags, uint32_t j_base)
+{
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    const int64_t a = A[t], b = B[t];
+    const uint64_t ua = (uint64_t)(a < 0 ? -a : a);
+    const uint64_t ub = (uint64_t)(b < 0 ? -b : b);
+    const int sa = (a < 0) ? -1 : 1, sb = (b < 0) ? -1 : 1;
+    const int deg = P->deg;
+    uint32_t myflags = 0, nf = 0;
+
+    bns_t acc; bns_zero(&acc);
+    for (int k = 0; k <= deg; k++) {
+        bn_t term = P->c[k];
+        int sg = P->sign[k];
+        if (bn_is_zero(&term)) continue;
+        for (int e = 0; e < k; e++) {
+            if (bn_mul_u64(&term, ua)) myflags |= TDF_NORM_OVERFLOW;
+            sg *= sa;
+        }
+        for (int e = 0; e < deg - k; e++) {
+            if (bn_mul_u64(&term, ub)) myflags |= TDF_NORM_OVERFLOW;
+            sg *= sb;
+        }
+        if (bns_addmag(&acc, &term, sg)) myflags |= TDF_NORM_OVERFLOW;
+    }
+    bn_t N = acc.m;
+    if (sq) td_divide_out<0>(&N, sq, bn_recip_u32(sq), NULL, &nf, 0);
+    uint32_t c = pcnt[t];
+    if (c > K) { c = K; myflags |= TDF_LIST_TRUNCATED; }
+    for (uint32_t k = 0; k < c; k++) {
+        const uint32_t p = plist[(size_t)t * K + k];
+        td_divide_out<0>(&N, p, bn_recip_u32(p), NULL, &nf, 0);
+    }
+    const uint8_t hc = hit_cnt[t];
+    if (hc != 255u) {
+        const uint16_t *in = hit_idx + (size_t)t * TD_SMHIT_K;
+        for (uint32_t k = 0; k < hc; k++) {
+            const tdsmall_t d = sm[in[k]];
+            td_divide_out<0>(&N, d.m * d.g, d.recip, NULL, &nf, 0);
+        }
+    } else {
+        const uint32_t I = 1u << logI;
+        const uint32_t Imask = I - 1u;
+        const uint32_t x = X[t];
+        const uint32_t jl = x >> logI;
+        const uint32_t hi = I - (x & Imask);
+        for (uint32_t e = 0; e < nfast; e++) {
+            const uint4 f = sm_fast[e];
+            if ((f.x * jl + (hi + f.y)) * f.z <= f.w) {
+                const tdsmall_t d = sm[e];
+                td_divide_out<0>(&N, d.m, d.recip, NULL, &nf, 0);
+            }
+        }
+        const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+        for (uint32_t e = nfast; e < nsm; e++) {
+            const tdsmall_t s = sm[e];
+            uint32_t jp = jl;
+            if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+            if (s.magic) {
+                if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+            }
+            td_divide_out<0>(&N, s.m * s.g, s.recip, NULL, &nf, 0);
+        }
+    }
+    cof[t] = N;
+    cofbits[t] = (uint8_t)bn_bits(&N);
+    if (myflags) atomicOr(flags, myflags);
+}
+
 /* ---- the recording pass, one WARP per candidate ------------------------ *
  *
  * `k_td` is the right shape for the two dense passes, which run over every
@@ -956,8 +1510,8 @@ __global__ void k_td(const int64_t *__restrict A, const int64_t *__restrict B,
  *     until p no longer divides, so an entry consumes the whole power of its
  *     prime whichever entry reaches it first, and distinct primes commute:
  *     the recorded multiset is order-invariant. Both emitters sort before
- *     writing anyway (`cf_emit_sorted`, cofac.cuh:1613; `std::sort`,
- *     pipeline.cuh:1002), so relation TEXT cannot see the order either.
+ *     writing anyway (`cf_fmt_sorted`, cofac.cuh; `std::sort`,
+ *     pipeline.cuh), so relation TEXT cannot see the order either.
  *     Order is load-bearing in exactly one place -- when `nf` exceeds `fmax`
  *     the tail is dropped, so which factors survive depends on it -- and that
  *     path is a hard error the host reports as "raise TD_FMAX". A
@@ -998,19 +1552,26 @@ __global__ void k_td_record_warp(const int64_t *__restrict A,
                                  const uint32_t *__restrict plist,
                                  const uint32_t *__restrict pcnt, uint32_t K,
                                  const tdsmall_t *__restrict sm, uint32_t nsm,
+                                 const uint4 *__restrict sm_fast, uint32_t nfast,
                                  bn_t *__restrict cof,
                                  uint8_t *__restrict cofbits,
                                  uint32_t *__restrict flags,
                                  uint32_t *__restrict fac,
                                  uint32_t *__restrict faccnt,
-                                 uint32_t fmax, uint32_t j_base)
+                                 uint32_t fmax, uint32_t j_base,
+                                 const uint32_t *__restrict dn = nullptr)
 {
-    __shared__ tdsmall_t tile[TD_TILE];
+    __shared__ uint4 tile_f[TD_TILE];
 
-    const uint32_t Imask = (1u << logI) - 1;
-    const int32_t  Ihalf = (int32_t)(1u << (logI - 1));
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
     const uint32_t lane  = threadIdx.x & 31u;
     const uint32_t wpb   = blockDim.x >> 5;            /* warps per block */
+    /* A grid sized for a bound (dn) has blocks with no candidate in any
+     * iteration: they leave before the tile loop, whole blocks at once, so
+     * its __syncthreads never see a partial block. */
+    if (dn) n = min(n, *dn);
+    if ((uint64_t)blockIdx.x * wpb >= n) return;
     const uint64_t nwarp = (uint64_t)gridDim.x * wpb;
     const uint64_t w0    = (uint64_t)blockIdx.x * wpb + (threadIdx.x >> 5);
     const uint64_t iters = ((uint64_t)n + nwarp - 1) / nwarp;
@@ -1075,47 +1636,59 @@ __global__ void k_td_record_warp(const int64_t *__restrict A,
         /* ---- small primes, direct test, 32 entries at a time ---- */
         {
             const uint32_t x = active ? X[s] : 0u;
-            const int32_t  i = (int32_t)(x & Imask) - Ihalf;
             const uint32_t jlocal = x >> logI;
-            uint32_t jglobal = jlocal;
-            if constexpr (SLABBED) jglobal += j_base;
-            const uint32_t hi = (uint32_t)(Ihalf - i);      /* in (0, 2^logI] */
+            const uint32_t jglobal = SLABBED ? (jlocal + j_base) : jlocal;
+            const uint32_t hi = I - (x & Imask);
 
-            for (uint32_t base = 0; base < nsm; base += TD_TILE) {
-                const uint32_t cnt = min((uint32_t)TD_TILE, nsm - base);
+            for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+                const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
                 __syncthreads();
                 for (uint32_t k = threadIdx.x; k < cnt; k += blockDim.x)
-                    tile[k] = sm[base + k];
+                    tile_f[k] = sm_fast[base + k];
                 __syncthreads();
                 if (!active) continue;
                 for (uint32_t c = 0; c < cnt; c += 32) {
                     const uint32_t e = c + lane;
                     bool hit = false;
                     if (e < cnt) {
-                        const uint32_t m = tile[e].m, g = tile[e].g;
-                        uint32_t jp = jlocal;
-                        hit = true;
-                        if (g > 1) {
-                            if (jglobal % g) hit = false;
-                            else jp = jglobal / g;
-                        }
-                        if (hit && tile[e].magic) {
-                            const uint32_t w = tile[e].rt * jp + hi;
-                            if (td_mod_magic(w, m, tile[e].magic, tile[e].sh)
-                                != tile[e].cst) hit = false;
+                        const uint4 f = tile_f[e];
+                        hit = ((f.x * jlocal + (hi + f.y)) * f.z <= f.w);
+                    }
+                    uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                    if (lane == 0) {
+                        while (mask) {
+                            const uint32_t z = base + c + (uint32_t)__ffs(mask) - 1u;
+                            mask &= mask - 1u;
+                            td_divide_out<1>(&N, sm[z].m, sm[z].recip,
+                                             myfac, &nf, fmax);
                         }
                     }
-                    /* Ascending lane order == ascending entry order == the
-                     * order k_td divides in. Convenient for diffing factor
-                     * arrays, but NOT required: see the header -- the multiset
-                     * is order-invariant and both emitters sort. */
+                }
+            }
+            if (active) {
+                for (uint32_t c = nfast; c < nsm; c += 32) {
+                    const uint32_t e = c + lane;
+                    bool hit = false;
+                    if (e < nsm) {
+                        const tdsmall_t se = sm[e];
+                        uint32_t jp = jlocal;
+                        hit = true;
+                        if (se.g > 1u) {
+                            if (jglobal % se.g) hit = false;
+                            else jp = jglobal / se.g;
+                        }
+                        if (hit && se.magic) {
+                            if (td_mod_magic(se.rt * jp + hi, se.m, se.magic, se.sh)
+                                != se.cst) hit = false;
+                        }
+                    }
                     uint32_t mask = __ballot_sync(0xffffffffu, hit);
                     if (lane == 0) {
                         while (mask) {
                             const uint32_t z = c + (uint32_t)__ffs(mask) - 1u;
                             mask &= mask - 1u;
-                            td_divide_out<1>(&N, tile[z].m * tile[z].g,
-                                             tile[z].recip, myfac, &nf, fmax);
+                            td_divide_out<1>(&N, sm[z].m * sm[z].g,
+                                             sm[z].recip, myfac, &nf, fmax);
                         }
                     }
                 }
@@ -1182,25 +1755,43 @@ __global__ void k_accept_flags(const uint8_t *__restrict st0,
     }
 }
 
+/* spec, if not NULL: the count the record pass queued ahead of the host's
+ * read of the counter block takes (--q-pipeline, finding 135) -- the accepted
+ * count, or 0 wherever the host will not record this slab from this scatter:
+ * a flag it skips the slab or fails the band on, or more candidates than sel
+ * holds (it grows sel and scatters and records again). tdflags are final
+ * here: every kernel that raises them ran before this one. */
 __global__ void k_scatter_sel(const uint32_t *__restrict flag,
                               const uint32_t *__restrict off,
                               uint32_t n, uint32_t *__restrict sel,
-                              uint32_t cap, uint32_t *__restrict nacc)
+                              uint32_t cap, uint32_t *__restrict nacc,
+                              const uint32_t *__restrict tdflags = nullptr,
+                              uint32_t *__restrict spec = nullptr)
 {
     const uint64_t stride = bench_grid_stride_x();
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         if (flag[t] && off[t] < cap) sel[off[t]] = t;
-        if (t == n - 1) *nacc = off[t] + flag[t];
+        if (t == n - 1) {
+            const uint32_t na = off[t] + flag[t];
+            *nacc = na;
+            if (spec)
+                *spec = ((*tdflags & TDF_REFUSE) || na > cap) ? 0u : na;
+        }
     }
 }
 
+/* dn, here and in the record pass's other kernels: a device count (k_scatter_sel's
+ * spec) that replaces n when it is smaller; n is then only the bound the grid
+ * was sized for. */
 __global__ void k_gather_ab(const int64_t *__restrict A,
                             const int64_t *__restrict B,
                             const uint32_t *__restrict sel, uint32_t n,
-                            int64_t *__restrict oa, int64_t *__restrict ob)
+                            int64_t *__restrict oa, int64_t *__restrict ob,
+                            const uint32_t *__restrict dn = nullptr)
 {
     const uint64_t stride = bench_grid_stride_x();
+    if (dn) n = min(n, *dn);
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         oa[t] = A[sel[t]]; ob[t] = B[sel[t]];

@@ -3,6 +3,25 @@
 > **This is a lab notebook, in discovery order, including refuted findings.**
 > For what the siever does *today* — architecture, validated jobs and cards,
 > measured vs projected, open experiments — read **`STATUS.md`** instead.
+>
+> **Finding numbers 115 and 116 were used twice, and this file keeps one of
+> each.** The two trees reunified here numbered findings independently from
+> 115 on, so a commit message older than the merge that says "finding 115" or
+> "finding 116" may mean either tree's. The resolution was to keep the longer
+> continuous run — renumbering 56 findings to spare 2 is absurd — so:
+>
+> - **115** and **116** below are the cado-gpu comparison and its two kernel
+>   fixes, from the tree whose numbering runs unbroken to 171. `plattice.cuh`
+>   cites **this** 116 for the branch-free transform inverse.
+> - The other tree's **116** (a degenerate q-lattice killing a whole band) is
+>   **finding 171** here, and the three comments citing it — `poly.c`,
+>   `pipeline.cuh`, `skipcheck.sh` — were renumbered with it.
+> - The other tree's **115** (ECM stage 2 at D=210) is **not in this file**.
+>   The commit it belongs to is held pending a decision on the stage-2 `D`,
+>   and it will be numbered when it lands rather than reserved now.
+>
+> Renumbered by hand rather than by `sed`: four comments in the tree cited a
+> "finding 116" and only three of them were the ones being moved.
 
 **Hardware:** RTX 5070 (sm_120, 48 SM, 48 MB L2, 99 KB opt-in smem, 672.0 GB/s)
 **Toolchain:** CUDA 13.2.78; sm_120 + sm_89 + sm_86 native, compute_80 PTX (finding 49)
@@ -12121,118 +12140,9040 @@ waits for end-of-q host work and the prep. Closing it needs TD split into
 asynchronous phases, or the host preparation on a second thread. Neither
 was attempted.
 
-## Finding 115 — ECM device time: stage 2 at D=210 lands (−22% ECM device time, −4.5% wall on 2,1147+, byte-identical); PRAC stage 1 parked; a faster multiply, a dedicated square and finer rounds all ruled out
+<a id="finding-115"></a>
+## Finding 115 — the NFS@Home I16 job against cado-gpu at equal yield: 1.22x per raw relation. At I16 neither card idles (2.1% ours, 1.8% CADO's) and CADO's overlap buys it nothing, so the gap is kernel work, 1.17x one q at a time. Cofactorisation is 57% of it: 23.3 ms/q on our GPU against 5.1 on CADO's, which sends 86-89% of its candidates to ~6 CPU threads. The other kernels are within 1.08x. TD in asynchronous phases can win at most ~2% on this job
 
-RTX 4090, `main` at `00e2c8a` unless stated. The jobs are 2,1147+ (logI 16,
-q 300M–300.008M, 420 q) and c187 (logI 15, q 100M–100.01M, 570 q). ECM device
-times are "clean": `--no-q-pipeline --no-cof-async`, so nothing shares the card.
+**Date:** 2026-10-16. RTX 5070, WSL2, NFS@Home client stopped, card free.
+Host load 10-22: nine CPU ECM stage-2 processes on the 16 threads
+throughout, plus CADO's own workers. cuda-sieve `fef825c` (findings
+112-114; `bench/bench` is the landed fat build). cado-gpu as in finding 112.
+Evidence in [`../oracle/i16-h2h-20261016/`](../oracle/i16-h2h-20261016/).
+Finding 114 left TD in asynchronous phases (or host preparation on a second
+thread) as the way to close C143's last idle gap. Before building that, this
+measures where the production geometry's gap is.
 
-### Where ECM's time goes (`--cofac` on the band's 1.8M candidates)
+Kyle's lpba-34 job (finding 110's `work/applyprof/nfs.job`), special-q on
+side 1 in `[297000000, 297006000)`: 329 q. CADO: `las-glas -A 31` (I = 16,
+J up to 2^15), the job's lim/lpb/mfb, no lambda (its threshold is then mfb,
+the nearest to our allowances of 97.7 and 65.5 bits), `GLAS_SKIP_BOUND=0`,
+`-t 16`, factor base from `makefb -lim 300000000`. cuda-sieve: `--logI 16
+--J 32768`, defaults (4 slabs, q-pipeline). Same protocol as finding 112:
+`/usr/bin/time`, relations written.
 
-With `--ecm-b2 0`, every ECM work unit is a ladder bit, at 12 modmuls each.
-That gives the kernel's real multiply rate, set against `mz_mul`'s rate in a
-microbenchmark of a plain chain:
+### End to end, external clock (`run.txt`, `round2.txt`)
 
-| stage 1 only | achieved | `mz_mul` peak | efficiency |
+| | relations | ms/q | µs per raw relation | CPU-s |
+|---|---:|---:|---:|---:|
+| CADO skip off, round 1 | 23,295 / 23,293 | 190.5 / 197.7 | 2,690 / 2,792 | 408 / 402 |
+| cuda-sieve, round 1 | 23,497 / 23,497 | 241.9 / 239.3 | 3,386 / 3,351 | 79 / 79 |
+| CADO skip off, round 2 | 23,294 / 23,293 | 188.9 / 184.0 | 2,668 / 2,599 | 418 / 381 |
+| cuda-sieve, round 2 | 23,497 / 23,497 | 232.1 / 226.0 | 3,250 / 3,165 | 75 / 75 |
+| CADO default (skip on), 1 run | 22,206 | 145.2 | 2,151 | 290 |
+
+**1.23x in round 1, 1.22x in round 2** (3,369 and 3,208 against 2,741 and
+2,633 µs). Round 2 was run because round 1's cuda-sieve arms reported 231.4
+and 232.3 ms/q in-band. Seven later pipelined runs of the same binary on this
+band (all 329 q, or the first 80) gave 218.8-222.6. Round 2's two are among
+them, interleaved with CADO at the same post-CADO load (13.4-14.7, SM ~2877 MHz, ~225 W). The cause was not found
+(round 1 logged no clocks). The ratio barely moves because CADO was also
+faster in round 2.
+
+- **Yield:** we find 0.9% more (71.42 against 70.80 rel/q). Of the union,
+  22,466 are shared, 829 CADO-only, 1,031 ours-only (`relcmp.py`). The
+  ours-only relations lean towards three large primes on side 1 (40.8%,
+  against 31.5% of the shared).
+- **CPU:** CADO uses 1.16-1.27 CPU-s per q (~6 threads for the whole run),
+  we use 0.23-0.24. CADO stays GPU-bound despite the ECM load: holes are 4.35%
+  of its chunk span, and its siever threads spend them waiting on the card.
+- **CADO's skip matters at I16:** default gives 4.7% fewer relations in 25%
+  less time than round 1's skip-off runs, 1.27x cheaper per relation (one
+  run). At C143 the
+  two forms cost the same per relation (finding 112). Against CADO default
+  we are 1.5-1.6x.
+
+### The card is busy in both (Nsight Systems, `nsys-*.txt`)
+
+80 q from 297000000 for cuda-sieve, pipelined and `--no-q-pipeline`; CADO
+skip off, 8 slots, q in `[297000000, 297001600)`. CUDA trace only, the
+middle 80% of kernel launches. `kernsum.py` divides by the q in the window
+(transform launches / 2).
+
+| | cuda-sieve pipelined | cuda-sieve single-queued | CADO 8 slots |
 |---|---:|---:|---:|
-| 2,1147+ algebraic, 4 limbs | 55 Gmul/s | 157 | 35% |
-| 2,1147+ rational, 3 limbs | 146 | 257 | 57% |
-| c187 algebraic, 3 limbs | 128 | 257 | 50% |
+| card idle | 2.1% | 3.0% | 1.8% |
+| compression (summed kernels / busy) | 1.16x | 1.00x | 1.03x |
+| summed kernels, ms/q | 243.3 | 219.0 | 181.8 |
+| wall in the window, ms/q | 213.9 | 225.7 | 179.3 |
 
-The microbenchmarks, built against `cofac.cuh` itself, and a per-record work
-dump account for most of the gap:
+**Idle is not this job's problem.** C143's card idled 10.7% of a 7 ms q
+(6.5% after finding 114). At I16 a q takes 220 ms and the per-q and
+per-slab host work is about the same size, so it vanishes. What is left
+(`nsys-gaps-qp.txt`) is spread over a dozen transitions, the largest 0.6%
+(end of TD -> the next transform). TD in asynchronous phases, or a 3-deep queue,
+could win at most ~2% here.
 
-- **The multiply is already good.** An inline-PTX CIOS with `madc` carry
-  chains matched `mz_mul` bit for bit over 19M results and was within ±2% at
-  2, 3 and 4 limbs. A dedicated `mz_sqr` was 0.98–1.02× `mz_mul(a, a)`.
-- **Occupancy is not the limit.** Capping the benchmark at 2 blocks/SM, as
-  k_cofac's 122 registers do, cost it 6%.
-- **The ladder overhead is small.** A ladder step costs 14.1–14.8
-  multiply-equivalents for its 12 multiplies.
-- **Lanes idle.** Records in the same warp run different numbers of curves.
-  With one round and stage 1 only, warp efficiency is 72.2% (2,1147+
-  algebraic), 75.9% (rational) and 85.4% (c187 algebraic).
+**Neither program gains much from overlap at I16.** CADO ran the band in
+63.10 s with one slot and 62.66 s with eight. Our pipeline overlaps
+1.16x, but kernels run slower side by side (243.3 summed against 219.0
+alone), so the net is 5%: 213.9 against 225.7 in the trace, and 218.8
+against 230.2 over the 329 q without nsys (`full.txt`).
 
-Stage 2 was 45% of the algebraic ECM time on 2,1147+, and 34% on c187.
+### Per kernel, one q at a time (ms/q, `nsys-kernsum.txt`)
 
-### Landed: stage 2 at D=210 (`0e98c00`)
+cuda-sieve single-queued; CADO 8 slots, compression 1.03x and so nearly one
+at a time. In the trace run CADO's GPU ECM ran only at the end, after the
+window (0.05 s, the final pool), so its row comes from the 329-q slot-1
+stats run: 1.68 s for 99,209 device-routed candidates.
 
-`CF_ECM_D` (bench.h) is now 210, which takes the giant steps from 483 to 70 at
-B2 = 15000. The 24 baby points come from one walk of odd multiples instead of
-one ladder each. Relations are byte-identical to `main` at every D tried, and
-`cofcheck` passes 62/0 at each:
-
-| clean ECM device ms/q | 2,1147+ rational | 2,1147+ algebraic | c187 algebraic |
+| stage | cuda-sieve | CADO | ours − CADO |
 |---|---:|---:|---:|
-| `main` (D=30, ladders) | 9.95 | 32.41 | 6.74 |
-| D=30, walk | 9.19 | 29.23 | 6.18 |
-| D=60 | 8.34 | 26.35 | 5.81 |
-| D=120 | 7.93 | 25.43 | 5.55 |
-| D=210 | 7.68 | 25.25 | 5.50 |
+| transform | 7.86 | 3.37 | +4.49 |
+| fill (incl. gate fold) | 55.71 | 55.28 | +0.43 |
+| apply, survivor emit, resieve | 119.94 | 112.69 | +7.25 |
+| TD + classify / filter | 10.52 | 10.43 | +0.09 |
+| intersect | 1.68 | — | +1.68 |
+| cofactorisation on the GPU | **23.28** | **5.11** | **+18.17** |
+| **total** | **218.99** | **186.88** | **+32.11 (1.17x)** |
 
-Default wall clock: 2,1147+ went from 139.5–140.0 to 133.4–134.0 ms/q, and
-c187 (one pipeline) from 35.7 to 34.7.
+How the rows are made up:
 
-**The cost is local memory.** The 24 baby X and Z values are indexed
-dynamically, so k_cofac<4,ECM,stage2>'s stack frame grows from 496 to 1,104
-bytes, and the kernel sits at exactly 128 registers, the `__launch_bounds__`
-cliff, where one more register would halve its warps. (An earlier version of
-this finding blamed the frame on PRAC; the D=210 build without PRAC already
-has it, per `cuobjdump --dump-resource-usage`.) A smaller table does not
-help: D=120 (16 babies) is slightly slower than 210, so the frame is not
-the binding cost.
+- **Apply, survivor emit and resieve:** ours is apply 81.43, resieve +
+  scatter 36.01, and summary/rank/emit 2.50. CADO's is region 102.83 (its
+  side-0 pass also emits the survivors and rescans both bucket lists for
+  resieve hits), resieve_small 9.38 and tiny 0.48. The fair comparison is
+  the sum: 1.06x.
+- **Fill:** CADO's is fill_ahead 46.13 + fill_row 8.66 + gate fold 0.49.
+- **TD / filter:** ours is k_td 8.57, classify 1.17, record 0.72 and small
+  kernels 0.06; CADO's is filter 6.15 + filter_prime 4.28.
+- **Cofactorisation:** CADO routes 772,710-805,001 of its 904,210
+  candidates to the host (`cado-phases.txt`). Our algebraic (3LP) queue is
+  21.85 of the 28.99 ms/q our band report times for cofactorisation.
+  Ending in that queue, 161,710 of the 916,070 records are "stuck": the
+  ECM budget ran out before a split or a proof of death.
 
-**A B1 below D/2.** Stage 2's first giant step covers primes above D/2
-(105), so for B1 in [30, 105) the primes in (B1, 105] are folded into stage
-1 and stage 2 starts above 105. Every prime up to B2 is still covered. Only
-an explicit `--ecm-b1` lands there; the derived B1 is 200 and up.
+Without cofactorisation the kernels are 195.7 against 181.8 ms/q:
+**1.08x**. That residue is the apply/resieve group (+7.3), transform (+4.5)
+and intersect (+1.7). Both traces read a few percent above their programs' own timers.
+Ours, from band events: 213.2 single-queued (`cuda-single.output.txt`).
+CADO's slot-1 stats: 175.5 with ECM (`cado-slot1-skip0.stderr.txt`). On
+those the ratio is 1.21x.
 
-### Parked: PRAC stage 1 (`attic/prac_stage1.patch`)
+### What leads now, for the NFS@Home geometry
 
-These are GMP-ECM's Lucas chains. The host picks each prime's multiplier and
-proves the chain by replaying it on integer multiples; 2 of the 78,497 primes
-below 10^6 fall back to the ladder. The patch passed these checks:
+1. **Cofactorisation, 18 ms/q of the 32.** There are two directions:
+   - *Cheaper GPU cofactorisation.* What the 161,710 stuck records cost,
+     and how many relations a smaller budget or CADO-style early aborts
+     would lose, is not measured. That is a per-round time and yield
+     table on this band.
+   - *A host path like CADO's.* This is a design decision for Kyle, not a
+     measurement. CADO pays ~6 CPU threads for it, and on Kyle's machine
+     those threads run ECM.
 
-- No projective mismatches against the ladder, over 262,144 random curves ×
-  every chain × 2/3/4 limbs × B1 200/500/1000.
-- Stage 1 alone was 17–20% faster.
-- Relations were identical on both bands.
+   I would measure the first before considering the second.
+2. **Resieve + scatter, 36 ms/q,** the largest kernel without a cheaper
+   counterpart. CADO rescans the bucket lists inside its region kernel
+   while that region's survivors are on chip. We re-read the buckets in a
+   separate kernel. The net is +7.3 ms/q (1.06x on the group).
+3. **Transform, 7.86 against 3.37** (+4.5 ms/q, 2% of wall).
+4. **Not idle:** TD in asynchronous phases or a deeper queue is worth ≤2%
+   at I16. The 3.9% end-of-q gap from finding 114 stands for small jobs
+   (C143) only.
+5. **Not fill, TD or apply:** at par, or ahead.
+6. CADO's `p < 96` skip pays 1.27x per relation at I16 (one run). Whether a
+   skip would pay us at I16 is not measured.
 
-But it does not pay:
+<a id="finding-116"></a>
+## Finding 116 — finding 115's two kernel leads, fixed with relations byte-identical. The transform's inverse is now branch-free (7.43 -> 3.13 ms/q at I16, under CADO's 3.37). The resieve gets a shared-memory filter on 2^29-position slabs (33.6 -> 20.9 ms/q). Final build on a free card, pipelined wall: NFS@Home I16 −9.7%, C194 −7.6%, c183 −7.9%, C143 unchanged (−0.2% ± 0.4% over twelve rounds)
 
-- **Wall clock barely moves.** 2,1147+ went from 133.4–134.0 to 132.5 ms/q
-  (about −1%), and c187 from 34.7 to 34.5. On 2,1147+ the clean algebraic
-  queue fell 25.25 → 22.60, while the rational queue rose 7.68 → 7.99.
-- **It is not curve-for-curve equivalent.** `cofcheck`'s "ECM stage 2
-  control, disabled" found 37 relations where 36 are pinned. The chains form
-  different intermediate multiples, so a point of small order mod p can make
-  one of them find a factor the other misses.
+**Date:** 2026-10-16. RTX 5070, WSL2, host load 10-12 (CPU ECM). Base `fef825c`
+(the previous `bench/bench`). The fat `bench/bench` is rebuilt from this
+source: 6 archs, 0 warnings, `--verify-only`, `fbtest` and identity on four
+jobs (`fat-check.txt`). Evidence in
+[`../oracle/resieve-transform-20261016/`](../oracle/resieve-transform-20261016/).
+Finding 115 ranked resieve + scatter (36 ms/q against CADO's region rescan)
+and transform (7.86 against 3.37) as the kernel leads at I16.
 
-### Ruled out: finer rounds at the same curve budget
+### Why each was slow (`prof.sh`, ncu full set, one q of the NFS job)
 
-These runs keep the default 48 curves per record but split them into more,
-shorter rounds:
+- **Resieve + scatter is L2-throughput-bound at I16, not latency-bound.**
+  L2 runs at 78-89% of peak, issue active is 21-26%, and there are 234-258M L2
+  sectors per launch: ~0.83 per walk step at an L1 hit rate of 23%. Each step
+  probes a 1 MB summary (2^29 positions at one bit per 64), so each probe is a
+  32-byte sector fetched for one bit. The kernel's own note, measured at C143,
+  says latency, and that holds where the summary is small.
+- **Transform is issue-bound on divergent loops.** Issue active is 74%, but
+  only 13.8 of 32 lanes are active, at ~1,600 thread instructions per entry.
+  `pl_invmod`'s binary Euclid is 63% of the instructions and `pl_gcd32` 14%.
+  The gcd matters only for prime powers; the lattice reduction is ~8%.
+  CADO's transform has no trick of its own (division Euclid, division
+  Franke-Kleinjung); it simply has no gcd.
 
-| curves × rounds | 2,1147+ wall | algebraic ECM | relations |
+### What changed (`change.diff`)
+
+1. **`pl_transform_fast` (`plattice.cuh`), used by `k_transform`.** For an
+   odd modulus:
+   - REDC replaces the 64-bit `%`: the four lattice terms reduce to
+     D·2^-32 and N·2^-32, and the factor cancels in N/D.
+   - The inverse is D^(q-2) by Montgomery square-and-multiply, with the
+     multiply computed on every bit and selected.
+   - D·D^-1 ≡ 1 is then checked; the check, not primality, admits the result.
+
+   The check passes only when gcd(D, q) = 1. That is always the case for a
+   prime q, but for a prime power only when Fermat's exponent happens to
+   give the inverse (q = 9, D = 2 falls through). Whenever it passes, the
+   output equals `pl_transform_enc`'s (m = q, g = 1, rt = N/D). Everything
+   else falls through to `pl_transform_enc` unchanged: a failed check,
+   D ≡ 0, even moduli, coefficients of 2^32 or more. (The first version of
+   this finding said "exactly when"; corrected in finding 117's review.)
+
+   A check of rt·D ≡ N would not be enough. For a prime power whose prime
+   divides the special-q, D and N share that prime and the congruence can
+   hold with g > 1.
+2. **`k_resieve_scatter<…, COARSE>` and a coarse-bitmap build (`td.cuh`).**
+   The build was a kernel of its own, `k_build_coarse`, until finding 117's
+   review: it is `k_build_summary_g` one level up, and now calls it.
+   - A bitmap of the summary's nonzero words (one bit per 2048 positions,
+     32 KB per 2^29 slab) is built per slab inside the summary timer.
+   - Each block copies it to shared memory, and a walk step loads its
+     summary word only when its coarse bit is set. The (survivor, prime)
+     pairs are unchanged.
+   - 512 threads per block: three 32 KB blocks keep 48 warps per SM. With
+     256 threads there were 24 warps, and two thirds of the gain was lost.
+   - The grid is the resident count from the occupancy API at TD init.
+3. **Only on slabs of 2^29 positions or more** (`PIPE_RS_COARSE_MIN`); see
+   below.
+
+### Gates (`gates.txt`, sm_120 snapshot of the final source)
+
+- `--verify-only` passes (3 OK).
+- `make check` passes 108 of 108. It now includes three exact gates
+  (`verify_transform_fast`):
+  - `pl_transform_fast` against `pl_transform_enc` on every entry of both
+    real factor bases (7,605,616 and 3,957,374; the fast path takes all but
+    210 and 81).
+  - 19.0M synthetic cases: small special-q against every prime power to
+    2000 and every root, and random moduli to 2^32 with raw coefficients
+    past the 2^32 guard.
+  - Wherever the fast path answers, the definition is also checked in exact
+    64-bit arithmetic.
+- fillcheck 60 of 60.
+- Relations byte-identical to the reference files on the NFS job, c183,
+  C143 and C194 (`ident.txt` adds the old-resieve and 256-thread arms).
+- Stop/resume identical on C194 (four slabs) and C143.
+- skipslab (`BN_LIMBS=4`) passes all cases.
+- TD-list truncation (`PIPE_K=8`) gives identical relations single-queued
+  and pipelined, with 11 slab skips each way. That holds both below the
+  coarse threshold (`--slab-j 4095`) and above it (c183's one 2^29 slab).
+
+**Found on the way, not fixed:** `pl_invmod` is wrong for moduli of 2^31 and
+up, because `(x1 + p) >> 1` wraps in 32 bits. `pl_transform_enc` is
+therefore wrong there, e.g. q = 3,982,922,849 gives rt 1,330,206,460 where
+the true root is 662,933,767. No factor base today reaches 2^31 (the
+largest limit is 3e8). The fast path does not use `pl_invmod` and is
+correct there, so the new gate checked moduli at or above 2^31 against the
+definition only. **Fixed in finding 117's review:** the halving adds in 64
+bits, and the gate now compares with `pl_transform_enc` at every modulus.
+
+### Timing
+
+On a free card (`ab.txt`, `ab2.txt`), the build with experiment switches
+(the same kernels):
+
+| pipelined wall, ms/q (2 runs) | `fef825c` | + fast transform | + coarse resieve |
 |---|---:|---:|---:|
-| 12 × 4 (default) | 140.4 | 37.6 | 25,376 |
-| 6 × 8 | 136.2 | 37.1 | −7 |
-| 4 × 12 | 134.6 | 39.8 | −31 |
-| 2 × 24 | 130.2 | 46.7 | −160 |
+| NFS@Home I16, 80 q | 218.9 | 218.0 | **200.0 (−8.6%)** |
+| C194 I16, 60 q | 235.8 | 233.9 | **218.2 (−7.5%)** |
+| c183 I15, 200 q | 62.9 | 61.2 | **56.8 (−9.8%)** |
+| C143 I13, 1,000 q | 7.22 | **7.15 (−1.0%)** | (off below 2^29) |
 
-ECM device time rises and relations fall: `mz_split` restarts at each round,
-so a cofactor that needs two factors peeled loses chances. The lower wall
-clock is a yield trade, not a free win.
+NFS single-queued: 233.3 -> 211.9 ms/q. Its transform went 7.43 -> 3.13
+and its resieve 33.6 -> 20.9 (256 threads: 27.2). The transform alone
+barely moves the pipelined wall, because it was overlapping the L2-bound
+resieve.
+
+**Why 2^29** (`ab3.txt`, C143 at I14):
+
+| slab | single-queued resieve | pipelined wall |
+|---:|---:|---:|
+| 2^27 | 2.06 -> 3.06 ms/q | 12.65 -> 12.32 |
+| 2^28 | 4.05 -> 5.91 ms/q | 22.99 -> 21.84 |
+
+The filter slows the resieve itself by 45-50%, while the pipelined wall
+still gains 1-6%. Survivor density does not separate the cases: c183's 2^29
+slab sets 27% of coarse bits and wins, C143 at 2^28 sets 16% and loses.
+Slab size does. So the rule is the one with no measured loss in any arm.
+Slabs above 2^29 (a coarser filter, one bit per 4096+ positions) were not
+measured.
+
+Final source against `fef825c` on a **free card**, client stopped
+(`final-timing-clean.txt`), interleaved, two rounds:
+
+| | `fef825c` | final | change |
+|---|---:|---:|---:|
+| NFS I16 pipelined | 227.8 | 205.6 | **−9.7%** |
+| NFS I16 single-queued | 235.5 | 217.7 | −7.5% |
+| C194 pipelined | 243.2 | 224.6 | **−7.6%** |
+| c183 pipelined | 64.0 | 59.0 | **−7.9%** |
+| C143 pipelined | 7.46 | 7.33 | −1.7% |
+
+**C143, where only the transform differs (0.55 -> 0.25 ms/q).** First timed
+with the card time-sliced against the NFS@Home client (`final-timing.txt`,
+`c143-recheck.txt`; absolute times ~2.2x). There it was +1.9% pipelined in
+six rounds out of six, in either order, and −1.1% single-queued. Rechecked
+on the free card (`c143-clean.txt`, `c143-more.txt`, plus the two rounds
+above):
+
+- pipelined, twelve interleaved rounds alternating which arm runs first:
+  7.52 -> 7.51 ms/q, **−0.2% ± 0.4%** (paired differences −0.16 to +0.21
+  ms, new faster in eight of twelve);
+- single-queued, four rounds: 9.57 -> 9.39, **−2.0%**, faster in every
+  round.
+
+So C143 is not slower. The +1.9% appears only when the card is time-sliced
+against another process. Production runs one bench per card. The other
+jobs' gains under sharing (NFS −10.0%, C194 −8.0%, c183 −7.0%) matched the
+free-card ones.
+
+### Against cado-gpu (finding 115's I16 table, projected, not re-measured)
+
+| ms/q | before | after | CADO |
+|---|---:|---:|---:|
+| transform | 7.86 | ~3.3 | 3.37 |
+| apply/resieve group | 119.9 | ~106 | 112.7 |
+| kernels one q at a time | 219.0 | ~201 | 186.9 (1.17x -> ~1.08x) |
+| same, without cofactorisation | 195.7 | ~178 | 181.8 (now slightly ahead) |
+
+The ~13.5 ms/q drop in the apply/resieve group is the trace-equivalent of
+the single-queued resieve cut. With the final build's pipelined wall −9.7%
+on the NFS job, finding 115's 1.22x per raw relation projects to ~1.10x. What remains is mostly
+cofactorisation (23.3 ms/q on our GPU, 5.1 on CADO's plus ~6 CPU threads).
+
+## Finding 117 — apply's threshold scan takes two cells per lane, and two whole-bitmap clears go: k_apply −7.6% at I16 pipelined (warp instructions −7.2% algebraic, −10.6% rational), pipelined wall NFS@Home I16 −3.7%, C194 −2.7%, c183 −2.8%, C143 ~−1% (noisy), relations byte-identical. Per-side acceptance counted for the side-0-first idea: at I16 side 0 accepts 10.5% of two-sided survivors and side 1 24%; at C143 it is the other way round
+
+**Date:** 2026-10-16. RTX 5070, WSL2, host load ~11 (six CPU benchmark
+workers, as in finding 116's clean runs), card free, client not running.
+Base: finding 116's fat `bench/bench` (`ffa2aaae`). New: a `GPU_ARCH=120`
+snapshot of this source. The fat `bench/bench` is rebuilt from this
+source: 6 archs, 0 warnings, `--verify-only`, `fbtest` and identity on four
+jobs (`fat-check.txt`). Evidence in
+[`../oracle/scan-clears-20261016/`](../oracle/scan-clears-20261016/).
+Both changes were in a six-item outside review (another model, relayed by
+Kyle), checked against the code before anything was built. Neither can
+change a survivor, by construction, and the gates below confirm it.
+
+### What changed (`change.diff`)
+
+1. **The 16-bit scan takes 64 positions per warp step.** Lane k takes
+   positions k and k + 32, so each of two ballots is one survbits word as it
+   stands, and lanes 0 and 1 store the pair.
+   - The cell's half-word is fixed per lane, so the shift is too.
+   - The row is computed once per step. That needs 64 aligned positions to
+     sit in one row, i.e. logI >= 6.
+   - The masks are warp-uniform, so every lane counts both and lane 0
+     commits. The store is predicated, not a lane-0/1 branch, which had cost
+     a BSSY/BSYNC pair per step.
+   - The probe and dump side effects (the harness only) sit behind one
+     flag tested before the loop.
+   - `apply_keep` is now `apply_keep_row` plus a wrapper, so the keep test
+     still has one definition. 8-bit cells keep the one-cell loop.
+2. **`apply_scan_stores<CELLBITS>(logI, log_region, nth)`** is the
+   store-path condition, read by the kernel to choose its path and by the
+   pipeline to skip its survbits clear. That is 512 MiB of writes per q at
+   I16/J32768 (4 slabs × 2 sides). The clear stays when the condition fails,
+   or when the regions do not cover the slab exactly. Its comment said it
+   stayed because a guard would restate the kernel's condition in a second
+   place; the guard now calls the kernel's own function.
+3. **No clear of the two-sided bitmap before `k_intersect_compact`.** The
+   kernel stores every word itself: 256 MiB per q at I16.
+
+One path moved: 16-bit cells at `--region 5`, and any logI < 6, now take the
+atomicOr fallback. Both are harness-only geometries, and both are covered
+below.
+
+### The loop (`scan-sass.txt`, the production I16 instance, sm_120)
+
+| | positions per step | warp instructions per 64 positions |
+|---|---:|---:|
+| base | 32 | ~76 (38 per step) |
+| packed, first version | 64 | ~51 |
+| final | 64 | **33** |
+
+The first version still paid the harness's probe and dump tests (~11 per
+step) and the lane-0/1 branch. All 11 `k_apply` instances stay at 40
+registers (38 for two 8-bit ones), with no stack and no spill (`gates.txt`).
+
+ncu, the 8 launches of one NFS@Home q (`prof-summary.txt`): warp
+instructions per launch, algebraic 5.560e9 -> 5.317e9 (first version) ->
+**5.162e9 (−7.2%)**; rational 3.717e9 -> 3.478e9 -> **3.321e9 (−10.6%)**.
+The final run's ncu durations were noisy (two base launches 20-30% slow), so
+the timings below are the measure.
+
+### Gates
+
+- **Survivor bitmaps** (`sbgate.sh`, `sbgate.txt`): the harness's
+  `--survbits`, base against new, **18 of 18 byte-identical**:
+  - c183 at I15, sides 1 and 0, with and without `--not-both-even`;
+  - region 6 (the smallest packed region) and regions 5 and 4 (fallback);
+  - 96 and 32 apply threads;
+  - 8-bit cells;
+  - I12 at region 12 and 6;
+  - logI 6 and 7 with regions spanning 4 rows (`--no-smallsieve`), and logI
+    5 (fallback).
+- Relations byte-identical to the reference files on the NFS job
+  (pipelined and single-queued), c183, C143 and C194 (`ident.txt`).
+- `--verify-only` 3 OK, `make check` 108 of 108, fillcheck 60 of 60.
+
+### Timing (`timing.sh`, `timing.txt`): three rounds, alternating which arm runs first
+
+| ms/q | base | new | change | per round | apply |
+|---|---:|---:|---:|---|---|
+| NFS@Home I16 pipelined | 208.6 | 200.9 | **−3.7%** | −2.5, −3.6, −5.0 | 85.6 -> 79.1 |
+| NFS@Home I16 single-queued | 224.1 | 216.3 | −3.5% | −3.9, −2.7, −3.7 | 77.3 -> 70.9 |
+| C194 pipelined | 227.0 | 221.0 | **−2.7%** | −2.9, −2.8, −2.2 | 85.4 -> 79.1 |
+| c183 pipelined | 59.8 | 58.1 | **−2.8%** | −2.9, −2.7, −2.8 | 19.15 -> 17.75 |
+| C143 pipelined | 7.66 | 7.45 | ~−1% | −2.1, −6.4, +0.5 | 2.62 -> 2.45 |
+
+- **C143's mean is pulled by one slow base run** (7.95 ms/q in round 2).
+  Without that round it is 7.51 -> 7.45, so call it ~−1%: apply −0.17
+  ms/q on a 7.5 ms q.
+- **At I16, apply gives 6.4 ms/q and the wall 7.7.** The ~1.3 ms gap is
+  about what 768 MiB of clears per q costs at this card's bandwidth.
+  Fill is unchanged (55.4 -> 55.2).
+- **The intersect timer rises under the q-pipeline only** (NFS 1.99 ->
+  2.11, c183 0.56 -> 0.68). Single-queued it does not: NFS 1.61 -> 1.61,
+  and c183 0.424 -> 0.416 over four runs (`c183-single.txt`). With the clear
+  gone, the kernel overlaps more of the other stream's work, so the change
+  is in attribution, not kernel time.
+
+### Per-side acceptance, for the side-0-first idea (`sidestats.diff`, `sidestats.txt`)
+
+The same review's largest idea: classify one side first, and run the other
+side's resieve, trial division and classify only on its accepted
+survivors. `sidestats.diff` is a test-only counter of each side's
+ACCEPT/SPLIT over a whole band. It is never landed; the build is the new
+source plus that diff.
+
+| band | two-sided | side 1 accepts | side 0 accepts | both |
+|---|---:|---:|---:|---:|
+| NFS@Home I16, 80 q | 8,838,899 | 24.07% | **10.50%** | 2.53% |
+| C194, 60 q | 14,300,807 | 23.20% | **9.78%** | 2.27% |
+| c183, 200 q | 16,198,754 | 23.04% | **10.31%** | 2.38% |
+| C143, 1,000 q | 10,658,737 | **13.52%** | 16.26% | 2.21% |
+
+So at I16 and I15, side 0 first would leave side 1 about a tenth of the
+survivors. At C143 the order would be reversed, so the choice has to be per
+job. The per-kernel split for one NFS q (`split-summary.txt`; ncu, locked
+clocks, single-queued; side 1 / side 0):
+
+| ms/q | side 1 | side 0 |
+|---|---:|---:|
+| `k_resieve_scatter` | 14.61 | 12.25 |
+| `k_td` | 4.56 | 4.27 |
+| `k_classify` | 0.71 | 0.51 |
+
+What that bounds:
+
+- **Side-0-first could save up to ~4.7 of side 1's 5.3 ms/q of TD and
+  classify** (locked clocks, less a compaction; about 2% of the wall), **but
+  not with today's `k_td`.** That figure scales with the survivor count, and
+  `k_td`'s cost at I16 does not. The job runs 4 slabs per q, so a slab has
+  ~27,600 two-sided survivors against a 288 x 256 = 73,728-thread grid:
+  `iters` is already 1, and every thread marches the whole small-prime table.
+  At ~2,900 survivors per slab each thread's march is as long, on 12 blocks
+  instead of 108. Finding 74 measured the same shape in the thread-per-candidate
+  record pass, a flat ~0.65 ms per launch from 577 to 5,342 candidates, and
+  finding 78b found cost not proportional to marches. The saving needs side
+  1's selected TD in `k_td_record_warp`'s warp-per-candidate shape (finding 77)
+  or STATUS item 18's lanes-per-item. *(Corrected 2026-10-17 after an external
+  review; the first version read the 90% fewer survivors as 90% less time.)*
+- **Side 1's resieve barely shrinks.** It walks every factor-base prime
+  whatever the survivor count. Since finding 116 the walk is most of it,
+  and only the summary probes would thin out.
+- **The bigger exact lever is side 0's resieve itself, 12.25 ms/q.** Under
+  the fill gate, side 0's bucket records are sparse and cover every
+  two-sided survivor. A scan of them for the records on survivors yields the
+  side-0 resieve's (survivor, prime) pairs, but only if the record can name
+  the prime. Today's 4 B record holds a slice, not a factor-base index
+  (the harness's layout-B purge notes the same gap). The records also have
+  a short life. Under `--q-pipeline` both sides fill one bucket array
+  (`bk0 = bk1`, `pipeline.cuh:2450`), and the next slab's sieve is issued
+  right after the intersection (`pipeline.cuh:3286`), before this slab's
+  TD. A scan has to read side 0's records before that issue point, on the
+  serial path, or copy the pairs into storage the next fill does not touch.
+- **Not measured:** the side-0-first restructure, the record scan. The
+  first measurement is side 1's TD at ~10% of the survivors in each shape,
+  before any restructure.
+
+### The rest of that review, for the record
+
+- **Fusing bitmap metadata (summary, group counts) into the intersection:**
+  the kernels it would merge cost ~0.6 ms per slab at locked clocks
+  (summary 0.31, group counts 0.11, scans 0.07, emit 0.12), so ~1-1.5 ms/q
+  is available at I16. Small, exact, not done.
+- **The duplicate survivor-count readback and the host small-prime tables:**
+  host-side, and the card idles ~2% at I16. They matter at C143 sizes, not
+  for production. Not done.
+
+### Review fixes (2026-10-17)
+
+A `/code-review` of the uncommitted source for findings 115-117 found no
+defect that changes a relation. Its 13 points were each checked against the
+code; all held, and all are fixed (`review.diff`).
+
+- **`pl_invmod` at 2^31 and up (finding 116's "not fixed").** The halving
+  adds in 64 bits. q = 3,982,922,849 now gives 662,933,767, so the transform
+  gate compares with `pl_transform_enc` at every modulus, not only below 2^31.
+- **The host runs the device's transform.** Four host sites now call
+  `pl_transform_fast`, which is exact by construction: the check admits a
+  root only when the computed power is D's inverse.
+  - The per-q small-sieve tables, in the pipeline and in the harness.
+  - `td_fill_small`.
+  - `verify_count_updates`. Its comment said it shared `pl_transform_enc`
+    with the device, which stopped being true in finding 116; it is the
+    same function again.
+
+  Host small-prime tables, ms/q: NFS@Home I16 1.86 -> 1.30, C194 1.92 ->
+  1.33, c183 1.02 -> 0.69, C143 0.28 -> 0.21 (`host-timers.txt`; host
+  timers, both arms under the same load). At I16 that work overlaps the
+  card.
+- **Two wrong comments in `plattice.cuh`.**
+  - The fast path's check passes *only* when D is invertible, not
+    *exactly* then. That is always true for a prime q; for a prime power,
+    q = 9 with D = 2 falls through.
+  - The accumulator is d^-1·2^64, not (d·2^-32)^-1·2^64.
+
+  Finding 116's text is corrected to match.
+- **The transform gate overstated itself.**
+  - Its count included random samples it skipped, and moduli above 2^31
+    where nothing was compared.
+  - Several random draws shared one expression, so the evaluation order
+    is unspecified: gcc, clang and MSVC could each test a different case
+    set.
+  - Source 2 skipped special-q 11 and every odd special-q root.
+
+  Now it makes **45,765,270 comparisons**, every one against
+  `pl_transform_enc`, with 43,487,736 answered by the fast path.
+  Finding 116's "19.0M" included skipped samples.
+- **The coarse filter (finding 116).**
+  - `k_build_coarse` was `k_build_summary_g` with wper = 2^cshift and is
+    now that call.
+  - The filter's word count has one definition (`pipe_rs_ncoarse`) for its
+    sizing, build and launch.
+  - An instance the occupancy API cannot make resident now runs the plain
+    resieve. Before, it got a grid of one block, which fails to launch.
+  - The build is skipped when no side's FK walk will read it.
+- **`PIPE_CELLBITS`.** One constant for the pipeline's `k_apply` instances,
+  their shared-memory size and the clear guard. Before, the guard's `<16>`
+  and the launched instance were separate literals.
+
+**Gates** (`review-gates.txt`, sm_120 snapshot):
+- 0 warnings; `--verify-only` 3 OK.
+- `--verify` on c183: all 32,768 regions match the CPU replay, 0 cells
+  differ.
+- `make check` 108 of 108, including the reworked gate above. Both real
+  factor bases are still exact (7,605,406 of 7,605,616 and 3,957,293 of
+  3,957,374 by the fast path).
+- fillcheck 60 of 60.
+- Survivor bitmaps 18 of 18 identical to finding 116's binary. The
+  harness's small-sieve tables changed, so this is a gate here too.
+- Relations byte-identical on the NFS job (pipelined and single-queued),
+  c183, C143 and C194.
+
+**Timing: no change measurable, as expected.** The first A/B against the
+finding-117 binary (`timing-review.txt`) ran while a GPU ECM stage 1
+time-sliced the card (walls ~1.9x, rounds disagreeing by up to 8%) and is
+discarded. It was rerun on 2026-10-18 on a free card against the committed
+build (`timing-retime.sh`, `timing-retime.txt`). The setup was the
+finding's own: three rounds, alternating order, host load ~10 from CPU ECM.
+Each row also records the run's exit status (all 0) and the card's
+utilization just before it (0-6%).
+
+| ms/q | pre-review | committed | change | per round |
+|---|---:|---:|---:|---|
+| NFS@Home I16 pipelined | 201.6 | 200.4 | −0.6% | −0.4, +0.1, −1.5 |
+| NFS@Home I16 single-queued | 215.7 | 216.2 | +0.2% | −1.3, +2.1, −0.0 |
+| C194 pipelined | 220.4 | 219.4 | −0.4% | −0.8, −1.3, +0.7 |
+| c183 pipelined | 58.6 | 58.6 | 0.0% | −2.0, +1.9, +0.1 |
+| C143 pipelined | 7.40 | 7.35 | −0.8% | −1.0, +0.0, −1.4 |
+
+All of this is noise. Four jobs change sign between rounds. C143's
+differences are under 0.1 ms, inside the 7.48-7.95 its base arm spread
+over in the finding's own timing. The change predicts no more:
+- The host tables save 0.56 ms/q at I16, ~0.3% of the wall, and mostly
+  overlap the GPU under the pipeline.
+- No hot-path kernel changed.
+- The one GPU change, the coarse build, sits inside the "survivor filter"
+  timer. That read the same single-queued: 1.150 and 1.158 -> 1.151 and
+  1.159 ms/q.
+
+The pre-review arm (NFS pipelined 201.6, C194 220.4) is also within 0.4%
+of the same source's walls in the finding's own timing (200.9 and 221.0,
+from its sm_120-only build). So the two sessions ran under comparable
+conditions.
+
+## Finding 118 — side 0's gated bucket records already hold every pair the side-0 resieve finds, survivor for survivor, and scanning them costs 11-15x less than the walk. They lack only the prime, and an index for it fits
+
+**Date:** 2026-10-18. RTX 5070, WSL2, card idle, client not running, CPU
+benchmark workers on the host. A measurement only: a test-only build
+(`recscan.diff` on `9b9f314`, `GPU_ARCH=120`), never landed. Evidence in
+[`../oracle/recscan-20261018/`](../oracle/recscan-20261018/).
+
+Finding 117 named side 0's resieve as the larger exact lever (12.25 ms/q at
+I16, locked clocks). Under the fill gate, side 0 writes a bucket record only
+near side-1 survivors, so its records should already contain the side-0
+resieve's (survivor, prime) pairs. But the 4 B record holds a 16-bit slice id
+and no factor-base index, and a slice is a run of equal log p cut every
+262,144 entries (`fb_build_slices`). So the prime cannot be recovered from
+the slice. This measures what a scan of the records would find, what it
+would cost, and whether an index would fit.
+
+**Method.** The test build adds three kernels:
+- After each side's apply, one totals that side's bucket cursors: records
+  written, the fullest region, and regions over `cap/2`.
+- In trial division, after both resieves, one scans side 0's records and
+  ranks those on two-sided survivors. A third compares each survivor's count
+  of them with the resieve's `pcnt[0]`.
+
+The scan only runs single-queued (`--no-q-pipeline`). There the buckets
+still hold side 0's records at TD. Under `--q-pipeline` the next slab's
+fill has reused them by then (`pipeline.cuh:3286`). The fill gate is on in
+both modes. The counts come out the same in both: the pipelined NFS@Home
+and C143 runs give identical cursor totals.
+
+| per slab | NFS@Home I16 | C194 | c183 | c183, q on side 0 | C143 |
+|---|---:|---:|---:|---:|---:|
+| special-q (slabs) | 20 (80) | 20 (80) | 50 (50) | 50 (50) | 300 (300) |
+| side-1 records | 202.2M | 197.6M | 210.1M | 210.1M | 27.7M |
+| side-0 records, gated | 7.37M | 10.68M | 15.59M | 1.63M | 0.60M |
+| of which on two-sided survivors | 1.0% | 1.4% | 1.3% | 5.7% | 3.8% |
+| fullest side-0 region, of cap | 2,235 / 10,900 (21%) | 3,626 / 10,658 (34%) | 3,833 / 11,315 (34%) | 644 (6%) | 986 / 6,087 (16%) |
+| side-0 regions over cap/2 | 0 | 0 | 0 | 0 | 0 |
+| side-0 resieve, ms | 2.49 | 2.57 | 4.07 | 3.85 | 0.61 |
+| record scan, ms | 0.185 | 0.227 | 0.281 | 0.117 | 0.041 |
+
+- **The records cover the resieve exactly.** Summed over each band, side 0's
+  records on two-sided survivors equal the resieve's pairs: 6,000,883 at
+  NFS@Home, 12,055,944 at C194, 10,426,402 at c183, 4,612,584 with the
+  special-q on side 0, and 6,739,950 at C143. Per survivor, 0 of 17.0M
+  survivors differ, and no survivor exceeds `PIPE_K`. It follows from the
+  code: the gate never drops a record at a side-1 survivor, `--sieve-skip`
+  only drops positions the intersection rejects, and fill and resieve walk
+  the same entries from the same cursors.
+- **The scan costs 11-15x less than the walk** (0.185 against 2.49 ms per
+  slab at NFS@Home), and 33x with the special-q on side 0. It reads 4 B per
+  side-0 record, which is 0.8-7.4% of side 1's records, and ranks the ~1-6% on survivors. The walk visits
+  every side-0 factor-base entry whatever the survivor count. A real scan
+  would also gather each hit's prime and append it. That costs one read
+  and one write per pair, ~75,000 per slab at NFS@Home.
+- **An index fits in half the bucket capacity.** The fullest side-0 region
+  uses 34% of `cap` (C194, c183), against 89% for side 1. That is the
+  margin the bucket array is sized for. An index array of `cap/2` per
+  region is 0.67 GB at NFS@Home I16, where 7.09 GB is free in steady state.
+- **The order of a survivor's primes reaches no output.** Both writers sort
+  each factor list (`pipeline.cuh:3450`, and the cofactorizer's
+  `cf_emit_sorted`). So primes appended in scan order instead of walk order
+  leave the candidate stream and the relations byte-identical.
+
+**The bucket lifetime decides where the scan runs.** Under `--q-pipeline`
+both sides fill one bucket array (`bk0 = bk1`). The next slab's sieve is
+issued right after the intersection, before this slab's TD. The scan
+therefore has to run between the intersection and the host wait before
+that issue point. It then has to copy its pairs out to storage the next
+fill does not touch. This puts ~0.2 ms per slab on the serial path, in
+exchange for ~2.5 ms of resieve per slab off the TD stream. The TD stream
+overlaps the next sieve, so the wall gain will be smaller than the
+resieve's time and has to be measured.
+
+**Not measured here:** the change itself, which would mean an index
+written by side 0's fill, the scan, and a pair scatter in place of side 0's
+walk, with the walk kept as the fallback. Implemented and measured in
+finding 119: pipelined wall NFS@Home I16 −4.0%, byte-identical.
+
+## Finding 119 — side 0's resieve now reads its pairs from its own gated bucket records instead of walking its factor base: pipelined wall NFS@Home I16 −4.0%, C194 −3.2%, c183 −2.8%, C143 −6.6%, every round the same sign, relations and the candidate stream byte-identical. A slab whose index or pair list runs out of room is walked as before
+
+**Date:** 2026-10-18. RTX 5070, WSL2, host load ~10 (six CPU benchmark
+workers), card free, client not running. Base: the committed `9b9f314` fat
+`bench/bench` (`9b691952`). New: a `GPU_ARCH=120` snapshot of this source
+(`a7879711`). The fat `bench/bench` is rebuilt from it, after the review below
+(`77f1abab`). It has 6 archs and 0 warnings, passes `--verify-only` and
+`fbtest`, and is 34 of 34 identical under the full `abcheck.sh`
+(`fat-check.txt`). Evidence in
+[`../oracle/rscan-20261018/`](../oracle/rscan-20261018/).
+
+Finding 118 showed that under the fill gate, side 0's bucket records on
+two-sided survivors are exactly the side-0 resieve's (survivor, prime)
+pairs, and that scanning them costs 11-15x less than the walk. The records
+lacked only the prime. This change, `--resieve-scan`, supplies it and
+replaces side 0's walk.
+
+### The change (`change.diff`)
+
+1. **Side 0's fill stores an index.** Each record's factor-base index goes
+   into a separate array, at the same region and slot (`fill_store_index`).
+   The array has `icap` slots per region, half the bucket capacity by
+   default. The fullest side-0 region measured 34% of it. `k_fill_atomic`
+   and `k_fill_rows` take this as a template flag, so side 1's fill and
+   every harness instance compile exactly as before. The records themselves
+   are unchanged, and so is apply.
+2. **The records are scanned before the buckets are reused.**
+   `k_record_scan` runs right after the intersection, before the host wait
+   that precedes the `--q-pipeline` issue point. It runs there because the
+   next slab's fill reuses the bucket array before this slab's TD. It copies
+   every side-0 record on a two-sided survivor out as (position, prime), into
+   a pair list it owns. Its two counters (pairs found, records without an
+   index slot) ride the same async copy and wait as the intersection's
+   count. No new host round trip is added.
+3. **TD appends the pairs instead of walking.** In TD, `k_pair_scatter`
+   does what `k_resieve_scatter` does with each pair: rank the position and
+   append the prime. Side 0's walk (row tier and FK) does not run, and side
+   1 is unchanged. Only the order of primes inside a survivor's list
+   differs. `k_td` divides in any order, and both writers sort each factor
+   list.
+4. **A slab falls back to today's walk, losing no yield, when:**
+   - any record found no index slot;
+   - the pair list was too small (the list then grows for the next slab);
+   - the index did not fit in VRAM at start-up (the scan is off for the band);
+   - a pair list could not grow (the scan turns off for the rest of the
+     band).
+
+   The band summary counts the slabs taken from records and the slabs
+   walked, by reason.
+5. **Options.** `--resieve-scan` defaults on wherever the fill gate is, and
+   is refused explicitly without the gate. `--resieve-scan-cap` and
+   `--resieve-scan-pairs` are test knobs for the index capacity and the
+   pair list's first size. The run log records what was granted. VRAM:
+   0.67 GB at NFS@Home I16, 0.65 at C194, 0.69 at c183, 0.09 at C143.
+
+### Gates (`gates.sh`, `gates.txt`)
+
+`bench/abcheck.sh` ran against the committed build, which compares
+candidates entering cofactorization as well as relations. Each arm kept
+NEW's outputs and printed which path side 0 took on how many slabs.
+
+| arm | cases | identical | side 0 |
+|---|---:|---:|---|
+| default | 34 | 34 | from records on every slab of every pipelined case |
+| `--resieve-scan-cap 1536`, I16 | 5 | 5 | the four slabs of a q split: NFS@Home 115 records / 45 walked, C194 37 / 43 |
+| `--resieve-scan-cap 3072`, c183 | 6 | 6 | 101 / 99, five-slab plan 131 / 19 |
+| `--resieve-scan-cap 768`, C143 | 4 | 4 | 736 / 264; the stop with a q in flight 821 / 294 |
+| `--resieve-scan-cap 1` | 15 | 15 | walked everywhere |
+| `--resieve-scan-pairs 1` | 15 | 15 | first slab walked, list grown, then records |
+| `--no-resieve-scan` | 16 | 16 | walked |
+| pair list too big to fit | 5 | 5 | "side 0 is walked, because it needs 30.49 GB more" |
+
+The caps for the mixed arms were found by trying them on each job.
+`c183.concurrent` is left out of the knob arms: the gate is off under
+`--fill-concurrent`, so the scan is off too and the knobs are refused, as
+they should be. `gates-first.txt` is the first run, where that refusal
+showed up as four failures and a cap of 256 turned out to walk every slab.
+
+The five refusals exit nonzero with a message. `make check` passes. Its two
+FAIL lines are the controller gate's negative control, which must fail.
+`fillcheck.sh` is byte-identical on every arm.
+
+### Timing (`timing.sh`, `timing.txt`)
+
+Three rounds, alternating order, card free (0% busy before every run), all
+30 runs exit 0.
+
+| ms/q | base | new | change | per round |
+|---|---:|---:|---:|---|
+| NFS@Home I16 pipelined | 199.1 | 191.2 | **−4.0%** | −4.6, −3.7, −3.6 |
+| NFS@Home I16 single-queued | 213.2 | 204.2 | −4.2% | −4.2, −4.2, −4.2 |
+| C194 pipelined | 217.4 | 210.4 | **−3.2%** | −3.0, −3.3, −3.4 |
+| c183 pipelined | 57.1 | 55.5 | **−2.8%** | −3.0, −2.5, −3.0 |
+| C143 pipelined | 7.16 | 6.69 | **−6.6%** | −6.6, −7.0, −6.2 |
+
+Single-queued, the stage timers account for the wall at NFS@Home:
+
+| ms/q | base | new |
+|---|---:|---:|
+| resieve, both sides | 20.71 | 10.82 |
+| side-0 record scan | — | 0.82 |
+| fill | 51.81 | 52.43 |
+
+Together these predict −8.5 ms/q, against −9.0 measured. The fill's +0.6
+ms/q is the index stores: 4 B per side-0 record, ~118 MB per q, the same
+in all three rounds. Pipelined, the resieve timer falls 25.5 → 14.5 ms/q at
+NFS@Home, 24.7 → 13.4 at C194, 12.3 → 7.9 at c183 and 1.81 → 1.07 at C143.
+The scan costs 0.88, 1.18, 0.47 and 0.065 ms/q on the serial path. Apply
+falls 78.4 → 76.3 at NFS@Home pipelined because TD shares the card less.
+The intersect timer rises slightly pipelined (2.31 → 2.38, C143 0.083 →
+0.096) and not single-queued (1.555 → 1.565). That is attribution: the next
+sieve now overlaps it more often.
+
+C143 gains the most because the resieve is a larger share of its wall:
+1.81 of 7.16 ms/q, against 25.5 of 199 at NFS@Home. At I13 each walk
+visits the whole factor base for a slab of only 2^26 positions.
+
+### Review (2026-10-18)
+
+An outside review (another model, relayed by Kyle) found no relation-loss
+bug and three defects. All three held, and all are fixed.
+
+- **`gates.sh` exited 0 after failures.** It counted them and then ended on
+  an `echo`. This is the same defect the previous review found in
+  finding 117's scripts, repeated. `recscan/run.sh` (finding 118) had it
+  too. All three scripts now end on an exit-status test.
+- **`fat-check.sh` enforced only `abcheck.sh`.** `--verify-only`, `fbtest`,
+  the arch count and warnings now each count toward its exit status. Both
+  fixed scripts exit 1 against failing stubs (4 failures counted in
+  `fat-check.sh`, 15 in `gates.sh`). The recorded runs passed every check.
+  Their outputs are unchanged; only the exit lines are new.
+- **A pair list that could not grow kept the index.** The scan turned off
+  for the band but held its 0.67 GB index (at I16) until the band ended,
+  memory that TD buffers growing later could need. That branch now frees
+  the index and the counters as well. Nothing still reads them: the slab's
+  fill is joined, and the next one is issued afterwards, without an index.
+
+The branch had never run, since no real job reaches it.
+`PIPE_RS_TEST_GROW_FAIL`, a `DEFS` test hook after `PIPE_CAP_PCT`'s
+pattern, makes every growth fail. `growfail.sh` (`growfail.txt`) runs that
+build with `--resieve-scan-pairs 1`. A `DEFS` build refuses `--relations`,
+because its relations would pass for production. So both binaries write
+only the candidate stream, which is what the branch could change.
+
+The cases are NFS@Home I16, C194, c183, c183 in five slabs, and C143. On
+all of them:
+- the candidate stream is byte-identical to the committed build's;
+- the warning prints ("growing the pair list to 168781 failed (out of
+  memory)");
+- the band summary reads "0 slab(s) ... 1 pair list grown, then off".
 
 ### What is left
 
-The largest remaining ECM inefficiency is lanes idling inside a round. A
-scheduler that runs one curve per launch and compacts in between could recover
-some of it. It would have to carry `mz_split`'s factor stack between launches,
-because changing the curves or the rounds changes the relations (above). Not
-attempted.
+Side 1's walk is now the resieve: 10.8 ms/q single-queued at NFS@Home. Its
+records are not gated, since side 1 is filled first. A scan would read all
+~200M records per slab (809 MB) to find the ~1% on survivors, so the same
+trick does not carry over.
 
-## Finding 116 — a special-q whose lattice holds a tiny (a,b) killed a whole band: q = 21387733 = F(−3,1) on the 13^249+11^249 C155 sieved to zero two-sided survivors and tripped the whole-q invariant. Degenerate q-lattices (I·|u|² ≤ q) are now passed over on a zero instead of failing; everything else still fails
+<a id="finding-120"></a>
+## Finding 120 — re-traced after findings 116-119: card idle is 10.1% at C143 and 2.0% at I16 (host load ~10), and two thirds of C143's is host work at the q boundary, not TD's own waits. Two small waits removed: TD no longer waits for its record pass before `k_cof_enqueue` is queued, and the next sieve is issued before the intersection's wait. The two gaps they act on fell 68 µs/q at C143 pipelined (1.0% of its wall) and ~0.2 ms/q at I16 (0.1%); whole-trace idle read 10.1% -> 7.5% and 2.0% -> 1.7%, but most of that moved in gaps the change does not touch. Wall inside today's ±2-4% noise; relations and the candidate stream byte-identical
+
+**Date:** 2026-10-20. RTX 5070, WSL2, card free, client not running, host
+load 9.4-11.6 throughout (CPU ECM: one P-1 and eight stage-2 processes).
+Base: the committed `2128138` fat `bench/bench` (`77f1abab`, saved as
+`work/abcheck/bench.2128138`). New: a `GPU_ARCH=120` snapshot of this source
+(`ee5063ad`); the traces and timing below are of it. The fat `bench/bench`
+was rebuilt from it (`eab7283c`, 6 archs, 0 warnings): `--verify-only` and
+`fbtest` pass and the full `abcheck.sh` is 34 of 34 identical
+(`fat-check.txt`; run while msieve poly selection shared the card, which
+identity checks do not mind). After the review fixes ("After review"
+below) it was rebuilt again: `8a6d543a`, 6 archs, 0 warnings,
+`--verify-only` and `fbtest` pass, `abcheck.sh` 36 of 36 identical
+(`fat-check2.sh`, `fat-check2.txt`). Evidence in
+[`../oracle/tdwait-20261020/`](../oracle/tdwait-20261020/), the traces'
+text outputs under `nsys/`.
+
+The question was whether TD in asynchronous phases (finding 114's "what is
+left", finding 115's lead 4) is still worth building after findings
+116-119 made the kernels ~15-20% faster, and what it would cost in memory.
+
+### Memory: async TD needs no doubling
+
+Everything from the intersection to `k_cof_enqueue` runs in order on the
+legacy stream, so slab q+1's TD cannot start before slab q's finishes,
+whatever the host does. Async TD only removes host waits. TD's buffers stay
+single: the survivor-sized set is ~264 B per survivor (~11 MB at I16's
+~27,600 survivors per slab with the 1.5x headroom `pipe_td_grow` keeps), the
+candidate set ~640 B per candidate on the device and the same pinned. The
+small-prime table is 32 B per entry (`tdsmall_t`). A second `d_two` (64 MiB
+at I16's 2^29-position slabs, 8 MiB at C143) would only be needed to queue
+q+1's intersection before q's TD flags are read. For contrast, a 3-deep
+queue needs a third transform set: 0.82 GB at I16. The cost of async TD is
+correctness work, not memory: the survivor count, the TD flags (a truncated
+list must still keep its slab out of the queue) and the queue-full decision
+are host decisions made mid-TD today.
+
+### Where the card idles now (`nsys/trace.sh`, `nsys/*.gaps.txt`)
+
+The arms of findings 113 and 115 on `2128138`, cuda-sieve only: C143 I13 800
+q from 2200000, NFS@Home I16 80 q from 297000000, each pipelined and
+single-queued. Middle 80% of kernel launches, as before.
+
+| | C143 pipelined | C143 single | I16 pipelined | I16 single |
+|---|---:|---:|---:|---:|
+| wall in window, ms/q | 7.0 | 8.6 | 183.9 | 200.3 |
+| card idle | **10.1%** (0.71 ms/q) | 17.6% | **2.0%** (3.7 ms/q) | 3.0% |
+
+I16 is unchanged from finding 115 (2.1%). Its idle time fell with the
+kernels (~4.5 -> 3.7 ms/q), so the share did not rise. Finding 114's 6.5%
+at C143 was a quiet host; this is the load the box usually carries, so the
+two are not comparable. Finding 113's loaded figure, at the build before
+finding 114, was 1.32 ms/q.
+
+C143's pipelined 10.1%, by gap (each charged to the last kernel to finish
+and the next to start):
+
+| gap | share of wall | what it is |
+|---|---:|---|
+| `k_cof_enqueue -> k_transform`, `k_apply -> k_transform`, `k_transform -> k_transform`, `k_transform -> k_intersect_compact` | **6.6%** | the q boundary, below |
+| `k_record_scan -> k_fill_rows` | 1.2% | the next sieve issued only after the intersection's wait |
+| `k_td_record_warp -> k_cand_stats` | 0.7% | TD's wait for its record pass, then a launch |
+| the rest | ~1.6% | small gaps, two TD readbacks the other stream mostly covers |
+
+**The q boundary.** In 308 of 641 q (48%) the next q's sieve finishes
+before this q's TD. TD's kernels sum to ~1.6 ms/q, but its span from the
+intersection to the end of `k_cof_enqueue` is 5.8 ms (median): its small
+kernels wait for SMs behind the next q's fill and apply. When TD loses
+that race the card idles through host work (`gapdetail.py`, a ~500 µs
+sample): ~75 µs of end-of-q bookkeeping, ~110 µs building the next q's
+small-prime TD tables (`pipe_td_prepare_q` at the loop top) and ~230 µs
+preparing the q after that before its transform launches. 63% of the gap
+is outside any CUDA call. This is mostly not TD's internal waits, so full
+async TD is not the cheapest lever for it (see "What leads now").
+
+At I16 the largest gaps are 0.5% (end of q -> the next transform, 978 µs,
+83% outside CUDA calls) and 0.4% (around queue flushes).
+
+### The change (`change.diff`: `pipeline.cuh`, plus one launch check in `cofac.cuh`)
+
+1. **TD's record wait is paid after `k_cof_enqueue` is queued.** Under
+   inline cofactorisation nothing on the host reads the candidates, so
+   `pipe_td_perq` queues `k_cand_stats` behind the record pass and returns
+   with the wait owed (`rec_pending`). The caller queues `k_cof_enqueue`,
+   then pays it (`pipe_td_record_join`) before its stream sync; the card
+   has the next kernels queued through both waits. The wait and
+   `tm.record` are charged to trial division as before, not to the
+   cofactor bracket they now sit in. It is also paid before a queue flush,
+   so the flush is not charged with it. The error exits between TD and the
+   enqueue leave it owed; they end the band, and `pipe_td_free`'s
+   `cudaFree` waits the record pass out. `pipe_td_perq` pays a wait still
+   owed at entry, which no current path leaves. With `--candidates` or
+   without `--cofactor` it is paid inside TD as before. `cof_enqueue` now
+   checks its own launch (`cofac.cuh`), so a launch error there is not
+   reported as the record pass's.
+2. **The `--q-pipeline` issue point moved ahead of the intersection's
+   wait.** The next slab or q is issued right after the intersection, the
+   record scan and their counter copies are queued, not after the host has
+   waited for them. The next sieve overwrites what those read (both
+   survbits, the bucket array, its cursors and side 0's index, the index's
+   overflow word `d_rsc[1]`), so `st_sv` first waits on a new event,
+   `eisect`, recorded on the legacy stream after all of it, and only when
+   something is issued. The issue reads nothing that wait returns: the
+   joins and any bucket-overflow skip come before it, and TD reads none of
+   it. One decision after the wait does change what the issued sieve may
+   touch. The next fill is configured with side 0's index while the scan
+   is on, and a pair list that then fails to grow turns the scan off, so
+   that branch frees the index and `d_rsc` only after draining `st_sv`.
+   Growth itself may stall on `cudaFree` while the next sieve runs; it
+   happens on a band's first slab, if at all (1M pairs to start, 75K-210K
+   measured, never in any run here). A fault in the intersection or the
+   record scan can now surface in the issue's calls instead of the wait;
+   the issue then drains the legacy stream and says either may be the
+   source, as `views_and_prep` does for the next q's preparation.
+
+### Gates (`gates.sh`, `gates.txt`, `gates2.sh`, `gates2.txt`)
+
+| gate | result |
+|---|---|
+| `abcheck.sh`, default, every case | **34 of 34 identical**, survivor bitmaps, the candidate stream, relations, the stop with a q in flight |
+| `--resieve-scan-pairs 1` (grows with the next sieve in flight) | 15 of 15 |
+| `--resieve-scan-cap 1` (every slab walks) | 15 of 15 |
+| `--no-resieve-scan` | 16 of 16 |
+| `growfail.sh` (`-DPIPE_RS_TEST_GROW_FAIL=1`: growth fails, index freed after the drain) | 5 of 5 identical, warning printed, "1 pair list grown, then off" |
+| tdskip, `PIPE_K=8`, c183 in five slabs: single-queued against pipelined | identical, 6,875 relations, 11 slabs skipped, 600 slabs and 149 q issued ahead |
+| `make check` (snapshot) | 108 PASS, 0 FAIL |
+| `fillcheck.sh` (snapshot) | every arm byte-identical |
+
+`gates.txt` ran growfail and tdskip before their test builds existed, and
+counted both as failures (exit 127). `gates2.sh` reran them once the
+binaries were built. Base outputs for abcheck are now cached under
+`work/abcheck/cache/77f1abab...`.
+
+**After review** (`build2.sh`, `gates3.sh`, `gates3.txt`). A code review
+found no output-changing fault. Its fixes went in: two GPU-error reports
+that would name the wrong step, `eisect` recorded only when something is
+issued, a record-wait call that could never do anything removed, and the
+comments and this finding's attribution corrected. It also found that the
+deferral's single-queued arm was never compared against BASE (tdskip
+compares two arms of the new binary). `abcheck.sh` now has `c143.single`
+and `nfs.single` under `--cofactor`. All three test builds were rebuilt
+(`184d85c7`, growfail `b914d4f9`, pk8 `038e863f`, 0 warnings) and every
+gate rerun: `abcheck.sh` **36 of 36** identical, the knob arms 17, 17 and
+18 of the same, `growfail.sh` 5 of 5, tdskip identical (6,875), `make check`
+108/108, fillcheck identical. The new error paths are compiled, not
+exercised: no gate injects a fault there.
+
+### After (`nsys/trace-new.sh`, `nsys/new-*`)
+
+The same four arms on the snapshot, same host load:
+
+| card idle | before | after |
+|---|---:|---:|
+| C143 pipelined | 10.1% | **7.5%** |
+| C143 single-queued | 17.6% | 16.3% |
+| I16 pipelined | 2.0% | 1.7% |
+| I16 single-queued | 3.0% | 2.6% |
+
+Most of that is not the change. Summed over every gap, not only the
+twelve largest `gaps.py` lists (`nsys/gapsplit.py`, `nsys/gapsplit.txt`):
+
+| µs/q | idle fell | the two gaps the change acts on | of wall | the rest |
+|---|---:|---:|---:|---:|
+| C143 pipelined | 218 | **68** | 1.0% | 150 |
+| C143 single-queued | 174 | 43 | 0.5% | 130 |
+| I16 pipelined | 604 | 222 | 0.12% | 383 |
+| I16 single-queued | 818 | 263 | 0.13% | 554 |
+
+The rest moved in gaps the change does not act on, at C143 pipelined
+`k_transform -> k_intersect_compact` (22.8 -> 6.0 ms over the window) and
+`k_cof_enqueue -> k_transform` (182 -> 162 ms) above all. The single-queued
+arms have no issue point to move and show a similar unexplained share, so it
+reads as variation between the two traces rather than a side effect; a
+repeat trace of one binary would be needed to say more.
+
+- `k_td_record_warp -> k_cand_stats` fell to 0.1% or less in every arm; at
+  C143 pipelined 93 -> 9 µs per gap, the launch alone.
+- `k_record_scan -> k_fill_rows` at C143 fell from 131 µs per gap to 94
+  (1.2% -> 0.9%). What is left is launch overhead: at C143 the intersection
+  and the scan take ~150 µs on the card, about as long as the host's run of
+  5-15 µs API calls from the intersection to the first fill launch. Where
+  the host wins, the fill now waits on the card, ~1.1 ms between its launch
+  and its start (median).
+- The q-boundary gap (`k_cof_enqueue -> k_transform`) is untouched, as
+  expected: 4.1% -> 3.8%.
+
+### Timing (`timing.sh`, `timing.txt`)
+
+Three rounds, alternating order, all 36 runs exit 0.
+
+| ms/q | base | new | change | per round |
+|---|---:|---:|---:|---|
+| C143 pipelined | 6.79 | 6.65 | **−2.0%** | −5.3, −0.4, 0.0 |
+| C143 single-queued | 8.48 | 8.37 | −1.3% | −3.6, −1.1, +1.0 |
+| C194 pipelined | 214.57 | 210.70 | −1.8% | −1.4, −3.5, −0.4 |
+| c183 pipelined | 56.49 | 56.25 | −0.4% | +0.5, 0.0, −1.8 |
+| NFS@Home I16 pipelined | 191.03 | 192.64 | +0.8% | +4.5, +0.2, −2.1 |
+| NFS@Home I16 single-queued | 205.52 | 205.02 | −0.2% | +1.0, +1.0, −2.7 |
+
+**This day's wall noise is larger than the effect.** The final flush after
+the band, the same queue of candidates in every NFS@Home single-queued run
+and code this change does not touch, ran 14.93-16.15 ms/q (±4%). The card
+sat 1-10% busy before some runs. The two gaps the change acts on are the
+better instrument for an effect this size: 1.0% of C143's pipelined wall,
+0.5% single-queued, 0.1% at I16. C143's −2.0% mean is twice what they
+explain, inside the noise. The first two rounds of NFS@Home single-queued
+read +1.0% each and the third −2.7%, so there is no sign of a cost.
+
+### What leads now
+
+1. **The q boundary at small jobs (6.6% of C143's wall, in 48% of q).**
+   None of these needs async TD's risky parts or more than a few hundred KB:
+   - Build the next q's small-prime TD tables during the sieve-join wait,
+     into a second `d_sm`/`h_sm` (~110 µs of the gap).
+   - Prepare the q after next during this q's TD wait, holding its
+     transform on `st_sv` behind an event until this q's resieve finishes,
+     the only TD step that reads the transform set (~230 µs). At one slab
+     per q (C143) this needs no extra device memory, but two q pulled ahead
+     touches the stop and checkpoint logic. With several slabs it does not
+     hold as written: q+2's transform would write the walk cursors while
+     all three sets are in use (q's last-slab TD, q+1's slab-0 TD, q+1's
+     fill output), and its uploads would land in pside's single-buffered
+     per-q tables ahead of q+1's later slabs' applies. That needs a fourth
+     cursor set and double-buffered per-q state; multi-slab bands idle
+     least at the boundary (I16: 0.5%), so limiting it to one slab costs
+     little.
+   - Issue the next GPU work before the end-of-q bookkeeping (finding 113's
+     lead 3, never done; ~75 µs).
+2. **Async TD proper.** Worth it only if (1) falls short: at I16 its
+   ceiling is the 1.7% left.
+3. The issue point's remaining launch overhead (0.9% at C143) would need
+   fewer API calls, or a CUDA graph, for the issue.
+
+<a id="finding-121"></a>
+## Finding 121 — the q boundary at small jobs: when a q's sieve has already finished by the time the host reaches it, the next q is now prepared during that q's trial division (`--q-prep auto`, the default), and each q's small-prime TD tables are built when it is prepared. On a c135 workunit cado-gpu also sieved, −4.5% at host load ~10 and −12% at ~15; C143 −0.8%, I16/C194/c183 −0.5 to −0.9%; relations byte-identical. cado-gpu is still 1.38x ours in raw relations per second on that workunit, and 1.87x per special-q
+
+**Date:** 2026-10-20. RTX 5070, WSL2, client not running. Host load ~10.5
+for the main timing and ~15 for the second set (CPU ECM: ten processes at
+nice 0, four at 19, on 16 logical CPUs). Timing base: the finding-120
+snapshot (`work/tdwait/exp`, the tree before this change, sm_120). New: the
+sm_120 snapshot of this source (`ee51a949`). Identity base: the committed
+`2128138` fat build (`77f1abab`, outputs cached). The fat `bench/bench` is
+rebuilt from this source (`5e975e96`, 6 archs, 0 warnings): `--verify-only`
+and `fbtest` pass and `abcheck.sh` is 36 of 36 identical (`fat-check.txt`).
+The previous one (`8a6d543a`) is kept as `work/qprep/bench.8a6d543a`.
+Evidence in
+[`../oracle/qprep-20261020/`](../oracle/qprep-20261020/).
+
+Finding 120's lead 1. In 48% of C143's q the next q's sieve finished before
+this q's TD, and the card then idled ~0.5 ms through host work at the
+boundary (finding 120's sample gap): ~50 µs of end-of-q and loop-top work,
+~120 µs building this q's small-prime TD tables (`td_fill_small`, both
+sides), ~160 µs of host work preparing the q after it, and ~60 µs of
+uploads before that q's transform launched.
+
+### The change (`change.diff`: `pipeline.cuh`, `bench.h`, `bench_main.cu`)
+
+1. **TD tables built ahead.** `pipe_td_t` gets a second small-prime table
+   set (pinned and device, `nsmcap` × 32 B per side). `prepare_next_q`
+   builds the next q's tables into it (`pipe_td_prepare_next`) and uploads
+   them on the sieve stream, behind that q's transforms and ahead of its
+   fill, with an event (`ev_sm`) the next build into the same pinned staging
+   waits on. At the loop top a q that was issued ahead swaps them in
+   (`pipe_td_take_next`): its sieve was queued behind their upload, so its
+   join orders them before its TD. A q prepared and not issued builds its
+   own, as before.
+2. **`--q-prep join|auto|td`.** At `views_and_prep`, under `auto`, if this
+   slab's sieve has already finished (`cudaEventQuery` on side 0's `ev[5]`,
+   the last of it on its stream), the next q is not prepared there: there
+   is no wait to hide the work in. `pipe_td_perq` takes a callback it runs
+   once phase 2 is queued, before waiting for it, and the deferred
+   preparation runs there (`td_busy_wait`). It prepares, builds the tables,
+   and issues the next q as the issue point would have. The intersection
+   and record scan have already been waited for, so nothing the next sieve
+   overwrites is still read (no `eisect`), and TD reads none of it. A slab
+   with no survivors returns before phase 2 and pays it after. Its time
+   comes out of TD's wall. `join` is the old placement, `td` defers always.
+   The band summary adds `prepared during trial division N of those q`, on
+   its own line because `fillcheck.sh` parses the `issued ahead` line to
+   its end.
+
+Not done: preparing two q ahead (finding 120's lead 1b, which would need
+per-q double buffering) and moving the end-of-q bookkeeping.
+
+### Gates (`gates.sh`, `gates.txt`, `gates2.sh`, `gates2.txt`)
+
+| gate | result |
+|---|---|
+| `abcheck.sh`, default (`auto`), every case | **36 of 36 identical** |
+| `abcheck.sh` `--q-prep td` / `join` (cand, cof, stop; the cases that turn the pipeline off left out) | 13 of 13, 13 of 13 |
+| `--q-prep td` with `--resieve-scan-pairs 1` / `--resieve-scan-cap 1` | 13 of 13, 13 of 13 |
+| `growfail.sh` (the pair list cannot grow) | 5 of 5 |
+| tdskip, `PIPE_K=8`, c183 in five slabs: single-queued against `auto` and `td` | identical (6,875) under both, 11 slabs skipped, 149 q prepared during TD |
+| `make check` (snapshot) | 108 PASS, 0 FAIL |
+| `fillcheck.sh` | every arm byte-identical |
+| `degradecheck.sh` on the `PIPE_K=8` build, `auto` and `td` | 16 PASS each, no SKIP |
+| `skipcheck.sh` on a `BN_LIMBS=4` build (`f36cd9ff`), `auto` and `td` | 21 PASS each, no SKIP |
+
+`gates.sh` also ran `skipcheck.sh` and `degradecheck.sh` on the default
+build. There both print SKIP (each needs a deliberately narrow build) and
+exit 0, and `gates.sh` counted that as a pass. `gates2.sh` runs them on the
+builds they need and fails on any SKIP line.
+
+### Timing (`timing.sh`, `timing.txt`; `c135/h2h.sh`, `c135/h2h4.txt`; `load15.txt`)
+
+Medians, per q, COMPLETE (C143) or pipelined wall (the large jobs):
+
+| | base | `join` | **`auto`** | `td` |
+|---|---:|---:|---:|---:|
+| c135 workunit, load ~10.5 (4 rounds) | 4.03 ms | 4.01 | **3.85 (−4.5%)** | 4.20 (+4%) |
+| c135 workunit, load ~15 (3 rounds) | 4.65 | 4.27 | **4.10 (−12%)** | — |
+| C143 I13, load ~10.5 (5 rounds) | 6.14 | 6.15 | **6.09 (−0.8%)** | 6.45 (+5%) |
+| C143 I13, load ~15 (3 rounds) | 6.69 | 7.01 | **6.62 (−1%)** | — |
+| c183 (3 rounds) | 52.24 | — | 51.78 (−0.9%) | 51.96 |
+| C194 (3 rounds) | 196.55 | — | 195.64 (−0.5%) | 195.85 |
+| NFS@Home I16 (3 rounds) | 179.91 | — | 178.35 (−0.9%) | 178.83 |
+
+`auto` deferred 31% of C143's q at load ~10.5 and ~38% at ~15, and ~47% of
+the c135 workunit's at ~15: a slower host reaches the join later, finds the
+sieve done more often, and gains more. Deferring every time (`td`) loses at
+small sizes: the next q's sieve is then issued mid-TD, so TD's first phase
+and its host round trips lose the sieve that covered them. `join` (the
+tables alone) is within noise of base. Every run's relations were identical
+to base. Single rounds swing by up to 15% on this box (C143 `join` 6.57-7.73
+at load 15), so the small-job medians are the claim, not single rounds.
+
+The `nsys` traces (`trace.sh`) were taken at load 14-15 and ran 10-40%
+slower than the same arms untraced, `auto` more so. They are kept but not
+used; a trace at a quiet host would be needed to see the remaining
+boundary idle.
+
+### c135 against cado-gpu, on one of its own workunits
+
+Kyle's cado-gpu c135 run (`/home/kylea/cado-gpu/c136-934760359018`):
+I=13 (glas sieves J=4096 for most special-q, a little less for some),
+lim 9M/12M, lpb 29/30, mfb 55/58, lambdas
+1.89/1.94, side-1 special-q. Sieving took 14:41:12 to 15:08:52 (1660 s) for
+q 1.5M-12.9M: 114 workunits of 100K q, 55,019,981 raw relations, 37,138,676
+unique (67.5%). Per workunit (`c135/cado-wu.txt`, from `c135.log`): 12.6-17.5 s,
+2.23 ms per special-q over the run.
+
+Ours on the same parameters (`work/c135/c135.job`, `--logI 13 --J 4096`),
+over CADO's workunit 7,000,000-7,100,000:
+
+| | cado-gpu | cuda-sieve (`auto`) | ratio |
+|---|---:|---:|---:|
+| special-q | 6,456 | 6,456 | |
+| raw relations | 462,878 | 603,136 | 1.30x ours |
+| wall, whole workunit | 13.99 s (0.69 startup) | 25.1 s | 1.79x CADO |
+| per special-q | 2.06 ms (startup out) | 3.85 ms | 1.87x |
+| raw relations per second | 33.1K | 24.0K | **1.38x CADO** |
+
+We find 30% more relations per special-q, consistent with CADO's `p < 96`
+skip (finding 115: with it off CADO matches our yield). Whether that surplus
+survives duplicate removal at the same rate is not measured; the unique
+count needs a filter on our output.
+
+Where our 3.85 ms goes (band report, stages overlap): the sieve 2.75 ms
+(fill 1.35, apply 1.20, transform 0.20), TD's kernels 2.0 ms (resieve 0.45,
+trial division 0.54, classify 0.36, record 0.28), cofactorisation flushes
+0.55 ms. The sieve alone exceeds CADO's whole 2.06 ms per special-q.
+
+### What leads now, for small jobs
+
+1. **Fill and apply at I13**: 2.55 ms per c135 special-q, where CADO's
+   whole siever spends 2.06. Profile it at c135 (`ncu`) before guessing:
+   the fill tier and apply were tuned at I15-I16.
+2. **TD's small kernels at I13**: classify (0.36 ms) and record (0.28 ms)
+   are large next to trial division itself (0.54).
+3. Finding 120's lead 1b (two q ahead) and the end-of-q bookkeeping, for
+   what idle is left; a quiet-host trace first, to size it.
+4. The unique-relation comparison: filter our c135 workunit output with
+   CADO's own duplicate removal against its 67.5%.
+
+<a id="finding-122"></a>
+## Finding 122 — c135 profiled against cado-gpu on a quiet host: the two sievers' kernels cost about the same in isolation (3.7 against 3.6 ms per special-q), and cado-gpu's 2x comes from running several special-q's kernels at once (summed/busy 2.5x, the card never idle) where ours run one at a time (1.19x, idle 17%). Our fill is latency-bound at 9-11% SM and runs mostly alone; our apply is SM-bound at 90%, half of it the small sieve's tiniest primes
+
+**Date:** 2026-10-20, evening. RTX 5070, WSL2, host quiet (load 1-6; the
+ECM jobs had finished), client not running. Ours: `bench/bench` at finding
+121 (`5e975e96`, `--q-prep auto`). cado-gpu: `las-glas` from
+`~/code/cado-nfs-public/gpu-siever/scripts` beside `glas-gpu`, with the
+command its client ran (`client/localhost.work/localhost.log`: `-I 13`,
+lim 9M/12M, lpb 29/30, mfb 55/58, lambdas 1.89/1.94, ncurves 12/14,
+`-t 16`), on the run's poly and roots. Evidence in
+[`../oracle/prof-c135-20261020/`](../oracle/prof-c135-20261020/).
+
+### Head to head, quiet (`h2h-quiet.sh`, `h2h-quiet.txt`)
+
+CADO's workunit 7,000,000-7,100,000, three rounds each, alternating:
+
+| | cado-gpu | cuda-sieve |
+|---|---:|---:|
+| wall (median) | 12.47 s | 24.63 s |
+| relations | 462,878 | 603,136 |
+| relations per second | 37.1K | 24.5K |
+| per special-q | 1.90 ms (12.24 s elapsed, its own count) | 3.80 ms |
+| host CPU | ~850% | one core |
+| board power | 196-206 W | 166-169 W |
+
+On a quiet host cado-gpu is 1.51x ours, not finding 121's 1.38x: its run
+of this workunit took 13.99 s with ECM on the host, and it leans on ~8.5
+cores for host cofactorisation. Relations identical across our three runs;
+CADO's three gave the same relation set.
+
+### Timelines (`trace.sh`; `*.kernsum.txt`, `*.analyze.txt`, `*.gaps.txt`)
+
+q in [7,000,000, 7,020,000), middle 80% of launches:
+
+| | cuda-sieve | cado-gpu |
+|---|---:|---:|
+| wall in window | 3.8 ms/q | 1.8 ms/q |
+| summed kernel time | 3.8 ms/q | 4.5 ms/q |
+| card busy | 83.4% | 100.0% |
+| summed / busy | 1.19x | 2.51x |
+| time with 0 / 1 / 2 / 3+ kernels running | 16.6 / 67.9 / 15.5 / 0.0% | 0 / 31.7 / 25.6 / 42.6% |
+| fill overlapped with other kernels | 32% (`k_fill_atomic`) | 95% (`fill_ahead_kernel`) |
+| apply / region overlapped | 8% | 52% |
+
+CADO's summed kernel time is the larger. Its kernels stretch when they
+share the card, so that sum overstates their cost; the isolated profile
+below is the fair one. Our 16.6% idle is host latency between TD's kernel
+chains, in 0.1-1 ms gaps (`k_scan_pass3 -> k_emit_ranked` 2.1%,
+`k_transform -> k_fill_rows` 1.7%, `k_record_scan -> k_group_counts` 1.6%,
+...).
+
+### Isolated (`ncu.sh`, `ours-ncu.sum.txt`, `cado-ncu.sum.txt`)
+
+ncu serialises launches, so these are each kernel's cost alone. Per special-q:
+
+| | cuda-sieve | cado-gpu |
+|---|---|---|
+| fill, both sides | 1.23 ms: 697 + 533 µs, SM 9-11%, memory 31-45%, occupancy 30-42% | 1.33 ms: 829 + 500 µs, SM 11-14%, memory 23-42% |
+| row tier | 0.23 (2 x 113 µs) | 0.23 (2 x 115) |
+| apply / region | **1.24 (2 x 619 µs, SM 90%, occupancy 98%)** | **0.95 (2 x 476 µs, SM 33%)** |
+| transform | 0.16 | 0.18 |
+| TD side: resieve, trial division, classify, record / filter, resieve | 0.80 | 0.87 |
+| sum | 3.66 | 3.56 |
+
+Fill is latency-bound in both programs. Three fills on three streams in our
+harness (`--fill-streams 3`, `fillstreams3.out`) take 0.834 ms per
+workspace against 1.216 ms issued serially (0.69x): one fill cannot feed
+this card.
+
+Our apply is SM-bound, and about half of it is the small sieve
+(`smallsieve.txt`, harness, `--no-smallsieve` against default): side 1
+0.815 -> 0.351 ms (255M small-sieve updates per side per special-q), side 0
+0.550 -> 0.305 ms (108M). The updates are dominated by the tiniest primes,
+which CADO's `p < 96` skip does not sieve. That, rather than a better
+kernel, is the likely reason its region kernel sits at 33% SM, with room
+for the fills to run beside it.
+
+### What this means
+
+At I13 neither siever's kernels can fill the card one at a time. CADO
+recovers ~2x by keeping several special-q's work in flight. Its fills run
+ahead, so its sieve is not one serial chain. Ours is: per special-q, on one
+stream, transform, side-1 fill, apply, gated side-0 fill, apply, about
+2.8 ms, with only TD overlapping. The previous q's TD (~0.8 ms) is all
+`--q-pipeline` lays beside it.
+
+### What leads now, for small jobs
+
+1. **Fill ahead.** Run the next special-q's transform and side-1 fill on a
+   third stream, into a second bucket workspace, as soon as the q is
+   prepared, so they run under this q's applies and TD. The apply, gated
+   side-0 fill and apply stay on the sieve stream behind it. One slab per q
+   only (small jobs are), and the workspace costs 0.09 GB at c135. It takes
+   ~1 ms of the 2.8 ms serial chain off it. How much of that turns into wall
+   depends on how much fill can run beside an apply holding 98% occupancy;
+   the TD kernels (16-58% occupancy) are the other room.
+2. **TD's host latency** (16.6% idle at c135): fewer syncs in TD, or a CUDA
+   graph for its fixed kernel chain.
+3. **The tiny primes' share of apply**, waiting on the `p < 96` decision
+   (Kyle, 2026-10-20: one or two more cycles).
+
+<a id="finding-123"></a>
+## Finding 123 — fill ahead, two special-q ahead (`--fill-ahead`, one slab per q; opt-in as measured, made the default the same night): the q after next is prepared during this q's trial division, and its transforms and side-1 fill run on their own stream, beside the next q's sieve. C143 −7%, c135 −6%, c183 −1.3% on a quiet host; relations byte-identical. Prepared only one ahead, as first built, it gained ~1%
+
+**Date:** 2026-10-20, night, quiet host (load ~2, client not running).
+Snapshot `1d9a56b7` (sm_120, this source). The installed `bench/bench` is
+still finding 121's `5e975e96` and does not contain it. Evidence in
+[`../oracle/fillahead-20261020/`](../oracle/fillahead-20261020/).
+
+Finding 122 found cado-gpu's 2x at c135 is concurrency: its fills run
+ahead, beside other special-q's kernels, where ours run in one serial chain
+per q on the sieve stream. This puts the next fill beside an apply.
+
+### First form: one q ahead, ~1%
+
+The next q's transforms and side-1 fill were issued when it was prepared,
+on a third stream into a second bucket workspace. Byte-identical, and the
+traces show why it gained ~1% (c135, `--q-prep join`, 2,000 q):
+
+| | without | one ahead |
+|---|---:|---:|
+| card idle | 20.8% | 16.7% |
+| summed / busy | 1.26x | 1.21x |
+| `k_fill_atomic` overlapped | 43% | 36% |
+| `k_td` overlapped | 89% | 68% |
+
+The next q is prepared at the top of this q's slab loop, and in about half
+of q this q's sieve is already done by then (finding 120). The early fill
+filled the join wait and took the same work from beside this q's TD.
+
+### The change: two ahead
+
+In the steady state, iteration i:
+
+1. Join q_i's sieve, intersect, scan its records.
+2. Right after the intersection, issue q_{i+1}'s side-1 apply on the sieve
+   stream. It needs only the intersection to be done with side 1's
+   survivor bitmap (event `eb`); its fill ran earlier.
+3. At the issue point, behind `eisect`, issue q_{i+1}'s gated side-0 fill and
+   apply. That fill overwrites the index q_i's record scan reads.
+4. In q_i's trial division, once phase 2 is queued (`td_busy_wait`), prepare
+   q_{i+2}. Its uploads go on the sieve stream behind q_{i+1}'s sieve, which
+   reads the tables they replace. Its transforms and side-1 fill go on
+   `st_fa`, into the workspace q_i just freed. They run beside q_{i+1}'s
+   applies and q_i's TD. Then q_{i+1}'s small-prime TD tables are built,
+   still one ahead, on the legacy stream ahead of its TD.
+
+What that takes:
+
+- **Two bucket workspaces** owned per q, alternating at the loop top. A
+  fill into one waits on `ws_free`, recorded once its previous owner's
+  records are scanned.
+- **Three transform sets per side**, each with its own transform events
+  (`pside_t` `xplat`/`xrowrt`/`xev0`/`xev4`, `pside_use_set`). q_i's TD,
+  q_{i+1}'s side-0 fill and q_{i+2}'s transforms are live at once, and a
+  q's transform time is read from its own set at its end. Each prepare
+  takes the next set in turn.
+- **A second spec slot** (`spec2`). The loop top consumes the next q
+  (slot A) and promotes `spec2` into it, carrying its readiness and
+  watchdog name into the issue point. The one-ahead preparation (start-up,
+  and after a q prepared but not issued) is unchanged, so the stop,
+  ceiling and checkpoint paths see one q at a time as before. A stop
+  drains both streams at the loop exit and resumes from the loop top's
+  q.
+- **The split sieve issue, transform stream and `ev_up`** from the first
+  form. `pipe_side_sieve_issue` runs as a fill, an apply or both. Transforms
+  run on `st_fa`, uploads on the sieve stream. A per-side `ev_up` follows
+  the uploads. The drains that guard the pinned staging, and the
+  prepared-but-not-issued drain, wait on it, on the ahead fill and on the
+  q's own transform set.
+
+Memory: a second bucket array and its cursors, plus a third transform set
+(0.09 GB and ~20 MB at c135). Off, not refused, under several slabs per q,
+without `--q-pipeline`, or when it does not fit.
+
+### Timing (`timing.sh`, `timing.txt`)
+
+Medians of four rounds, order rotated, one binary with and without the
+option, and finding 121's binary for the default path:
+
+| ms/q, COMPLETE | finding 121 | this build, off | `--fill-ahead` |
+|---|---:|---:|---:|
+| c135 workunit (6,456 q) | 3.61 | 3.63 | **3.40 (−6.3%)** |
+| C143 I13 (3,000 q) | 6.18 | 6.20 | **5.76 (−7.0%)** |
+| c183 I15 (200 q, 2 rounds) | — | 52.32 | 51.65 (−1.3%) |
+
+Every round of each arm sits inside 0.1 ms of the others. The default path
+matches finding 121. Against cado-gpu on c135, finding 122's quiet 1.51x
+scaled by this −6% is about 1.42x. Finding 122's head-to-head read our
+binary at 3.80 ms/q where this run reads 3.61, so only the ratio carries
+over. A fresh head-to-head would pin it.
+
+A c135 trace (`tr-two3.*`, 2,000 q): card idle 9.5%, against 16.6-20.8%
+before. `k_transform` overlapped 92%, `k_fill_atomic` 43%. The largest gaps
+left are the side-1 apply's issue after the intersection
+(`k_intersect_compact -> k_apply`, 2.0%, 74 µs) and the end of q
+(`k_cof_enqueue -> k_intersect_compact`, 1.8%).
+
+### Gates (`gates2.sh`, `gates2.txt`)
+
+| gate | result |
+|---|---|
+| `abcheck.sh`, the default at the time (fill ahead off), every case | **36 of 36 identical** |
+| `abcheck.sh` `--fill-ahead`; with `--q-prep join`; with `--q-prep td` (cand, cof, stop; the cases that turn the pipeline off left out, slabbed ones report it off) | 13 of 13 each |
+| `--fill-ahead` with `--resieve-scan-pairs 1`, `--resieve-scan-cap 1`, `--no-resieve-scan` | 13 of 13 each |
+| `growfail.sh` (default path) | 5 of 5 |
+| tdskip, `PIPE_K=8`: c183 in five slabs and in one, single-queued against `auto`, `--fill-ahead`, `--fill-ahead --q-prep td` | identical (6,875 and 6,492), 11 slabs skipped in each; two-ahead engaged on the one-slab plan (148 q) |
+| `make check` (snapshot) | 108 PASS, 0 FAIL |
+| `fillcheck.sh` | every arm byte-identical |
+| `degradecheck.sh`, `PIPE_K=8` build: as built, `--fill-ahead`, `--fill-ahead --q-prep td` | 16 PASS each, no SKIP |
+| `skipcheck.sh`, `BN_LIMBS=4` build: the same three | 21 PASS each, no SKIP |
+
+Test builds: growfail `96c7900f`, pk8 `9e79115f`, bn4 `6962883e`, 0 warnings
+(`buildtest.sh`, `buildtest.txt`). The gates were held 20:15-20:30 for
+another session's GPU ECM run, so the card was free throughout.
+
+### What leads now, for small jobs
+
+1. **Make it the default** for one-slab plans, once Kyle has looked at it,
+   with the fat build and fat-check. Done the same night; see below.
+2. **Apply's SM cost**: 90% SM and 98% occupancy, about half of it the
+   tiniest primes (finding 122). The fills now run beside it as far as the
+   occupancy lets them. The `p < 96` decision is the larger lever left.
+3. **The host gaps** left at the issue and the end of q (~4% at c135),
+   and TD's syncs.
+
+### Made the default (2026-10-20, late; gates pending)
+
+Kyle approved making it the default for one-slab plans. `cfg.fill_ahead`
+now starts at -1, and `bench_main` resolves it to `--q-pipeline`'s setting:
+
+- **On** wherever the q-pipeline runs.
+- **Off, with the reason printed,** where `run_pipeline_impl` already turns
+  it off: a plan with several slabs per q (the NFS@Home I16 bands), or VRAM
+  that doesn't fit.
+- **Off, silently,** under `--no-q-pipeline`, `--fill-concurrent` or
+  `--qspan`.
+
+An explicit `--fill-ahead` without the pipeline is still refused, and
+`--no-fill-ahead` gives finding 121's path. No other code changed.
+
+The first fat build, `decc5bf2`, was built from the tree's sources at nice
+19 and never installed. The gates waited for the morning, because Kyle had
+started the nightly run.
+
+**Review fixes (`/code-review xhigh`, 2026-10-21).** Thirteen findings. Six
+were fixed in `pipeline.cuh`, none of them on a path a healthy run's output
+depends on:
+
+- **`pipe_event_done` could wipe a launch error** (finding 121's code). If a
+  side-0 launch had just failed, clearing the query's not-ready also cleared
+  that error, so the join reported success. It now peeks first, and an
+  error already latched reads as not done without a query.
+- **A `--fill-ahead` allocation failing partway** left the second bucket
+  array and the third transform set held for the band, and `st_fa` set, so
+  every transform still went to it with fill ahead off. It's now undone,
+  as `--q-pipeline`'s fallback is.
+- **`done:`** freed the TD tables before draining the streams that may still
+  be uploading into them. It now drains `st_sv`, `st_fa` and the legacy
+  stream first.
+- **The two preparation failure paths** drained `st_sv` and the legacy
+  stream but not `st_fa`, contrary to their comment. They drain it now.
+- **Watchdog labels:** after an ahead fill, the waits that followed were
+  labelled as the fill, and the early side-1 apply didn't name the next q.
+  Both are fixed.
+- **Two stale comments:** the fourth upload drain in `pipe_side_prepare_q`
+  (under `--fill-ahead`, side 1's join and the `ev_up` waits cover it, not
+  `ev[4]`), and `pipe_td_prepare_next`'s stream. Finding 123's heading and
+  gate row now say it was opt-in as measured.
+
+Declined:
+
+- **The quiet norm-width skip of a q prepared two ahead drains `st_sv`,**
+  waiting through the next q's sieve. It's real, but only on a skip, and
+  skips are capped at `PIPE_SKIP_MAX`. That drain is also what guards the
+  skipped q's staging, so it stays.
+- **The spare TD table set is allocated without the pipeline.** That's about
+  32 bytes per small prime per side, a few hundred KB.
+- **Three refactors:** the workspace derived from the q's parity, one slot
+  struct for both prepared q, and transform sets indexed by q ordinal.
+  They're worth doing before more state is added, not as part of this
+  change.
+- **"Ungated default".** That's the point of these gates.
+
+The fat build with the fixes is `014e752a`, built from the tree's sources.
+**Installed as `bench/bench` on 2026-10-21 after the gates below passed**,
+with the client not running. The previous binary is
+`work/qprep/bench.5e975e96`.
+
+The gates are in `work/fadefault/morning.sh`:
+
+- six archs and no warnings;
+- `--verify-only` and fbtest;
+- `abcheck` every case by default and again with `--no-fill-ahead`;
+- the resolution case by case (on for C143, off with its reason on five-slab
+  c183, absent under `--no-q-pipeline`/`--fill-concurrent`/`--qspan`, refused
+  for `--no-q-pipeline --fill-ahead`);
+- `make check` and fillcheck on the fat build.
+
+degradecheck and skipcheck aren't rebuilt for this, because they already ran
+the selected code under `--fill-ahead` above.
+
+Results (`morning.txt`, run 2026-10-21 06:46 on `014e752a`, card idle, host
+load ~14 from Kyle's CPU ECM): **0 failed**.
+
+| gate | result |
+|---|---|
+| build | the tree's sources, 6 archs, 0 warnings |
+| `--verify-only`, fbtest | 3 OK; all gates passed |
+| `abcheck.sh`, default (fill ahead on where one slab), every case | **36 of 36 identical** |
+| `abcheck.sh --no-fill-ahead`, every case | 36 of 36 identical |
+| resolution: C143 default | on; 299 q filled ahead, 298 prepared two ahead |
+| resolution: five-slab c183 default | off, "this plan has several slabs per q" |
+| resolution: `--no-fill-ahead`, `--no-q-pipeline`, `--fill-concurrent`, `--qspan` | not mentioned, exit 0 |
+| resolution: `--no-q-pipeline --fill-ahead` | refused, exit 1 |
+| C143 relations: default, `--no-fill-ahead`, `--no-q-pipeline` | identical (46,970) |
+| `make check` (fat build) | 108 PASS, 0 FAIL |
+| `fillcheck.sh` (fat build) | every arm byte-identical |
+
+Timing (`timing.sh`; `default-timing.txt` in the evidence directory): seven
+rotated rounds on the loaded host Kyle normally runs (load ~14.4 on 16
+threads, 13 CPU ECM processes at nice 0). Compared: the installed binary it
+replaced (`5e975e96`, base), and `014e752a` with `--no-fill-ahead` (off)
+and at its default.
+
+| ms/q, COMPLETE, median of 7 | base | off | default | default vs base |
+|---|---:|---:|---:|---:|
+| c135, CADO's workunit | 4.49 | 4.68 | 4.47 | −0.4% |
+| C143 I13, 3,000 q | 8.06 | 7.83 | 7.37 | **−8.6%** |
+| c183 I15, 200 q (one round) | 54.90 | 55.10 | 54.78 | −0.2% |
+
+Under this load each run varies by up to ±10%. base and off run the same
+path, yet differ by 3-4%, which marks the noise floor. Paired by round, the
+default against off is −10% at c135 and −6% at C143 (medians), in the
+direction of the quiet-host −6% and −7%. c135 against base doesn't show it.
+
+The load itself costs more than fill ahead gains: c135 is 4.5 ms/q here
+against 3.4-3.9 on a quiet host. Every run produced the same relations as
+base.
+
+<a id="finding-124"></a>
+## Finding 124 — at equal yield (cado-gpu's small-prime skip off), on a quiet host: cado-gpu is 1.12x ours in raw relations per second at the NFS@Home I16 geometry, and 1.37x at c135 against the two-ahead build (1.46x against the installed one). The skip is worth 1.13x per relation to CADO at c135, against 1.27x at I16
+
+**Date:** 2026-10-20, night. Quiet host (load 1.5-7, mostly CADO's own
+host threads), card free, client not running. cado-gpu as in findings 115
+and 122, with `GLAS_SKIP_BOUND=0`. Ours: the installed `bench/bench`
+(finding 121, `5e975e96`) and, at c135, the two-ahead snapshot with
+`--fill-ahead` (finding 123, `1d9a56b7`). Runs alternated. Relations are
+raw, not deduplicated. Evidence in
+[`../oracle/skipoff-20261020/`](../oracle/skipoff-20261020/) (`h2h.sh`,
+`h2h.txt`, CADO's stderr).
+
+| | cado-gpu, skip off | cuda-sieve | cado-gpu / ours |
+|---|---:|---:|---:|
+| **c135**, workunit 7,000,000-7,100,000 | 592,535 rel in 16.68 s (median of 3): 35.5K/s | two-ahead: 603,136 in 23.26 s (median of 3): 25.9K/s | **1.37x** |
+| | | installed: 603,136 in 24.73 s: 24.4K/s | 1.46x |
+| | skip on: 462,878 in 11.57 s: 40.0K/s | | 1.54x (two-ahead) |
+| **NFS@Home I16**, q 297,000,000-297,006,000 | 23,292 rel in 56.6 s (2 runs): 411/s | installed: 23,497 in 63.7 s (2 runs): 369/s | **1.12x** |
+
+- **Yield is equal with the skip off.** CADO finds 91.8 relations per
+  special-q at c135 against our 93.4, and 23,292 against our 23,497 at I16.
+- **The skip costs CADO less at c135.** It gains 1.13x per relation there
+  (25.0 against 28.2 µs per relation), against 1.27x at I16 (finding 115).
+- **I16 has moved.** Finding 115 read 1.22x, at host load 10-12 and before
+  findings 116-121. On a quiet host CADO's run of this band took 56.6 s,
+  against 68.2 s then; it keeps ~5.8 cores busy here (~8.6 at c135) for
+  host cofactorisation. A loaded host costs it more than us, as finding
+  121's c135 run under ECM showed (13.99 s, against 12.5 quiet).
+- **This session's two-ahead reading is slower.** Our two-ahead build read
+  3.64-3.66 ms per special-q here, interleaved with CADO's runs, against
+  3.36-3.41 in finding 123's own timing run, so the c135 ratio may be a
+  little pessimistic for us.
+
+## Finding 125 — PTX carry chains make the cofactor arithmetic 1.8x (rho) to 2.7x (ECM) faster with byte-identical relations, I16 1.10x end to end; with them ECM beats rho on every side, and its effort comes down to 8 curves on a B1 ladder by lpb, 0.66-0.92x the previous ECM time for at most 0.067% of relations at lpb 29-36. Both are the default now
+
+**Date:** 2026-10-20/21. Card free, client not running, host load 2-14
+(other work on the host; 9-10 for the sweep). Builds: the C and PTX
+arithmetic as `git archive` of `3537cdd` (`GPU_ARCH=120`), then the tree
+(fat build). Evidence, git-ignored: [`../work/ptx-ab/`](../work/ptx-ab/)
+(`NOTES.md`, `pipe.sh`, `csweep.sh`, `runs/`) for the arithmetic, and
+[`../work/lpbecm/`](../work/lpbecm/) (`gen.sh`, `sweep.py`, `analyze.py`,
+`group.py`, `matrix.py`, `retime.sh`, `e2e.sh`, `results.tsv`,
+`retime.tsv`, `e2e.txt`) for the effort sweep.
+
+### 1. The arithmetic
+
+`cofac.cuh` gains `mz_mul`, `mz_add_mod`, `mz_sub_mod` and `mz_dbl_mod`
+specialisations at L = 3 and L = 4 in PTX `add.cc`/`addc`/`mad.lo.cc`/`madc`
+carry chains, device only (the block after the generic `mz_mul` says why:
+the generic add/sub reduce through `mz_cmp`, a loop with an early return,
+which unrolled into every ladder step gave `k_cofac<3, ECM>` 4,965 divergent
+regions and ~4.7 MB of SASS; the PTX reduce is a borrow mask, 76 regions).
+Same registers under `__launch_bounds__(256, 2)`.
+
+Gates: `arithcheck.cu` (262,144 random moduli per width, 256 chained steps,
+identical output; injected carry bugs caught), `abcheck.sh` C build against
+the tree **36 cases, 36 identical**, `make cofcheck` passed (including its
+4-limb cases, which compare 4-limb rho and ECM output with 3-limb byte for
+byte).
+
+| batch queue, ms (`--cofac`) | C | PTX | |
+|---|---:|---:|---:|
+| I16 rational, rho 65536 x 4 | 325 | 180 | 0.55x |
+| I16 rational, ECM 300/9000 12 x 4 | 236 | 87 | 0.37x |
+| I16 algebraic, ECM 300/9000 12 x 4 | 711 | 268 | 0.38x |
+| c135 rational / algebraic, rho 65536 x 4 | 48 / 106 | 29.5 / 63 | 0.6x |
+
+| end to end, wall/q (zero flags) | C | PTX | relations |
+|---|---:|---:|---|
+| I16, q 297.000-297.006M, load 14 | 186.2 / 188.8 ms | 171.4 / 169.4 (**1.10x**) | 23,497, identical |
+| c135, WU 7.0-7.1M, load 2-6, 3 rounds | 3.81 ms (mean) | 3.73 (1.02x) | 603,136, identical |
+
+On I16 the in-loop flush fell 28.25 -> 12.85 ms/q and the wall 17 ms/q: the
+cofactor flush is entirely on the critical path.
+
+### 2. The cutover moved: ECM wins at 2LP too
+
+Finding 70 had rho winning 2LP by ~1.1x, but measured 2LP only at lpb 29/30
+on the c183 polynomial. Even with the C arithmetic that did not hold at
+lpb 33 (I16's rational side: ECM 1.38x). The PTX change sped ECM up more
+than rho (its ladder is add/sub-heavy, and those were the divergent paths),
+and with the effort of section 3 ECM beats rho at every 2LP shape measured:
+
+| 2LP batch | lpb | rho ms/q (65536 x 6) | ECM ms/q (new rule) | rho / ECM |
+|---|---:|---:|---:|---:|
+| c135 | 29 | 0.099 | 0.082 | 1.20 |
+| c135 | 30 | 0.245 | 0.159 | 1.54 |
+| c135 | 31 | 0.630 | 0.321 | 1.96 |
+| c183 | 31 | 0.097 | 0.045 | 2.14 |
+| c183 | 32 | 0.220 | 0.098 | 2.24 |
+| c183 | 33 | 0.508 | 0.209 | 2.43 |
+| I16 | 33 | 0.240 | 0.088 | 2.72 |
+| I16 | 34 | 0.972 | 0.386 | 2.52 |
+| I16 | 35 | 2.541 | 0.766 | 3.32 |
+
+(Both sides' queues; same yield within the loss column of section 3.)
+**AUTO is now ECM on both sides.** `--cof-rho` still forces rho.
+
+### 3. How far the ECM effort comes down, lpb 29-35
+
+**Batches** (`gen.sh`): candidate files from the pipeline without
+`--cofactor`, so every configuration sees the same input. Two shapes, so
+that every lost relation belongs to one side:
+
+- *2LP*: both sides 2LP at lpb L, mfb 2L-2, run `--cof-ecm`: c135
+  (lims 9M/12M, I13) at L 29-31, c183 (67M/134M, I15) at 31-33, NFS@Home I16
+  (200M/300M, I16) at 33-35. 26-146K candidates.
+- *3LP*: side 0 at its job's real 2LP shape on rho (held fixed), side 1 3LP
+  at L, mfb 3L-4, the `--ecm-*` flags reaching side 1 alone. Same three
+  polynomials. The c183 and I16 batches were then rebuilt five times larger
+  on disjoint q (520-766K candidates, 10-15K cofactor relations) because at
+  ~2,500 relations one relation was 0.03-0.04% and could not separate 0.02%
+  loss from 0.1%.
+
+**Loss** = (most relations any configuration found - this one's) / (that
+most + the batch's TD-complete relations): the share of the job's relations
+lost. The reference is a heavy ECM (B1 two ladder steps above the window,
+B2 50 B1, 16 x 8) and, at 2LP, saturated rho; the previous default matched
+it everywhere. **Cost** = the ECM queue's ms per q (both queues at 2LP).
+
+**Grid**: B1 35-800 on a ~sqrt(2) ladder, B2 = 20/30/50 B1, curves x rounds
+4x2 ... 16x4 (3,828 runs), then a focused pass (598 runs: curves 6-16 at
+4 rounds, 8x3, 12x3, B2 20/30 B1, the larger batches), then the candidate
+rule and the previous default re-timed with 3 repeats each (`retime.tsv`).
+Findings from the grid:
+
+- **Rounds and the B2 multiple hardly matter.** Holding 4 rounds costs at
+  most 6% against the best of 2-4 rounds at the same loss limit, about the
+  noise of a single-repeat timing. B2 = 20 B1 and 30 B1 trade places (the
+  best 30 B1 configuration costs a median 1.02x the best 20 B1, range
+  0.94-1.17) and 50 B1 is never the cheapest. So the rule keeps the
+  pipeline's 4 rounds and the previous 30 B1, and moves B1 and curves only.
+- **8 curves holds across the whole range** once B1 scales with lpb. Of the
+  36 cheapest configurations within 0.02% and within 0.05% (18 batches),
+  33 use 6-12 curves, median 8.
+- **The edge is steep.** One ladder step lower in B1, or 6 curves instead of
+  8, costs 4-16x the relations: I16 2LP lpb 33 0.055% -> 0.40% (B1 140),
+  I16 3LP lpb 34 0.016% -> 0.13% (B1 280) or 0.11% (6 curves), c135 2LP
+  lpb 31 0.013% -> 0.21% (B1 100).
+- **The lims barely matter.** At lpb 31 (c135 against c183) and lpb 33
+  (c183 against I16) the same configuration loses 0.002-0.055% on both
+  polynomials, and the cheapest-within-0.05% picks agree within one ladder
+  step.
+
+**The rule** (`cof_auto_b1`, `COF_AUTO_CURVES`): 8 curves x 4 rounds,
+B2 = 30 B1, B1 one sqrt(2) step every two bits of lpb, a 3LP side one step
+above a 2LP side of the same lpb. One plan serves both sides, taken from the
+side that asks the most. *(Each side has its own plan since finding 126.)*
+
+| lpb | 29 | 30-31 | 32-33 | 34-35 | 36-37 | 38-39 | 40-41 | 42+ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2LP B1 | 100 | 140 | 200 | 280 | 400 | 560 | 800 | 1120 |
+| 3LP B1 | 140 | 200 | 280 | 400 | 560 | 800 | 1120 | 1120 |
+
+8 curves throughout. lpb 36 was swept afterwards (below) and lands on the
+ladder's next step. lpb 37 shares 36's row as 31, 33 and 35 share theirs;
+38 and up continue the ladder unmeasured.
+
+**Re-timed** (3 repeats; the previous default is B1 200, or 300 at lpb
+34-35, B2 = 30 B1, 12 x 4):
+
+| batch | shape | rule | loss | ms/q | previous ms/q | x previous |
+|---|---|---|---:|---:|---:|---:|
+| c135 | 2LP 29 | 100/3000 | 0.004% | 0.082 | 0.096 | 0.85 |
+| c135 | 2LP 30 | 140/4200 | 0.000% | 0.159 | 0.194 | 0.82 |
+| c135 | 2LP 31 | 140/4200 | 0.013% | 0.321 | 0.437 | 0.74 |
+| c183 | 2LP 31 | 140/4200 | 0.023% | 0.045 | 0.051 | 0.88 |
+| c183 | 2LP 32 | 200/6000 | 0.003% | 0.098 | 0.115 | 0.86 |
+| c183 | 2LP 33 | 200/6000 | 0.038% | 0.209 | 0.256 | 0.82 |
+| I16 | 2LP 33 | 200/6000 | 0.055% | 0.088 | 0.110 | 0.80 |
+| I16 | 2LP 34 | 280/8400 | 0.016% | 0.386 | 0.446 | 0.86 |
+| I16 | 2LP 35 | 280/8400 | 0.067% | 0.766 | 0.932 | 0.82 |
+| c135 | 3LP 29 | 140/4200 | 0.000% | 2.864 | 4.373 | 0.66 |
+| c135 | 3LP 30 | 200/6000 | 0.000% | 5.824 | 6.741 | 0.86 |
+| c135 | 3LP 31 | 200/6000 | 0.002% | 8.772 | 10.648 | 0.82 |
+| c183 | 3LP 31 | 200/6000 | 0.017% | 1.583 | 1.995 | 0.79 |
+| c183 | 3LP 32 | 280/8400 | 0.016% | 3.256 | 3.562 | 0.91 |
+| c183 | 3LP 33 | 280/8400 | 0.011% | 5.357 | 5.848 | 0.92 |
+| I16 | 3LP 33 | 280/8400 | 0.021% | 4.175 | 4.647 | 0.90 |
+| I16 | 3LP 34 | 400/12000 | 0.016% | 27.201 | 30.347 | 0.90 |
+| I16 | 3LP 35 | 400/12000 | 0.035% | 41.980 | 47.009 | 0.89 |
+| I16 | 2LP 36 | 400/12000 | 0.022% | 1.456 | 2.008 | 0.73 |
+| I16 | 3LP 36 | 560/16800 | 0.024% | 78.156 | 91.772 | 0.85 |
+
+(3LP rows are side 1's queue alone. The c183 and I16 3LP rows are the
+five-times-larger batches. The previous default lost 0.009% on I16 3LP 35
+and 0.006% on I16 3LP 36, nothing elsewhere. The previous lpb-36 values
+were B1 500 x 12.)
+
+**lpb 36** (added later the same day; `gen.sh` `i16-36-2`, `i16-36-3`;
+441 grid runs plus the re-time). I16 only: 2LP 36/70 on both sides (117K
+candidates, 300 q) and 3LP 36/104 on side 1 (729K candidates, 100 q, a
+4-limb cofactor). Run with the previous binary, whose AUTO still resolved
+side 0 to rho, so that the `--ecm-*` flags reached side 1 alone; the
+arithmetic is identical. The cheapest configuration within 0.05% is 280/5600
+12 x 4 (2LP) and 560/11200 8 x 4 (3LP), and the ladder's next step at 8
+curves, 400 and 560, sits within 0.025% of saturation. rho on the 2LP batch
+costs 3.1x ECM (4.57 against 1.46 ms/q).
+
+**Not taken: trading relations for speed.** Counting relations per second
+with the batch's own sieving wall per q plus the queue, the best
+configuration on the 3LP batches loses 0.1-1.8% of relations for 0.5-12%
+more relations per second: I16 lpb 34/35 B1 280 at 6 curves, -1.3%/-1.6%
+of relations for +5%/+7%; c183 -0.3-0.7% for +2-3%; c135 -1.3-1.8% for
++11-12%, a 3LP shape no small job runs. Those batches overstate the cofactor share of a real
+job (mfb 3L-4; the real I16 algebraic side is 34/96 and spends 8 ms/q of
+~170), and the brief was not to lose relations, so the rule stops at
+~0.05%. It is the one lever left here if relations per second is all that
+counts.
+
+**Not done: separate ECM plans per side.** On a mixed job the 2LP side
+inherits the 3LP side's B1, which at lpb 31-35 is two ladder steps more
+than the 2LP side needs (3LP sits one step above 2LP at the same lpb, and
+the 3LP side's lpb is usually one bit higher). Measured end to end in
+section 4: 0.46% of wall on I16, 0.8% on c183.
+
+### 4. End to end
+
+`e2e.sh`, zero cofactor flags, three interleaved rounds per job at host load
+~10: the previous rule (the PTX build: rho at 2LP, ECM B1 200/300 x 12 at
+3LP), the same binary with `--cof-ecm` (ECM on both sides at the previous
+effort), and the new default. c135 is WU 7.0-7.1M, c183 q 130M + 400 q at
+I15, I16 q 297.000-297.006M. Mean wall per q (the three readings), mean
+queue and in-loop flush ms per q:
+
+| job | arm | plan | wall/q | rq | aq | flush | relations |
+|---|---|---|---:|---:|---:|---:|---|
+| c135 | previous | rho / rho | 3.89 (3.89/3.94/3.85) | 0.04 | 0.10 | 0.47 | 603,136 |
+| | `--cof-ecm` | B1 200 x 12 | 3.84 (-1.4%) | 0.05 | 0.08 | 0.46 | identical |
+| | **new** | B1 140 x 8 | **3.82 (-1.9%)** | 0.04 | 0.06 | **0.44** | 603,132 (-4) |
+| c183 | previous | rho / B1 200 x 12 | 45.96 (46.29/45.61/45.97) | 1.65 | 4.40 | 5.90 | 18,343 |
+| | `--cof-ecm` | B1 200 x 12 | 45.36 (-1.3%) | 1.06 | 4.41 | 5.35 | identical |
+| | **new** | B1 280 x 8 | **44.95 (-2.2%)** | 1.10 | 4.05 | **5.04** | 18,343 (one swapped) |
+| I16 | previous | rho / B1 300 x 12 | 168.21 (168.87/168.22/167.54) | 4.19 | 8.16 | 12.41 | 23,497 |
+| | `--cof-ecm` | B1 300 x 12 | 166.77 (-0.9%) | 2.39 | 8.14 | 10.70 | identical |
+| | **new** | B1 400 x 8 | **166.41 (-1.1%)** | 2.52 | 7.62 | **10.31** | 23,496 (-1) |
+
+- **Every arm is faster than the previous default, and the relations move
+  by at most 4 in 603,136 (c135) and 1 in 23,497 (I16).** c183 loses one
+  3LP relation and gains another (the higher B1 on the algebraic side
+  finds one the old plan missed). Run-to-run wall noise at this load is
+  ~0.1 ms/q at c135, so its -1.9% is the least certain; its flush,
+  0.47 -> 0.44 ms/q, is the cleaner reading.
+- **Most of the gain is the method change** (rho -> ECM on the 2LP side:
+  I16's rational queue 4.19 -> 2.39 ms/q). The lighter effort adds the
+  rest on the 3LP side (I16 aq 8.14 -> 7.62, c183 4.41 -> 4.05).
+- The new plan's rational queue costs a little *more* than `--cof-ecm`'s
+  (I16 2.39 -> 2.52, c183 1.06 -> 1.10): it inherits the 3LP side's B1 400
+  / 280, twice what a 2LP side at lpb 33 / 31 needs. See below.
+
+Gates on the final tree: `make cofcheck` passed (cases updated: the
+automatic method is now ECM / ECM; two new cases pin the derived plan for
+the mixed c183 shape, B1 280 / B2 8400 / 8 curves, and a 2LP-only one,
+B1 200 / 6000 / 8; the zero-rho-budget refusal now passes `--cof-rho`,
+since AUTO no longer validates a rho budget it does not use).
+`abcheck.sh` sets `sb` and `cand` against the previous binary: **29 cases,
+29 identical** -- the sieve and the candidate stream are untouched, as
+they should be (the `cof` and `stop` sets run AUTO and differ by design).
+
+**Separate plans per side, measured** (`perside.sh`): the rational queue at
+its own 2LP plan instead of the inherited one, both runs twice. I16
+(B1 200 x 8 against 400 x 8): rq 2.50 -> 1.73 ms/q, **0.46% of wall**. c183
+(B1 140 x 8 against 280 x 8): rq 1.10 -> 0.74 ms/q, **0.8% of wall**. The
+2LP batches put the rational side's own plan within 0.055% of its
+relations. Not implemented here: it needs a second stage-2 schedule and
+curve count in `cofq_t`, both flush schedules, the standalone path, the
+config, CLI and checkpoint fingerprint.
+
+The same runs set the algebraic side two ladder steps low as well, which
+is the relations-for-speed trade above, measured end to end: I16 -0.60% of
+relations for -2.1% wall (flush 10.3 -> 7.6 ms/q), c183 -0.56% for -3.5%.
+
+### 5. Checkpoints
+
+The ECM parameters are in the checkpoint fingerprint (`ckpt.h`), so a band
+checkpointed by a binary with the previous rule does not resume under this
+one: interactively it is refused as "a different job"; under BOINC
+(`BOINC_RECOVER_OR_RETURN`) the stale resume is discarded and the band
+restarts. Swapping the client's binary mid-WU costs that WU's progress, not
+the WU.
+
+## Finding 126 — an ECM plan per side, and dropping a 3LP record that has found nothing after round 2 (now the default): on every job with a 3LP side, from C183 to C208 and SNFS-301, +0.7-4.9% relations per second for 0.09-0.24% of relations. After round 3 instead: +0.4-2.8% for 0.01-0.04%
+
+**Date:** 2026-10-21, evening. Card free, client not running, host load
+~11 (other work on the host). Binaries: the tree before this change (one
+shared ECM plan, `4c40ee0a`, saved as `work/lpbecm/bench.shared`) and after
+it (`b81c5f0d`). Evidence, git-ignored: [`../work/lpbecm/`](../work/lpbecm/)
+(`NOTES.md`; `rounds2lp.sh`, `rounds.tsv`; `diagrun.sh`, `diag.py`, `diag/`;
+`idgate.sh`, `idgate.txt`; `e2e2.sh`, `e2e2.txt`), the instrumented scratch
+build in `../work/cofinstr/`, and the rebuilt SNFS-301 job in
+`../work/snfs301/`.
+
+### Why: what a record's first round says about it
+
+An instrumented scratch build (`mz_split` reports how many splits it made
+before its curves ran out; one code per record per round) ran every 3LP batch
+of finding 125 at the rule's B1, 8 curves, 6 rounds, and two 2LP batches at
+8 rounds. The share of records that go on to split:
+
+| after round 1 | goes on to split |
+|---|---:|
+| 2LP side, still unsplit | 58-63% (c135 lpb 30, I16 lpb 33) |
+| 3LP side, found one factor, missed the second | 22-44% |
+| 3LP side, found nothing | 0.08-0.14% |
+| 3LP side, found nothing in rounds 1 and 2 | 0.01-0.02% |
+
+A 3LP record that has found a factor is left with a two-prime composite, the
+same object a 2LP side splits, and behaves like one. One that has found
+nothing is several hundred times less likely to be a relation -- it is
+mostly the B40 x B45 kind no affordable ECM splits -- and it is >99% of what
+rounds 2-4 run on. Partly split records are 0.2-0.5% of round 1's records but
+supply 60-85% of the relations completed in round 2 or later. Simulated from
+the dumps, "every record gets A rounds, then only records that have split once
+continue" matched the 4-round yield within 0.03% at A = 3 and lost 0.05-0.23%
+at A = 2, at the cost of 8 x 3 and 8 x 2. (2LP: more rounds there recover at
+most the rule's remaining <= 0.067%, for +5-20% of a small queue --
+`rounds.tsv` -- so 2LP sides keep their rounds.)
+
+### The change
+
+- **A plan per side.** `cf_ecm_dev_t` holds one side's stage-1 powers and
+  stage-2 mask; `cofq_t` and the standalone `--cofac` path hold two. Each
+  side's B1 comes from its own lpb and large-prime count (`cof_auto_b1`), B2 =
+  30 B1 per side. `--ecm-b1` / `--ecm-b2` still set both sides; `--ecm-b1-0`,
+  `--ecm-b1-1`, `--ecm-b2-0`, `--ecm-b2-1` set one. Finding 125 had one plan
+  for both sides, the larger, so a 2LP side next to a 3LP one ran about twice
+  the B1 it needed.
+- **The abort rule** (`cf_sched_t.abort_after`, `--cof-abort N`, default 2
+  -- see "The default" below).
+  `mz_split` returns the number of splits it made when it runs out of curves;
+  `k_cofac` sets a per-record "has split once" byte (sticky); from round N on,
+  `k_cof_selflags` selects only records with it set. Applied only to a 3LP ECM
+  side (`cof_abort_side[]`); records it drops stay `CF_INCOMPLETE` and count as
+  stuck, with their own count beside it. Off -- `--cof-abort 0`, or N at or
+  above the round count -- the per-record byte is not written.
+- The checkpoint fingerprint carries both sides' B1/B2 and abort setting.
+
+### Gates
+
+- **Identity** (`idgate.sh`): the new binary told the old shared plan
+  (`--ecm-b1 B --ecm-b2 30B --cof-abort 0`) against the previous binary at its
+  defaults, pipeline `--cofactor`: **6 of 6 relation files byte-identical** --
+  c135, c147, c183, c194, I16 and AS276 (4-limb), 118,660 to 1,703 relations.
+- **The rule is the simulated rule.** The standalone path on the I16 lpb 34
+  3LP batch (B1 400 x 8, 6 rounds) gives 9,567 / 9,565 / 9,555 algebraic splits
+  at abort off / 3 / 2 and drops 141,217 / 180,758 records -- exactly the
+  counts the instrumented build predicted.
+- `make cofcheck`: 64 PASS. New cases pin both sides' derived plans for the
+  mixed c183 shape (B1 140 / 280, abort on side 1 only) and a 2LP-only one
+  (140 / 200, no abort), the one-side flags, `--cof-abort 4` (= the round
+  count) byte-identical to off, `--cof-abort 1` a subset of off, and 25
+  refused.
+- `k_cofac` stays at or under 128 registers on every target of the fat build
+  (+0 to +3), with no stack growth.
+
+### End to end
+
+`e2e2.sh`: zero flags beyond each arm's, three interleaved rounds per job,
+host load ~11. Wall ms/q is the mean of three; relations are deterministic
+(identical in all three rounds of every arm). **rel/s** is relations per
+second against the previous binary. rq / aq / flush are the rational and
+algebraic queues and the in-loop flush, ms per q.
+
+| job (shape) | arm | wall/q | relations | rel/s | rq | aq | flush |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **c135** (2LP/2LP) | previous | 3.86 | 603,132 | | 0.04 | 0.06 | 0.46 |
+| | per side | 3.79 | -8 | +1.7% | 0.04 | 0.06 | 0.44 |
+| | + abort 3 (no 3LP side: same as above) | 3.82 | -8 | +1.0% | | | |
+| **c147** (2LP/2LP) | previous | 9.84 | 237,627 | | 0.06 | 0.08 | 0.43 |
+| | per side | 9.93 | -6 | -0.9% | 0.05 | 0.08 | 0.41 |
+| | + abort 3 (same as above) | 9.83 | -6 | +0.1% | | | |
+| **c183** (2LP r, 3LP a 32/92) | previous | 45.09 | 27,593 | | 1.10 | 4.04 | 5.38 |
+| | per side | 44.49 | -0.011% | +1.3% | 0.74 | 4.07 | 5.00 |
+| | **+ abort 3** | 44.41 | -0.014% | **+1.5%** | 0.74 | 3.79 | 4.77 |
+| | + abort 2 | 44.05 | -0.087% | +2.3% | 0.74 | 3.47 | 4.46 |
+| **c194** (2LP r, 3LP a 33/95) | previous | 177.39 | 33,614 | | 3.71 | 11.49 | 16.80 |
+| | per side | 177.24 | -0.003% | +0.1% | 2.95 | 11.45 | 15.90 |
+| | **+ abort 3** | 176.65 | -0.030% | **+0.4%** | 2.95 | 10.82 | 15.36 |
+| | + abort 2 | 175.81 | -0.235% | +0.7% | 2.94 | 10.04 | 14.59 |
+| **I16** (2LP r, 3LP a 34/96) | previous | 167.37 | 23,496 | | 2.56 | 7.67 | 10.39 |
+| | per side | 166.40 | -0.026% | +0.6% | 1.70 | 7.61 | 9.58 |
+| | **+ abort 3** | 165.73 | -0.038% | **+1.0%** | 1.69 | 6.91 | 8.94 |
+| | + abort 2 | 165.30 | -0.132% | +1.1% | 1.67 | 6.33 | 8.32 |
+| **AS276** C208 (2LP r, 3LP a 35/101, 4-limb) | previous | 204.40 | 17,295 | | 4.07 | 37.48 | 44.84 |
+| | per side | 202.96 | -0.012% | +0.7% | 2.58 | 37.38 | 43.27 |
+| | **+ abort 3** | 198.80 | -0.023% | **+2.8%** | 2.58 | 34.30 | 40.01 |
+| | + abort 2 | 194.42 | -0.208% | +4.9% | 2.57 | 30.16 | 35.42 |
+| **SNFS-301** (rational q; 2LP r 33/65, 3LP a 34/98, 4-limb) | previous | 181.24 | 13,497 | | 5.77 | 22.97 | 27.64 |
+| | per side | 179.14 | -0.037% | +1.1% | 3.71 | 22.99 | 25.69 |
+| | **+ abort 3** | 176.79 | -0.044% | **+2.5%** | 3.71 | 21.02 | 23.77 |
+| | + abort 2 | 174.63 | -0.119% | +3.7% | 3.71 | 19.03 | 21.97 |
+| **SNFS-301, 3LP rational** (3LP r 33/95, 2LP a 34/66) | previous | 144.63 | 11,851 | | 6.69 | 1.10 | 7.45 |
+| | per side (same plan: 280 / 280) | 145.64 | 0 | -0.7% | 6.71 | 1.10 | 7.78 |
+| | + abort 3 | 145.18 | -0.008% | -0.4% | 6.31 | 1.09 | 7.30 |
+| | + abort 2 | 144.78 | -0.143% | -0.3% | 5.75 | 1.10 | 7.05 |
+
+c135 and c147 have no 3LP side, so their three new arms run the same
+configuration: **their spread, up to 1.1%, is this run's wall-clock noise.**
+The flush column is the cleaner reading.
+
+- **Per side** cuts the 2LP rational queue by 20-37% on every mixed job (c183
+  1.10 -> 0.74, I16 2.56 -> 1.70, AS276 4.07 -> 2.58, SNFS-301 5.77 -> 3.71
+  ms/q) for 0.003-0.037% of relations, the 2LP rule's own loss.
+- **Abort 3** takes a further 0.3-3.1 ms/q off the 3LP queue for at most
+  0.03% more. Together: flush -0.6 (c183) to -4.8 ms/q (AS276), relations
+  -0.014% to -0.044%, rel/s +0.4% to +2.8%. The gain grows with the 3LP
+  side's share of the wall, which is largest on the C208 and the SNFS.
+- **Abort 2** is the best relations per second on every job with a 3LP side
+  (+0.7% to +4.9%), for 0.09-0.24% of relations.
+- **3LP on the rational side** works: that side runs first on every
+  candidate, the abort rule applies to it (rq 6.69 -> 6.31 -> 5.75) and
+  nowhere else. Its per-side plan happens to equal the shared one (3LP at
+  lpb 33 and 2LP at 34 are both B1 280), and its wall differences (-0.7% to
+  +0.3%) are within the noise.
+
+**The default.** Abort 3 keeps relations within 0.05% of the previous rule
+everywhere; abort 2 trades another 0.07-0.21% of relations for another
+0.2-2.1% of relations per second, and is the most relations per second on
+every job with a 3LP side here. **Kyle chose 2** (2026-10-21), so it is the
+default (`COF_AUTO_ABORT`); `--cof-abort 3` restores the conservative one.
+
+### Code review, and what changed after the measurements above
+
+A `/code-review xhigh` of the change found no fault in the measured paths, and
+these fixes went in after the end-to-end runs (none changes what a measured
+job runs, except the default):
+
+- **Which side is 3LP.** `ceil(mfb/lpb) >= 3` alone calls lpb 31 / mfb 64 a
+  3LP side, though with every prime above lim ~2^27 its cofactors hold at most
+  two primes; the abort rule there would drop unsplit 2LP records (~60% of
+  which split). `cof_is_3lp` now also requires `mfb > 3*log2(lim)`. It decides
+  both the ladder's 3LP step and the abort rule. Every job measured here is
+  unchanged by it.
+- **Abandoned records are counted apart** (`k_cof_abandon_count`, a "has
+  split" buffer per side) and the stuck-rate warning reads only budget-
+  exhausted ones. Counted together, a healthy abort-2 band read 24-41% stuck
+  and the SNFS-301 rational-3LP variant tripped the one-third warning in all
+  three of its abort-2 runs; its advice (raise `--cof-budget`) no longer applied to an ECM side
+  either.
+- `--cof-abort N > 0` is refused where no side is 3LP ECM, as `--ecm-b2` is
+  under rho; `--cof-budget` with no rho side gets a note. The per-record byte
+  is not written when the rule cannot fire (N at or above the rounds).
+- `cf_sched_t` points at its side's `cf_ecm_dev_t` instead of four hand copies
+  of its fields; the eligibility rule is resolved once (`cof_abort_side[]`).
+- The cofcheck cases now fail if the feature breaks: one side's B1 of 2 must
+  cut that side's yield (10 and 17 relations, against 37 -- a plan wired to the
+  wrong side leaves 37), and on a weak plan abort 1 must give exactly 13 of the
+  rule-off run's 24, a subset, with 1,506 abandoned. 68 PASS.
+- The PTX carry chains' "bit for bit" claim now states its precondition
+  (operands reduced, < n -- the only kind passed); stale `--help`, comments,
+  the B1 table above lpb 41 (1120 from 42), and the checkpoint-refusal advice
+  (which now names the cofactor settings) were corrected.
+
+**Not done:** re-sweeping B1 and curves under the abort rule. Later rounds
+are now nearly free on a 3LP side, which may move the best round-1 effort.
+
+### Re-sweep under the abort rule: the defaults stand
+
+With abort 2 the default, Kyle asked for the 3LP effort to be swept again.
+Later rounds now carry only partly split records, so the best round-1 effort
+might have moved. Evidence in `../work/lpbecm/` (`sweepab.py`, `ab.tsv`;
+`retimeab.sh`, `abretime.tsv`; `e2e3.sh`, `e2e3.txt`).
+
+**Batches.** The ten 3LP batches (lpb 29-36: c135, c183, I16), side 1's plan
+alone. Side 0 is held at a saturating B1 (`--ecm-b1-0 1120`), and its
+split/dead/stuck was identical in every one of the 630 sweep and 180 re-time
+rows, so only side 1 moved. Re-timed against the default (the ladder B1, 8 x 4,
+abort 2), 3 repeats:
+
+| side 1 | 3LP queue cost | relations lost |
+|---|---:|---:|
+| 8 x 6 | +0-4% | 0-0.035% fewer |
+| 10 x 4 | +11-16% | 0.04-0.2% fewer |
+| 6 x 6 | -12-16% | 0.18-0.6% more |
+| one B1 step lower, 10 x 4 / 8 x 6 | -2-7% / -13-18% | 0.0-0.22% / 0.2-0.7% more |
+
+So the trade runs smoothly in both directions. Weighting the cost by each real
+job's 3LP-queue share of wall (I16 3.8%, c183 7.9%, SNFS-301 10.9%, AS276
+15.5%) suggested less 3LP effort might be worth 0.5-2.5% relations per second
+on the larger-share jobs. That is first order only: curves and rounds are
+shared with the 2LP side.
+
+**End to end** (`e2e3.sh`, eight jobs, three interleaved rounds, host load
+~1.4), relations per second and relations against the default:
+
+| | c183 | c194 | I16 | AS276 | SNFS-301 | SNFS-301, 3LP r | c135 / c147 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| no 3LP step, 8 x 4 | +0.6% / -0.32% | -0.2% / -0.72% | +0.1% / -0.38% | +2.1% / -0.88% | +1.5% / -0.38% | -0.4% / -0.73% | (no 3LP side) |
+| no 3LP step, 8 x 6 | -0.1% / -0.28% | -0.7% / -0.53% | 0.0% / -0.30% | +0.8% / -0.55% | +0.8% / -0.26% | -0.5% / -0.58% | rel/s +0.9% / -0.2% (noise) |
+| 6 x 6 | +0.6% / -0.23% | -0.4% / -0.46% | +0.1% / -0.33% | +0.7% / -0.44% | +0.7% / -0.26% | -0.6% / -0.45% | rel/s +1.2% / +0.8% (noise) |
+
+("No 3LP step" runs the 3LP side at the 2LP ladder B1 for its lpb. On a
+2LP-only job, 8 x 6 is just two more rounds.)
+
+**No alternative wins across the board,** and every one costs 0.2-0.9% of
+relations. Lower 3LP effort pays only where the 3LP queue is the largest share
+of the wall (AS276 +2.1%, SNFS-301 +1.5%). It loses on c194 and on SNFS-301
+with 3LP rational. Two more rounds also cost the 2LP side: under 8 x 6 its
+queue is +10-13% on every mixed job. **The defaults stay: the ladder
+B1 with the 3LP step, 8 curves, 4 rounds, abort 2.** If a job's 3LP queue is a
+large share of its wall, `--ecm-b1-1` (or `-0`) one ladder step lower is the
+knob to try. A rule that chose it from the measured share is possible, but is
+not built.
+
+## Finding 127 — after findings 125-126: cofactorisation 2.1-3.6x faster than HEAD 3537cdd, wall 11-25% faster on every job with a 3LP side, and the NFS@Home I16 now runs at 101.5% of cado-gpu's rate with its small-prime skip off (it was 89.9%). c135 is still behind, at 72.5%, and that figure is the least certain
+
+**Date:** 2026-10-21, evening. Card free, client not running. Builds: OLD =
+`git archive` of HEAD `3537cdd` (C cofactor arithmetic, rho on 2LP sides,
+ECM B1 200/300 x 12 on 3LP), NEW = the tree (`f37fe64d`: findings 125 and
+126, abort 2). cado-gpu as in finding 124, `GLAS_SKIP_BOUND=0`, same WU and
+q range, same commands. Evidence: [`../work/h2h-20261021/`](../work/h2h-20261021/)
+(`run.sh`, `run.txt`, `runs.csv`). Three interleaved rounds per job.
+
+| job | cofactor ms/q, old -> new | elapsed s, old -> new | relations | rel/s |
+|---|---:|---:|---:|---:|
+| c135 (2LP) | 0.23 -> 0.11 (-53%) | 24.76 -> 21.34 (-13.8%; per-q -3.2%) | -0.002% | +16.0% |
+| c147 (2LP) | 0.38 -> 0.14 (-62%) | 20.37 -> 20.07 (-1.5%) | -0.005% | +1.5% |
+| c183 | 13.97 -> 4.32 (-69%) | 35.74 -> 28.32 (-20.8%) | -0.087% | +26.1% |
+| c194 | 43.23 -> 13.10 (-70%) | 63.24 -> 54.58 (-13.7%) | -0.238% | +15.6% |
+| NFS@Home I16 | 29.03 -> 8.21 (-72%) | 64.42 -> 57.01 (-11.5%) | -0.136% | +12.8% |
+| AS276 (C208) | 112.26 -> 34.25 (-70%) | 58.69 -> 44.20 (-24.7%) | -0.289% | +32.4% |
+| SNFS-301 | 82.75 -> 23.52 (-72%) | 49.72 -> 37.18 (-25.2%) | -0.119% | +33.6% |
+| SNFS-301, 3LP rational | 24.87 -> 7.03 (-72%) | 34.53 -> 30.23 (-12.4%) | -0.169% | +14.0% |
+
+**Against cado-gpu, skip off** (host load 2-6 for these two jobs):
+
+| job | cado-gpu | old | new | new / cado-gpu |
+|---|---:|---:|---:|---:|
+| NFS@Home I16 | 23,292 rel in 57.45 s: 405.5/s | 364.7/s (89.9%) | 411.6/s | **101.5%** |
+| c135 | 592,535 rel in 15.20 s: 38,983/s | 24,363/s (62.5%) | 28,258/s | **72.5%** |
+
+- **Cofactor time is device time**, untouched by host load. The c147 to
+  SNFS-301 rows overlapped host load ~14 (other work started during the run).
+  Both builds were interleaved under it, so their ratios stand, but absolute
+  times are inflated.
+- **I16 is the clean comparison.** It is GPU-bound, ran quiet, has no
+  q-pipeline, and its per-q and elapsed figures agree (-11.6% / -11.5%).
+- **c135 is not clean.** Its elapsed gain (-13.8%) is four times its per-q gain
+  (-3.2%). Under `--q-pipeline` the per-q spans overlap, so their sum
+  over-counts and only elapsed is real throughput. But the sessions behind
+  findings 125-126 put the c135 elapsed gain at a few percent, and this
+  session's cado-gpu ran 9% faster and the old build 6% slower than in
+  finding 124 (1.37x then, 1.60x against the old build here). So read c135 as
+  cado-gpu 1.38x-1.5x ahead. A quiet re-run with ABBA ordering would settle
+  it.
+
+<a id="finding-128"></a>
+## Finding 128 — the factor base's 262,144-entry slice cut took apply's third block per SM on any factor base past ~30M entries a side: 2,1147+ (alim = rlim = 600M, the NFS@Home Cunningham job Greg is running with this code) lost 16-18% of apply and 5-6% of wall on a 5070. Slices now start only where the log changes, 15-26 a side on every job measured, and the cells are identical by construction. The same job also overflows the side-0 record index
+
+**Date:** 2026-10-21, evening. RTX 5070, card free for the measurements,
+host load ~14 (CPU ECM). Builds: sm_120 copies of `2e05b9d` plus the k_apply
+comment fix below (`base/`) and the same with the cut off (`nocut/`).
+Evidence: [`../oracle/slicecut-20261021/`](../oracle/slicecut-20261021/),
+which also holds the landed build's gates, timing, ncu readings and review
+for both findings (work dirs `work/tinytab/`, `work/land127/`). The slice
+counter `hitcount.c` and the working notes (`NOTES.md`, sections 2, 7 and 8)
+are in [`../oracle/tinyfold-20261021/`](../oracle/tinyfold-20261021/).
+
+### Apply's shared-memory budget, read from the card
+
+k_apply's dynamic shared memory is `2^log_region * 2 + nslice_pow2 * 2`: the
+cells, plus the log table indexed by the slice ID each bucket record carries.
+Three 512-thread blocks per SM is what `__launch_bounds__(512, 3)` and finding
+75's −12.6% assume. The card reports 102,400 B of shared memory per SM and
+1,024 B reserved per block (`devattr.c`, driver API, no context), and NVIDIA's
+`cuda_occupancy.h` rounds each block's total up to 128 B (`occ.cpp`). So three
+blocks need at most **33,024 B** of dynamic shared memory: at `--region 14`,
+`nslice_pow2 <= 128`. The comment above k_apply said 512 slices fit; it left
+out the reserve and is corrected. sm_86 and sm_89 have the same 100 KB,
+reserve and granule, so every consumer Ampere, Ada and Blackwell card in a
+>= 9 GB NFS@Home queue is in the same position (`occarch.cpp`); a Turing
+2080 Ti (64 KB per SM) runs one block whatever the slices, an A100 three.
+(cuobjdump shows `SHARED:1024` for k_apply on sm_90 and sm_120 only and 0 on
+sm_75-sm_89: that is the reserve recorded in the cubin, not a second
+kilobyte. Finding 110's 99.5% of warp slots at I16 and the cliff below both
+agree with one reserve.)
+
+### Slice counts grew with the factor base
+
+`fb_build_slices` started a slice at every log change and every 262,144
+entries, "the original layout used by the CUDA path". Counted by
+`hitcount --slices-only` (the bench's own loaders, `fb_restrict`, the job's
+scales):
+
+| job | bucketed entries, side 1 / side 0 | slices, old | slices, new |
+|---|---|---:|---:|
+| c135 | 0.79M / 0.60M | -- | 18 / 26 |
+| c183 | 7.60M / 3.95M | 44 / 37 | 16 / 22 |
+| C194 | 13.2M / 8.97M | 65 / 55 | -- |
+| AS276 (C208) | 14.6M / 10.1M | 70 / 59 | 15 / 21 |
+| SNFS-301 | 12.4M / 12.4M | 65 / 66 | -- |
+| NFS@Home I16 | 16.3M / 11.1M | 76 / 63 | 15 / 21 |
+| 2,1147+ | 31.3M / 31.3M | **138 / 137** | 19 / 18 |
+
+Old: entries/262,144 plus the 14-20 log changes, so 128 slices came at ~30M
+entries on a side, a bound of ~580M. I16, C194 and AS276 sat at 128 (padded)
+with zero bytes to spare; 2,1147+ padded to 256, 33,280 B per block, two
+blocks per SM.
+
+### Nothing reads the cut
+
+The slice ID's only consumer is k_apply's log lookup: fill writes it into each
+bucket record's high bits (`(xl & offmask) | (sl << 16)`), apply reads
+`lut[(r >> 16) & (nslice - 1)]`, and the CPU replay behind `--verify` maps it
+through the same table. The side-0 resieve finds primes through its own
+record index (finding 119), the harness's layout B cuts its own slices
+(`build_slices_b`, comments updated), and fbtest tests only the 16-bit ID
+limit. So a slice now starts only where the log changes: one per distinct
+log, padding to 32 at most, **32,832 B per block at `--region 14` on every
+job above, 192 B under the cap**, and a larger factor base no longer moves it.
+
+### What it cost 2,1147+ (`cliff.sh`, `cliff.txt`)
+
+10 special-q from q = 300M, base against nocut, median of 3 rotated rounds,
+relations byte-identical in every run (567):
+
+| | base | slices at log changes | change |
+|---|---:|---:|---:|
+| 2,1147+ apply, single-queued | 73.0 ms/q | 59.6 | **−18.4%** |
+| 2,1147+ wall, pipelined | 265.4 | 251.5 | **−5.2%** (−4.6, −5.3, −4.5) |
+| NFS@Home I16 apply (control: three blocks either way) | 70.9 | 71.5 | +0.8% |
+| NFS@Home I16 wall | 169.3 | 168.2 | −0.6% |
+
+The loss is larger than finding 75's 12.6% for the third block (that was a
+C194 under different code); the control is flat within the ~1% difference two
+binaries of the same path show.
+
+### The side-0 record index runs out on 2,1147+ (`rs.*.out`)
+
+Finding 119's index holds `cap / 2` = 5,787 records per region on this job
+and was full in 28 of 40 slabs, which walk the factor base instead (I16 120
+of 120 and AS276 800 of 800 from records). `--resieve-scan-cap 11574` (= cap):
+40 of 40 from records, resieve + scatter 29.0 -> 18.6 ms/q, wall 252.1 ->
+245.3 (−2.7%), relations identical -- but device memory 8.48 -> 10.13 GB of
+11.91 pipelined. 2,1147+ runs in a >= 9 GB queue (Kyle), where the second q
+is granted only when `cudaMemGetInfo` shows it fits with `PIPE_VRAM_MARGIN`,
+and this job needs 6.6 GB single-queued, 8.5 pipelined. So the index wants
+sizing from what regions actually hold, not doubling. Not done here.
+
+### Landed (2026-10-21, night), with finding 129
+
+Both changes in one fat build of the tree, `38bb3d30` (`land.diff`, 5 files),
+gated overnight on a card shared with msieve, so correctness only
+(`night.sh`, `night.txt`):
+
+- build: the tree's sources, six archs, no warnings; every k_apply entry on
+  every arch (66) at <= 40 registers with no stack;
+- `--verify-only` 3 OK; fbtest passes;
+- 2,1147+ recounted from the built source: 19 / 18 slices, padded 32 / 32,
+  32,832 B per block. (`night.sh` itself scored this check FAIL: it parsed the
+  "bucketed entries" line instead of the `nslice_pow2` line. Fixed afterwards;
+  `slicecheck.sh` re-ran it on the same output, PASS. It is the run's only
+  failure.)
+- apply cell parity (`--verify`): 0 cells differ in 11 cases -- the 8 above
+  plus 2,1147+'s 600M factor base on both sides, folded and not;
+- 2,1147+, 10 q at 300M: relations byte-identical to the base build's,
+  single-queued and pipelined, fold on and off (567);
+- abcheck 36/36 identical at the default and 36/36 with `--no-tiny-fold` on
+  NEW's pipeline runs;
+- `make check` 117 PASS, 0 FAIL; fillcheck all arms byte-identical.
+
+Installed as `bench/bench` with no client running; the binary it replaced,
+`f37fe64d` (the fat build of `2e05b9d`), is kept as
+`work/land127/bench.f37fe64d`.
+
+**ncu, one 2,1147+ apply launch** (`ncuocc.sh`, `ncu.base.txt`,
+`ncu.new.txt`): `f37fe64d` 33.28 KB dynamic shared memory per block, Block
+Limit Shared Mem **2**, theoretical occupancy 66.67%; `38bb3d30` 32.83 KB,
+Block Limit Shared Mem **3** (registers and warps also 3), theoretical 100%,
+achieved 99.41%.
+
+**Timing, 2026-10-22 morning** (`timing.sh`, `timing.txt`,
+`timing.summary.txt`, `i16more.txt`, `c1147more.txt`): card free, host load
+2-5, client not running. base = `f37fe64d`; slices = `38bb3d30
+--no-tiny-fold` (this finding alone); new = `38bb3d30` (with finding 129).
+Rotated order; relations byte-identical across the arms in every run.
+
+| single-queued apply, median of 3 | base | slices | new |
+|---|---:|---:|---:|
+| c135 | 1.163 ms | −0.6% | −4.0% |
+| NFS@Home I16 | 72.45 | −2.3% | −7.8% |
+| 2,1147+ | 72.00 | −15.8% | −18.2% |
+
+| pipelined wall (COMPLETE) | base | slices | new | new against base, by round |
+|---|---:|---:|---:|---|
+| c135, 3 x 1500 q | 3.55 ms | −0.6% | +0.6% | −0.8, +0.6, −8.5 |
+| C143, 3 x 1000 q | 5.89 | +0.2% | −1.2% | −3.3, −1.2, +2.8 |
+| c183, 3 x 100 q | 42.45 | +1.9% | −2.9% | −3.0, −4.1, −0.1 |
+| NFS@Home I16, 6 x 60 q | 157.3 | +0.1% | **−4.5%** | −9.1, −2.5, −5.5, −0.3, −5.9, −2.5 |
+| C194, 3 x 20 q | 167.5 | −0.6% | −3.1% | −3.1, −3.7, −5.7 |
+| AS276 (C208), 3 x 20 q | 187.0 | +0.6% | −3.6% | −13.2, −3.6, −6.9 |
+| SNFS-301, 3 x 20 q | 170.6 | −1.1% | −1.6% | −1.7, −2.9, +3.1 |
+| 2,1147+, 4 x 40 q | 241.9 | **−6.0%** | **−6.8%** | −9.1, −5.8, −6.8, −6.3 |
+
+- **Only 2,1147+ moves on slices alone**, as the occupancy says: every other
+  job already had three blocks, and their slices arm reads within ±2%.
+- **The short runs could not resolve the wall.** I16 at 3 x 30 q read +0.7%
+  (−3.9, +1.2, +3.7: in-loop wall scattered 145-152 ms/q for one binary)
+  although its apply stage fell ~6% in every round; six rotated rounds of
+  60 q settled it. 2,1147+ at 3 x 10 q read −8.6% (−0.4, −11.3, −2.3): the
+  final cofactor flush is ~50 ms/q of a 10 q band; 40 q settled it. Both
+  short-run tables are kept in `timing.summary.txt`.
+- One 2,1147+ single-queued run (slices, round 1) spent 106 ms/q
+  "unaccounted" on the host against ~5 in every other; GPU stages normal, so
+  a one-off host stall. The median is unaffected.
+
+<a id="finding-129"></a>
+## Finding 129 — the small sieve's power-of-two moduli <= 32 are added at apply's init as one word per thread instead of walked (`--tiny-fold`, now the default): apply −3.8% (c135) to −7.8% (I16), pipelined wall −2.8% to −3.5% on c183, I16 and C194, cells identical by construction. Behind it, a census of which tiny moduli carry the hits, what removing them is worth at most (−10% / −15% of apply), and why a full periodic table for them cannot fit at I16
+
+**Date:** 2026-10-21. Card free, host load ~14 (CPU ECM). Builds: sm_120
+copies of `2e05b9d` plus the k_apply comment fix (`base/`), with the fold
+(`fold/`), and with entries dropped for timing only (`omit/`). Evidence:
+[`../oracle/tinyfold-20261021/`](../oracle/tinyfold-20261021/) (work dir
+`work/tinytab/`, `NOTES.md`); the landed build's gates, timing and review are
+with finding 128's, in [`../oracle/slicecut-20261021/`](../oracle/slicecut-20261021/).
+
+### Where this came from
+
+STATUS item 8b (pattern-sieve the tiniest moduli) was "open, and harder than
+it looks": one modulus composed word-wide saves nothing at two 16-bit cells
+per word, and summing all tiny moduli per word was expected to pay residue
+arithmetic per (entry, word). An outside review proposed combined periodic
+tables for 2, 3, 5 and 7 (period 420 cells, 840 B) and a gated side-0 apply
+(norms evaluated only under side 1's survivors -- STATUS item 10's lazy norm
+with side 1's bitmap as the floor, never tried). This finding measures the
+first before building anything.
+
+### Which moduli carry the hits (`hitcount.c`, `census.sh`, `census.*.txt`)
+
+A host-only census builds each side's line-sieved table per real special-q
+as `pipe_side_prepare_q` does (`fb_split_small`, `pl_transform_fast` to the
+effective modulus m, row divisor g) and counts sieve_small's hits under
+`ss_setup`'s rules, `--sieve-skip` even rows included. It reproduces the
+harness's update count exactly (c135 q 7000033, skip off: 254.7M / 108.4M
+against 2.546e8 / 1.084e8). T420 = m in {1,2,3,4,5,7}; pow2 = m in
+{1,2,4,8,16,32}:
+
+| job | side | block-tier hits/pos | T420 share of block hits | of block entries | pow2 share of block hits |
+|---|---|---:|---:|---:|---:|
+| c135 | 1 / 0 | 4.32 / 1.56 | 67.7% / 61.0% | 32.6% / 26.3% | 37.9% / 39.3% |
+| C143 | 1 / 0 | 3.98 / 1.57 | 61.6% / 64.4% | 25.8% / 29.8% | 27.4% / 42.3% |
+| c183 | 1 / 0 | 5.41 / 1.56 | 61.7% / 62.7% | 30.7% / 29.5% | 35.9% / 38.7% |
+| I16 | 1 / 0 | 5.07 / 1.56 | 66.0% / 58.6% | 30.7% / 25.0% | 44.1% / 34.0% |
+| C194 | 1 / 0 | 4.58 / 1.56 | 61.7% / 59.9% | 29.4% / 25.0% | 38.5% / 38.6% |
+| AS276 | 1 / 0 | 5.44 / 1.57 | 62.0% / 66.4% | 30.2% / 32.7% | 39.7% / 45.4% |
+
+Entries with m = 1 (every position of the rows g divides) alone are 0.44-0.95
+hits per position on side 1. **Hit share is not instruction share:** finding
+110's per-line export (`work/applyprof/c183_apply_L0.csv`) puts the block
+tier's per-entry lines at ~16 warp instructions per (entry, warp) per region
+and the hit loop at ~11-12 per warp-iteration (its 95.6M iterations against
+the census's 91.8M for c183 side 1). Per-entry work is ~40% of the block
+tier, so T420 is about half its instructions, ~10% of apply before any
+replacement cost.
+
+### Headroom (`ptxas.txt`; `devattr.txt` and `occ.txt` are in slicecut-20261021)
+
+Registers: every pipeline k_apply instance at 40 of 40 under
+`__launch_bounds__(512, 3)`, no spill. Shared memory: finding 128's budget --
+at the time I16, C194 and AS276 had **zero** bytes to spare and c183 one 128 B
+granule, so neither an 840 B table nor one in place of the log table
+(32,768 + 840 B) kept three blocks. Only c135 and C143 (2^13 regions, 16 KB
+free) had room.
+
+### What removing them is worth at most (`omit.sh`, `omit.summary.txt`)
+
+`TINY_OMIT` drops entries by effective modulus (wrong output, timing only).
+Single-queued apply, median of 3 rotated rounds:
+
+| job | base | without pow2 | without T420 |
+|---|---:|---:|---:|
+| c135 | 1.151 ms | 1.041 (−9.6%) | 0.980 (−14.9%) |
+| c183 | 16.402 | 14.772 (−9.9%) | 13.909 (−15.2%) |
+| I16 | 70.086 | 62.890 (−10.3%) | 60.019 (−14.4%) |
+
+### The fold
+
+In k_apply's init loop thread `tid` writes cells `CPW*tid + c + k*CPW*nth`.
+An entry whose step in a row divides `CPW*nth` therefore meets the same cells
+of every word that thread writes: its hits are ONE constant word per thread.
+Powers of two up to 32 have step m in every row (an even modulus keeps it
+under `--sieve-skip`), and m = 1 has step 1, or 2 in a skipped even row;
+`nth` is a multiple of 32, so 64 divides `CPW*nth`. `ss_fold_front` (host,
+both callers, after the sort, before the tiers) moves those entries to the
+front of the table; `ss_fold_word` sets them up lane-parallel with `ss_setup`
+and reads them by shuffle, as the block tier does, and returns the thread's
+word; k_apply adds it as init stores each word, and the block tier starts
+after them. Integer adds, so the cells are identical. No shared memory, no
+barrier; every k_apply instance still at 40 registers (38 for two 8-bit
+ones), no spill. `--no-tiny-fold` leaves the table and path exactly as before.
+
+The fold still pays each entry's setup and a per-entry loop in every warp,
+about what the walk's per-entry work cost, so it saves the hit loop and not
+the per-entry overhead the ceiling also removed: about three quarters of the
+ceiling at I16, under half at c135, whose 2^13 regions pay per-entry work
+twice as often per position.
+
+### The sm_120 prototype (`foldgate.txt`, `foldtime.summary.txt`)
+
+Gates, 0 failed: `--verify-only`; apply cell parity (`--verify`: one region
+replayed on the CPU from every small-sieve entry) 0 cells differ in 8 cases,
+both sides, I13/I15/I16, a 2^10 region, 96- and 160-thread blocks, 8-25
+entries folded, and a `--no-tiny-fold` control; abcheck 36/36 identical fold
+on and 36/36 with `--no-tiny-fold`; `make check` 117 PASS.
+
+Timing, median of 3 rotated rounds, relations identical in every arm:
+
+| job | apply, single-queued | pipelined wall | wall by round |
+|---|---:|---:|---|
+| c135 | 1.151 -> 1.102 (−4.3%) | 3.91 -> 3.86 (−1.3%) | −0.3, −0.3, −3.6 |
+| C143 | 2.348 -> 2.258 (−3.8%) | 6.45 -> 6.38 (−1.1%) | −4.2, +10.4, −1.1 |
+| c183 | 16.400 -> 15.329 (−6.5%) | 44.49 -> 43.25 (−2.8%) | −3.3, −2.5, −3.0 |
+| I16 | 70.060 -> 64.589 (−7.8%) | 164.88 -> 159.07 (−3.5%) | −3.8, −2.2, −3.3 |
+| C194 | 68.721 -> 63.946 (−6.9%) | 175.95 -> 171.05 (−2.8%) | −3.4, −2.8, −2.4 |
+
+The fold binary with `--no-tiny-fold` read 0.3-1.3% under base in apply on
+every job: the code-layout floor between two binaries of one path.
+
+### Next
+
+- **3, 5 and 7** (another ~5% of apply at the ceiling) rotate per step and need
+  a table. Finding 128 leaves 192 B per block at `--region 14`, room for
+  {3,5} (15 words) and {7} (7 words) with one barrier after the build.
+- **Side 0's norm only under side 1's survivors** (item 10 with side 1's bitmap
+  as the floor): measure side 1's survivor density first. Lazy-norm designs
+  4-5 lost on issue efficiency with no new barrier, so that is the risk.
+- **The per-entry overhead** the fold keeps (the rest of its ceiling).
+
+### Landed
+
+With finding 128, in fat build `38bb3d30`, installed as `bench/bench`; its
+gates and timing are listed there. The fold is on by default wherever the
+small sieve runs, the pipeline's banner says so (`--tiny-fold: ...`), and
+`--no-tiny-fold` walks every modulus as before. On the landed fat build the
+fold's own share (new against slices) is apply c135 −3.4%, I16 −5.6%, 2,1147+
+−2.8%, and pipelined wall I16 −4.6% over six 60 q rounds; 2,1147+ gains
+little from it (−0.8% wall) because x^7 + 2 gives it few power-of-two
+entries (4 folded on side 1 in the `--verify` case, against 24 on c183).
+
+### Review (`/code-review xhigh`, 2026-10-22), for findings 128 and 129
+
+No live correctness bug: the review traced the fold against the walk (entry
+sets, row and offset setup, `--sieve-skip` even rows, both-even cells, slabbed
+rows, carries, every launch site) and found nothing beyond the log lookup and
+the CPU replay reading the removed cut. Eleven hazards and cleanups; nine
+fixed:
+
+1. **nfold <= nblk was assumed, not enforced.** A folded m <= 32 must sit in the
+   block tier's leading run, or the warp tier walks entries init already
+   added (silent double counting if SS_BLOCK_CUT were tuned to 32).
+   `static_assert(SS_FOLD_MAX < SS_BLOCK_CUT)`.
+2. **`ss_fold_front` turned the fold off silently on a failed malloc** while the
+   banner said it was on, and (5) repeated the sort's scatter. Gone: both
+   callers' stable sort now takes the key `ss_order_before` (folded entries
+   first, then modulus), which gives exactly its output with no allocation,
+   and `ss_fold_count` reads nfold off the front.
+3. **A comment claimed `--verify` runs the pipeline's whole path.** The harness
+   passes `sieve_skip` 0, so the fold's even-row branches are covered only by
+   relation-level identity (abcheck's pipeline cases, the 2,1147+ runs). Said
+   so.
+4. **The third-block cliff was still undetectable at run time.** The pipeline's
+   banner now prints apply's blocks per SM from the device's occupancy
+   calculation, with "shared memory is the limit" when it is.
+8. **`--no-tiny-fold` under `--no-smallsieve` changed nothing** and was
+   accepted; refused now, like bench_main's other no-op flags.
+9. **No test guarded finding 128.** fbtest's "slices cut only at log changes":
+   600,000 entries in three log runs must be three slices, 300,000 of one log
+   one. It fails on the old fb_load.c and passes on the new.
+10-11. **Stale comments:** fill's slice hint "would recover the prime" (a slice
+   is now every prime with one log); fb_load.c named apply as the slice ID's
+   only reader (the CPU replay also decodes it). Two over-long lines wrapped.
+
+Deferred: (6) the fold's setup could compute c0 for its power-of-two moduli
+directly, without `ss_first` and its 64-bit fallback for m = 1, and load
+`slp` with the other four words -- a cut to the per-entry cost that keeps
+the fold under its ceiling; it needs timing, so with stage B. (7) With slices
+one per log, fill could write the log itself into each record's high bits:
+apply would read `r >> 16` and need no table, and the 2 B-per-entry slice
+array (62 MB per side at 2,1147+) would go. A separate change.
+
+Gates for the reviewed tree (slicecut-20261021's `review/review.sh` and
+`review/review.txt`, fat
+build `47f20cc2`, card shared with another process, correctness only), 0
+failed: night.sh's checks unchanged -- six archs, no warnings, all 66 k_apply
+entries <= 40 registers with no stack; `--verify-only`; fbtest; 2,1147+
+recounted at 19 / 18 slices; cell parity 11/11; 2,1147+ relations identical
+four ways; abcheck 36/36 at the default and 36/36 with `--no-tiny-fold`;
+`make check` 118 PASS; fillcheck -- plus the new fbtest case, the banner
+reading "apply: 3 blocks of 512 threads per SM, 32832 B shared memory each"
+on 2,1147+ (both modes) and I16, and `--no-smallsieve --no-tiny-fold`
+refused. The table the sort now produces is the one `ss_fold_front` did, so
+the timing above stands. Installed as `bench/bench`; `38bb3d30` is kept as
+`work/land127/bench.38bb3d30`, and `f37fe64d` as before.
+
+<a id="finding-130"></a>
+## Finding 130 — bucket records carry log p: fill writes each prime's log into the record's high bits and apply adds `r >> 16`, so the slices, their table in apply's shared memory and the 2 B-per-entry slice array are gone. Output identical, speed unchanged within ~1%; apply's shared memory is the cells alone (256 B spare at `--region 14`), which is what makes room for finding 131
+
+**Date:** 2026-10-22. Builds: sm_120 copies of `3ca7fc7` (`work/logrec/`,
+`work/stageb2/`), then the fat build of the tree (`work/land130/`). Evidence:
+[`../oracle/logrec-20261022/`](../oracle/logrec-20261022/); the timings and the landed
+build's gates are with finding 131's, in [`../oracle/tinytable-20261022/`](../oracle/tinytable-20261022/).
+
+Finding 128 left slices one per log value, 15-26 a side, so a slice ID had
+become an index into a table of at most 32 logs (finding 129's review, item
+7). The record now carries the log itself (8 bits, in the field that held the
+16-bit slice ID; fill reads it from a 1-byte array of `fb->logp`); `k_apply`
+reads `r >> 16`, the CPU replay behind `--verify` likewise. Gone:
+`fb_build_slices` and its two fbtest cases (a test of a format that no longer
+exists), `report_slice_build_error`, the per-block log table and its load
+loop, the `uint16_t` slice array (now `uint8_t` logs: 31 MB less per side at
+2,1147+). Layout B, a harness experiment with its own record format, keeps
+its own slicing.
+
+- **apply's dynamic shared memory is the cells**, 32,768 B at `--region 14`,
+  256 B under the three-block cap (finding 128), whatever the factor base.
+- **gates** (`work/logrec/gate.txt`, sm_120), 0 failed: cell parity 11/11,
+  2,1147+ relations identical four ways, abcheck 36/36 at the default and
+  36/36 with `--no-tiny-fold`, `make check` 116 PASS (118 less the two slice
+  cases), fillcheck, the banner at 32,768 B and three blocks.
+- **speed**: single-queued apply against the installed fat HEAD over two
+  four-round timings, c135 +0.1 / −0.5%, c183 −0.9 / −0.5%, I16 +0.8 / +0.7%,
+  C194 −0.1 / +0.9%, 2,1147+ 0.0 / +0.3% (`work/stageb/timing/summary.txt`,
+  `work/stageb2/timing/summary.txt`, both sm_120-only builds against a fat
+  one). Fewer instructions per bucket record, but nothing measurable.
+
+### Landed (2026-10-22), with finding 131
+
+In fat build `b7d0608f` of the tree (`work/land130/`), installed as
+`bench/bench`; gates and timing are listed under finding 131. With
+`--no-tiny-table` (this finding alone) the landed build read +0.4% to +2.9%
+of single-queued apply against HEAD's fat build in every round at I16 and
+2,1147+ -- but on 2,1147+ the default runs the very same path (its tables
+are off by finding 131's rule) and beat that arm in every round, and ncu at
+locked clocks put the kernel within 0.2% of HEAD's on a 2,1147+ slab (side 1
+−0.6% instructions, side 0 +0.3%; `../oracle/tinytable-20261022/landed/ncu.c1147.txt`). Read it as
+neutral, with a ~1-2% floor between arms in this harness.
+
+<a id="finding-131"></a>
+## Finding 131 — the small sieve's moduli 3, 5, 7 and 9 from two per-region tables added at apply's init (`--tiny-table`, now the default): apply −2.6% (I16) to −4.5% (c183) where they engage, every round, output identical. The first build lost its saving to a barrier where two warps built while fourteen waited; every warp now takes an equal share, and the tables go only where they carry at least one hit per position
+
+**Date:** 2026-10-22. Card shared with msieve for the gates, free for timing
+and ncu. Builds: sm_120 (`work/stageb/`, first build; `work/stageb2/`,
+second), then the fat build of the tree (`work/land130/`). Evidence:
+[`../oracle/tinytable-20261022/`](../oracle/tinytable-20261022/).
+
+### The tables
+
+Finding 129's census put 3, 5 and 7 at 24-33% of block-tier hits and 9 at
+another 1-7%. Odd moduli rotate through a thread's init words, so unlike the
+powers of two they need a table; finding 130's 256 B fit two: A, 45 words,
+for m in {3, 5, 9} (period lcm(9, 5) = 45), and B, 7 words, for m = 7 --
+208 B. Every step such an entry can have in a row (m, or 2m in a
+`--sieve-skip` even row: 3, 5, 9, 6, 10, 18 and 7, 14) divides CPW*45 or
+CPW*7, so init's word w adds `A[w % 45] + B[w % 7]`. The sort key gains a
+third group so these entries sit right after the folded ones and the block
+tier starts past both; per-row setup is `ss_setup`, so even rows and row
+divisors are the walk's. `--no-tiny-table` walks them.
+
+### First build: saved instructions, lost issue slots (`work/stageb/`)
+
+Warps 0-1 built all 52 words (one per lane, the entries shuffled as in the
+fold) behind a barrier. Timing, four rounds, apply against HEAD: c135
++1.0%, c183 −1.6%, I16 +0.4%, C194 +0.1%, **2,1147+ +2.9%** (every round
++2.8 to +3.0). ncu on I16's slab 0 (`work/stageb/prof/`): side 1's
+instructions fell 6.0% (4.74e9 -> 4.46e9) but issue slots busy fell
+90.1% -> 85.8%, and the barrier's share of stall samples rose 5.8% -> 9.5%
+(side 0: 4.7% -> 8.7%), on the lines of the build's barrier: fourteen warps
+waited while two built. The pattern of finding 104's lazy norms, with the
+cause in plain sight this time.
+
+### Second build (`work/stageb2/`)
+
+- **Every warp takes a share**: clear the 52 words, barrier, warp w takes
+  entries w, w + nwarps, ...; each lane runs the same setup and lane k adds
+  hit k with a shared atomic (<= 30 per entry at CPW 2); the caller's
+  barrier follows. Balanced work, so the warps reach the barriers together.
+- **Tables only where they pay**: init reads two table words per word
+  whatever they hold, so `ss_tab_count` returns 0 unless the tabled entries'
+  expected hits, sum of 1/(m g), reach 1 per position. One root each of 3,
+  5, 7 and 9 is 0.79: a rational side, or both sides of 2,1147+'s x^7 + 2.
+  In practice the tables go to algebraic sides with several roots (c183's
+  side 1: 16 entries); below the bar the entries stay put and are walked.
+- Shared memory 32,976 B with the tables (sized whenever the option is on),
+  three blocks; every k_apply instance at <= 40 registers, no spill.
+
+ncu, I16 slab 0 (`work/stageb2/prof/`): side 1 instructions −5.5%
+(4.75e9 -> 4.49e9), issue slots 89.9% -> 88.3%, barrier share 5.8% -> 6.5%,
+the launch 4.3% faster (10.81 -> 10.34 ms); side 0 identical (tables off).
+
+Timing (`work/stageb2/timing/`), four rotated rounds, sm_120 builds,
+relations identical in all 108 runs. The tables' own effect (same binary,
+`--no-tiny-table` against default), single-queued apply:
+
+| job | tables | by round |
+|---|---:|---|
+| c135 | −3.8% | −3.8, −3.8, −3.9, −3.8 |
+| c183 | −4.5% | −4.7, −4.5, −4.6, −4.5 |
+| NFS@Home I16 | −2.6% | −2.5, −2.6, −2.5, −2.6 |
+| C194 | −3.4% | −3.6, −3.2, −3.5, −3.3 |
+| 2,1147+ | 0.0% (off by the rule) | |
+
+Pipelined wall moves about a third as much and sits inside four rounds'
+noise (c183 −1.6%, I16 −0.6%, C194 +0.3%, 2,1147+ −0.6%).
+
+### Gates
+
+Second build (`work/stageb2/gate.txt`), 0 failed: cell parity 14/14 (both
+sides, I13/I15/I16, region 2^10, 96 and 160 threads, the tables on and off;
+a 32-thread block also checked by hand), 2,1147+ relations identical with
+everything on and everything off, abcheck 36/36 at the default and 36/36
+with `--no-tiny-table`, `make check` 116, fillcheck, the banner at 32,976 B
+and three blocks, `--no-smallsieve --no-tiny-table` refused.
+
+### Not landed: the fold's own setup (finding 129's review, item 6)
+
+A power-of-two `ss_fold_setup` (no reciprocal, no 64-bit fallback for m = 1,
+`slp` loaded with the other words) measured −0.1% to +1.1% of apply against
+the shared setup across five jobs (`work/stageb/timing/`), and ncu showed
+more long-scoreboard stall with it. Dropped.
+
+### Landed (2026-10-22)
+
+Findings 130 and 131 together, fat build `b7d0608f` of the tree
+(`work/land130/`, `land.diff`, 7 files, 327 lines out and 241 in),
+installed as `bench/bench` with no client running; HEAD's `47f20cc2` is kept
+as `work/land130/timing/bench.47f20cc2`.
+
+**Gates** (`landed/gate.sh`, `landed/gate.txt`), 0 failed: the tree's
+sources, six archs, no warnings; all 66 k_apply entries <= 40 registers with
+no stack; `--verify-only`; fbtest; cell parity 14/14; 2,1147+ relations
+identical four ways; abcheck 36/36 at the default and 36/36 with
+`--no-tiny-table`; `make check` 116; fillcheck; the banner at 32,976 B and
+three blocks on 2,1147+ and I16; both no-op flags refused.
+
+**Timing, fat against fat** (`landed/timing.txt`, `landed/timing.summary.txt`):
+card free, host load 2-5, four rotated rounds, relations identical in all
+108 runs. base = HEAD (`47f20cc2`), new = `b7d0608f`:
+
+| | apply, single-queued | by round | pipelined wall |
+|---|---:|---|---:|
+| c135 | **−4.3%** | −4.3, −4.3, −4.5, −4.0 | -- |
+| c183 | **−4.4%** | −4.0, −3.0, −4.9, −5.3 | −0.2% |
+| NFS@Home I16 (60 q) | **−1.6%** | −1.1, −2.0, −2.4, −2.1 | **−2.1%** |
+| C194 | **−2.7%** | −2.4, −2.7, −4.0, −2.7 | +0.3% |
+| 2,1147+ (40 q; tables off by the rule) | +0.9% | +0.3, +1.6, +1.3, +0.1 | +0.8% |
+
+The tables' own effect in the same binary (default against
+`--no-tiny-table`): apply c135 −3.9%, c183 −4.2%, I16 −3.0%, C194 −3.6%,
+matching the sm_120 prototype. 2,1147+'s +0.9% is the finding 130 floor
+discussed there, not the kernel.
+
+### Review (`/code-review xhigh`, 2026-10-22), for findings 130 and 131
+
+No correctness bug: the review traced the record format (apply runs only on
+4 B records, and `--region > 16` already requires 8 B ones), the table
+periods against every step a tabled entry can take, `c0 < mm`, the barriers'
+block-uniformity, `nfold + ntab <= nblk` and fill-ahead's ordering of
+`S->ntab`. Thirteen findings; eleven fixed:
+
+1. **The tables' even-row path is never checked cell by cell** (the harness
+   runs without `--sieve-skip`), and the gates did not check the tables
+   engaged where they were meant to. The harness comment now says so for the
+   tables as for the fold; the gates check, case by case, that the tables
+   engaged on c183's side 1 and stayed off elsewhere (see below).
+2. **The shared-memory budget comments still said 256 B.** With the tables a
+   block is 32,976 B, 48 B under the cap; said so in k_apply's comment and
+   the pipeline's.
+3. **Which table a modulus went to was hard-coded** (`sp[e] == 7`) and nothing
+   tied the tabled set to the periods: adding 25, 27 or 49 would compile and
+   mis-sieve. One `ss_tab_of`, read by host and device, and a constexpr
+   check over every modulus below 2048 (`ss_tab_set_ok`) that each tabled m
+   sits in the block tier and that m and 2m divide its table's period.
+4. **8-bit cells take the build's second pass** (m = 3 has 60 hits in 180
+   cells) -- already covered: abcheck's `s1.cells8` is c183's side 1 with
+   the tables engaged (16 entries, checked by hand and now by the gates),
+   its survivor bitmap byte-identical to base over 537M positions.
+5. **The empty-factor-base guard went with `fb_build_slices`.** Restored in
+   run_bench and pipe_side_init with a message for a factor base that ends
+   below `--bkthresh`.
+6. **The rule's `>=` on a double sum** could round a sum of exactly 1 below
+   the bar; compared against 1 - 1e-9.
+7. **The banner said the tables were used wherever the option was on.** It now
+   says they apply where they pay, and the band summary prints
+   `--tiny-table used  side 1 in X of Y q, side 0 in ...` from per-side
+   counts.
+8. **The engagement estimate ignored `--sieve-skip`**, which halves an odd
+   modulus's hits in even rows. Now times 3/4 under it (every tabled m and
+   its g are odd), so the bar is in real hits; no measured job changes sides.
+9. **The table's shared memory was sized two ways.** One `k_apply_smem` for
+   run_bench and pipe_side_init. (Folding the two callers' small-sieve setup
+   into one function is left for later.)
+10. **The committed census tool called the removed `fb_build_slices`.**
+    `oracle/tinyfold-20261021/hitcount.c` now counts slices itself, both the
+    old way and at log changes only; it builds against the tree and gives
+    I16's 76/63 and 15/21.
+11. **Stale slice comments** in td.cuh, bench_kernels.cu (layout A) and
+    fb_cado.c.
+13. **The build hand-rolled `ss_add`**; it calls `ss_add<CELLBITS, 1>` now.
+
+Deferred: (12) init's `w % 45`, `w % 7` and a 2-way bank conflict in table A
+-- a speed change that wants timing, and stepping the indices per thread
+needs registers k_apply does not have at 40.
+
+Gates for the reviewed tree (`review/gate.sh`, `review/gate.txt`, fat build
+`3fca6f92`, card free), 0 failed: the landing's checks unchanged (six archs,
+no warnings, 66 k_apply entries <= 40 registers with no stack, `--verify-only`,
+fbtest, cell parity 14/14, 2,1147+ identical four ways, abcheck 36/36 twice,
+`make check` 116, fillcheck, banner and refusals), plus: the tables engaged
+(16 entries) in every c183 side-1 parity case and stayed off in the other
+nine; 16 entries with 8-bit cells; the band summary reads "side 1 in 2 of 2
+q, side 0 in 0 of 2 q" for I16 and "0 of 10" on both sides of 2,1147+.
+The review changes no table, kernel path or engagement decision on any
+measured job, so the timing above stands. Installed as `bench/bench`;
+`b7d0608f` is kept as `work/land130/bench.b7d0608f`, and HEAD's `47f20cc2`
+as before.
+
+<a id="finding-132"></a>
+## Finding 132 — bucket regions sized by row class (`--row-cap`, default): `--sieve-skip` keeps 6, 4, 3 or 2 sixths of a row's positions by j mod 2 and j mod 3, and fill's record counts follow exactly (side 1 at 85.0 / 56.7 / 42.5 / 28.3% of the uniform capacity on three jobs), so a third of the uniform bucket array was never used. Each region now gets its class's share: the array is 67.4% of its old size, every class's fullest region at 87.4-89.4% of its capacity. Side 0's record index shares the bucket's slots, so it cannot fill before the bucket does: 2,1147+ resieves every slab from records (resieve 24.0 -> 13.3 ms/q) and runs 4.3% faster single-queued and 4.5% pipelined, with bucket + index 10% smaller (2.12 -> 1.91 GB). No measurable wall change on any other job (its stages sum to −0.5 to +0.4%); fill at or below HEAD's but C135's (+0.6-0.8%), where the form first timed paid +1.5-1.9% single-queued on C135 and C183 for placing the index a second time (+2.6% on C135 timed beside the landed form). Output identical
+
+**Date:** 2026-10-27. RTX 5070; correctness and counts with the NFS@Home
+client on the card, timing on the free card after it stopped. Builds:
+sm_120 copies of HEAD `280d9b3` (`work/rowcls/base/`), HEAD with a
+per-region count dump (`work/rsidx/`), the change as first timed
+(`work/rowcls/src/`, fat `fat/`), and as landed (`opt/`, fat `fatopt/`: the
+index at the record's own slot, below). Evidence: `work/rsidx/` (counts),
+`work/rowcls/` (gates, `timing/`, and the landed form's `timing2/`,
+`timing2c135/`).
+
+### Where this came from
+
+Finding 128's open item: 2,1147+ fills the side-0 record index (`cap / 2` a
+region) in 28 of 40 slabs, which walk instead, and a full index (`--resieve-
+scan-cap` = cap) is -2.7% wall for +0.71 GB, too much for a job in a >= 9 GB
+queue. STATUS row 9 had the other half: the uniform cap cannot shrink with
+`--sieve-skip`, because "a third of rows lose no records" -- it needs a
+per-row-class capacity.
+
+### What regions hold (`work/rsidx/regions.py`, `classes.py`)
+
+Each fill's cursors dumped per region (`RSIDX_DUMP`), 2,1147+ 10 q at 8
+slabs, c183 20 q, C194 10 q at 8 slabs. Load as a share of the uniform cap:
+
+| | j odd, 3 ∤ j (6/6) | j odd, 3 \| j (4/6) | j even, 3 ∤ j (3/6) | j even, 3 \| j (2/6) |
+|---|---:|---:|---:|---:|
+| side 1, mean, all three jobs | 84.9-85.0% | 56.6-56.7% | 42.4-42.5% | 28.3% |
+| side 1, max, against the class capacity | 88.6-89.4% | 88.4-88.8% | 88.4-89.0% | 87.4-87.6% |
+| side 0, 2,1147+, max of the uniform cap | 86.2% | 56.0% | 40.8% | 23.6% |
+| side 0, c183 / C194, max of the uniform cap | 31.1 / 32.4% | 14.9 / 16.8% | 8.4 / 9.9% | 3.7 / 4.7% |
+
+- **The classes are exact.** Side 1's means stand 1 : 2/3 : 1/2 : 1/3 to
+  three figures. The uniform cap is the f = 6 class's: its mean is 85%
+  because the estimate carries a 1.15x margin.
+- **2,1147+ is the outlier on side 0.** Its gated side 0 averages 20.2% of
+  the cap a region (c183 4.2%, C194 3.0%), because side 1's survivors are
+  dense enough to open most of the gate. 74,262 of the 74,338 regions over
+  `cap / 2` sit in the 6/6 class, at every j and in every column.
+
+### Not a spill pool
+
+A per-region index of K slots plus a shared pool for the records past K
+would cover 2,1147+ for +20-60 MB per 16,384 regions. But every spilled record
+takes an atomic on one counter: 7.7M in the worst 4,096-row slab on
+2,1147+ at K = cap / 2, so ~15M in each of a q's four 8,192-row slabs. At an
+estimated one same-address atomic per L2 clock that is ~6 ms a slab, ~24
+ms/q, against the ~10 ms/q the index saves (measured below: 24.2 -> 13.4).
+Not measured. The row-class layout needs no new atomic.
+
+### The layout (`slab.h`, `bklay_t`)
+
+A region of row j gets `s*f(j) + m` slots, m = 256 (the estimate's additive
+margin) and s = ceil((cap - 256) / 6), so the 6/6 class keeps the uniform
+capacity. Regions are packed in order; region b's first slot is s times f
+summed over the regions before it plus m*b, and f has period 6 in j, so the
+sum is `(j/6)` times f's sum over a period (24 under `--sieve-skip 2`) plus
+a 6-entry prefix, both packed in words. s = 0 is the
+uniform layout, b*m, which `run_bench`, `--no-row-cap` and `--sieve-skip 0`
+use. One function, `bklay_base`, places a region for fill (`k_fill_atomic`,
+`k_fill_rows`), apply and `k_record_scan`; the array is sized for the worst
+of the six phases a slab can start at.
+
+**The index.** Side 0's index is laid out as the bucket array, so fill
+stores a record's factor-base index at the record's own slot, and every
+record that has a bucket slot has an index slot. The first version placed
+the index with a layout of its own (`ilay`), equal to the bucket's by
+default, which cost fill a second `bklay_base` per side-0 record; the
+landed one passes the slot through (`fill_store_index(index, icap, ovf,
+base + slot, ...)`). `--resieve-scan-cap N`, the fallback's test knob, now
+gives only a region's first N slots an index: the same records walk as
+under N slots a region, but the array no longer shrinks with N. Under the
+uniform layout (`--no-row-cap`, `--sieve-skip 0`) the index is the full
+uniform array, twice HEAD's `cap / 2` (+0.71 GB on 2,1147+), and side 0
+is walked when that does not fit (review item 3).
+
+**Registers.** The first form of `bklay_base` (64-bit, a branch for the
+uniform case, the slab's prefix computed in the kernel) spilled 8 B in the
+seven Horner k_apply instances at 40 registers. Branchless and 32-bit, with
+the slab's first row and its prefix filled in by the host (`bklay_at`): no
+stack in any instance, all 66 k_apply entries and all 66 fill / scan
+entries over six archs at <= 40 registers. k_fill_atomic goes from 24-30
+to 36-40 registers on sm_120, still full occupancy; k_record_scan 32 -> 28.
+The layout is ~19 SASS instructions a record in fill, after the cursor
+atomic. The index fill's record loops (sm_120, slabbed) are 62-84
+instructions landed against 85-107 as first timed. Arrays stay
+below 2^32 slots (2,1147+ is 2^28.6): the pipeline and `run_bench` refuse
+past it (`bklay_fits`, in both layouts; review item 1).
+
+### Memory (`memtable.py`), each job's default plan
+
+| job | bucket | index | bucket + index (+ fill-ahead's array) |
+|---|---|---|---|
+| c135 (I13) | 0.09 -> 0.06 | 0.04 -> 0.06 | 0.22 -> 0.18 GB (−18%) |
+| c183 (I15) | 1.38 -> 0.93 | 0.69 -> 0.93 | 3.45 -> 2.79 GB (−19%) |
+| NFS@Home I16 | 1.33 -> 0.90 | 0.67 -> 0.90 | 2.00 -> 1.79 GB (−10%) |
+| C194 | 1.30 -> 0.88 | 0.65 -> 0.88 | 1.95 -> 1.76 GB (−10%) |
+| AS276 | 1.32 -> 0.89 | 0.66 -> 0.89 | 1.97 -> 1.78 GB (−10%) |
+| SNFS-301 | 1.30 -> 0.88 | 0.65 -> 0.88 | 1.95 -> 1.75 GB (−10%) |
+| 2,1147+ | 1.41 -> 0.95 | 0.71 -> 0.95 | 2.12 -> 1.91 GB (−10%) |
+
+Every job's bucket shrinks by more than its index grows, and the bucket is
+allocated first, so the q-pipeline, fill-ahead and the index are each
+granted wherever they were before.
+
+**Steady state on the free card** (`device memory, steady state`, which
+counts the desktop's ~1.2 GB too). Pipelined, every job's new arm reads
+0.04-0.66 GB below base (c135 1.69 -> 1.65, c183 5.91 -> 5.25, I16 5.63 ->
+5.43, 2,1147+ 8.42 -> 8.20), the same in every round. Single-queued,
+2,1147+ reads base 6.55, new 6.33 and `--no-row-cap` 7.25 GB in every
+round: exactly the allocations (`--no-row-cap`'s full uniform index is
++0.71 GB).
+
+**Open: finding 128's +1.65 GB.** Pipelined 2,1147+ sometimes takes another
+1.1-1.3 GB after setup: base in rounds 3 and 4 (9.69, 9.70 against 8.42),
+`--no-row-cap` in all four (10.20-10.37 against the 9.13 its allocations
+make), the new arm in none (8.20 every round). It is not one of the
+program's allocations: a flat and a grown base run print the same output
+but for timings (the same plan, survivors and relations, so the same
+trial-division buffers), and no kernel has more than 576 B of stack. Its
+cause is not identified; it may depend on memory pressure: free memory after setup was 3.73 GB new, 3.51 base,
+2.81 `--no-row-cap`. Finding 128's full-index arm read +1.65 GB, this
++0.94 on top of its index. On a quiet CPU (the landed form's timing,
+below) none of 12 pipelined 2,1147+ runs took it, HEAD's four included:
+the steady-state line flat in every run, and the card's peak, sampled
+every 200 ms, within 0.25 GB across each arm's rounds. HEAD's allocations
+are the same in both runs; the host is what differed (nine ECM processes,
+then msieve, in the first). Not chased further.
+
+### Gates
+
+sm_120 against HEAD's sm_120 build (`gate.sh`; identity only):
+
+| | as first timed (`src/`, client on the card) | landed (`opt/`) |
+|---|---|---|
+| `make check` | 119, with a new slabtest gate of the layout against a direct model (fails on a swapped class table and an off-by-one region start) | 119 |
+| abcheck, default | 36 of 36 | 36 of 36 |
+| abcheck, `--no-row-cap` | 18 of 18 | 18 of 18 |
+| abcheck, `--resieve-scan-cap 1536` | 17 of 17 (`--fill-concurrent` refuses the knob in both builds) | 17 of 17 |
+| fillcheck | all arms | all arms |
+| 2,1147+ 6 q, 8 slabs, single-queued | relations identical, 48 of 48 slabs from records (base 18 / 30 walked) | identical (368), 48 of 48 from records |
+| c183 `--resieve-scan-cap 3072` | identical, 8 slabs from records, 12 walked | identical (874), 8 from records, 12 walked |
+| compute-sanitizer memcheck | 0 errors: C143 4 q (region = row, fill-ahead's second array), C194 1 q at `--slab-j 4095` (9 slabs, every phase mod 6, an 8-row last slab) | 0 errors: the same two, and c183 2 q at `--resieve-scan-cap 3072` (both slabs' indexes cut, then walked) |
+
+Bucket overflow (`src/`, `PIPE_CAP_PCT` build on c183 at 5 slabs): 900 per
+mille byte-identical to base, 880 skips 27 of 50 slabs and every candidate
+left is base's, 870 and 860 skip every slab and exit 0. The timing below
+is a further identity check: 156 runs, relations identical to base's in
+every job and mode. The test builds, each an sm_120 copy of `opt/`
+(`tbgate.sh`): degradecheck at `PIPE_K=8` 16 of 16, skipcheck at
+`BN_LIMBS=4` 21 of 21, growfail (`-DPIPE_RS_TEST_GROW_FAIL=1`, the branch
+that turns the scan off and resets `icap`) 5 of 5 identical with the
+warning and "1 pair list grown, then off".
+
+**Installed** as `bench/bench` (`b247b432`, the tree's fat build of the
+landed source; `treegate.sh`): abcheck 36 of 36 against HEAD's sm_120
+build, 2,1147+ identical with 48 of 48 slabs from records, `make check`
+119, the same 14 minnctapersm warnings and no others, all 132 k_apply,
+fill and scan entries at <= 40 registers with no stack. HEAD's `3fca6f92`
+is kept as `work/rowcls/timing/bench.base`.
+After the review (below), reinstalled as `3ea5e9be`; `b247b432`, the binary
+timed below, is kept as `work/rowcls/bench.b247b432`.
+
+### Timing (`timing.sh`, `timing_summary.py`, `timing/summary.clean.txt`)
+
+Fat against fat on the free card: HEAD's installed build (`3fca6f92`)
+against `fat/` (`90d02340`, the index with its own layout), with and
+without `--no-row-cap`; four rounds in rotated order, each job single-queued
+(`--no-q-pipeline`) and pipelined. All 156 runs exit 0 with base's
+relations, and every 2,1147+ run of the new arm resieved every slab from
+records. Nine ECM processes held 9 of 16 logical CPUs throughout (load
+10-11); msieve started during round 4's pipelined C194 (load 13.6-17.8 from
+there on), and those 12 runs are left out. Medians over rounds, against
+base:
+
+| job | sq wall | sq fill | pl wall | pl fill |
+|---|---:|---:|---:|---:|
+| C135 | +0.7% | +1.9% | +0.3% | +4.8% |
+| C183 | +1.4% | +1.5% | +1.3% | +7.2% |
+| NFS@Home I16 | −0.4% | −0.9% | +0.2% | −0.1% |
+| C194 | +0.5% | −0.7% | +0.6% | −0.3% |
+| AS276 | −0.2% | −0.1% | +0.6% | +0.5% |
+| SNFS-301 | | | −1.0% | +0.3% |
+| 2,1147+ | **−4.0%** | −0.6% | **−4.0%** | −1.3% |
+
+- **2,1147+:** 242.9 -> 233.2 ms/q single-queued, 228.1 -> 218.9
+  pipelined; resieve 24.2 -> 13.4 single-queued. Better than finding 128's
+  full index (−2.7%). `--no-row-cap` (a uniform full-cap index, finding
+  128's arm, at +0.71 GB) gives −3.9% single-queued, −1.7% pipelined.
+- **I16-class jobs:** within ±1%, in no direction.
+- **C135 and C183 pay in fill, mostly for the index's second placement.**
+  C135's four rounds sit above all of base's (1.398-1.423 against
+  1.360-1.389 ms/q). `--no-row-cap` pays it too (fill +2.4%, +2.6%):
+  `bklay_base` is branchless, so the uniform layout runs the same
+  instructions, the index's own placement included. The class layout gives
+  some back: its fill is 0.6-1.9% below `--no-row-cap`'s on all six jobs.
+  The landed form drops the index's placement and most of the cost with it
+  (below). Pipelined fill overlaps other streams' kernels; wall is the
+  figure to read there.
+
+### The landed form, timed (`timing2/`, `timing2c135/`)
+
+After the gates, on the free card with a quiet CPU (load 1.5-2.6): HEAD's
+`3fca6f92`, the first form `90d02340` and the installed `b247b432`, four
+rounds rotated (`timing.sh` with `F`, a third binary), then C135 alone over
+eight. All 204 runs exit 0 with HEAD's relations, and every 2,1147+ run of
+both new builds resieved every slab from records. Medians against HEAD:
+
+| job | sq wall | sq fill | pl wall | pl fill |
+|---|---:|---:|---:|---:|
+| C135 (8 rounds) | +0.4% | +0.6% | +0.2% | +0.8% |
+| C183 | +1.0% | −0.9% | −1.2% | −2.6% |
+| NFS@Home I16 | −0.6% | −1.6% | +0.2% | −1.3% |
+| C194 | −0.4% | −2.2% | +0.2% | −1.5% |
+| AS276 | −2.5% | −1.3% | −0.4% | −1.0% |
+| SNFS-301 | | | −1.1% | −0.9% |
+| 2,1147+ | **−4.3%** | −1.0% | **−4.5%** | −1.9% |
+
+- **2,1147+:** 244.8 -> 234.4 ms/q single-queued, 232.3 -> 221.8
+  pipelined, resieve 24.0 -> 13.3 single-queued; the first form in the
+  same run −4.3% and −4.2%.
+- **Fill.** The landed form's is below the first form's in 48 of the 52
+  job, mode and round cells, and in all 16 of C135's: C135 single-queued
+  1.331-1.351 ms/q against the first form's 1.359-1.375 and HEAD's
+  1.317-1.337. So the first form's small-job cost was mostly the index's
+  second `bklay_base`. What the layout itself leaves is C135's +0.6-0.8%,
+  above HEAD in all 16 of its rounds, and nothing measurable elsewhere: on
+  the I16 class and 2,1147+ fill is 0.9-2.2% below HEAD's, for reasons not
+  measured.
+- **Wall.** Outside 2,1147+ the change moves wall by less than four rounds
+  resolve. The single-queued stage changes (fill + apply + resieve, ms/q
+  against HEAD) sum to C135 +0.4% (eight rounds), C183 −0.1%, I16 −0.4%,
+  C194 −0.5%, AS276 −0.2% and 2,1147+ −4.6% of wall, against measured
+  +0.4, +1.0, −0.6, −0.4, −2.5 and −4.3%. Fill is ~30% of single-queued
+  wall, so its 1-2% moves wall 0.2-0.5%, and apply's +0.3% on every job
+  (`bklay_base` once a region) takes ~0.1% back. The rest is noise:
+  single-queued wall drifts by round (HEAD's I16 155-181 ms/q), and the
+  first and landed forms, whose I16 stages differ by 0.3% of wall, read
+  2.1% apart. Over four rounds C135 single-queued read +2.9-3.0% for both
+  new builds, all of it in the host's "unaccounted" line; over eight it is
+  +0.4%, as its stages predict. Pipelined, fill runs beside other q's
+  kernels and is mostly hidden, so its change does not add into wall.
+
+### Review (`/code-review xhigh`, 2026-10-27)
+
+Fourteen findings on the uncommitted landing, one a memory-safety bug no
+default plan reaches. Ten fixed, three recorded, one answered:
+
+1. **The uniform fallback wrapped.** `bklay_make` gave the uniform layout
+   to an array that would reach 2^32 slots, but the uniform layout's `b * m`
+   is 32-bit too, and the pipeline had no refusal. At 2^23 regions of 550
+   records `bklay_slots_max` returned 318,767,104 slots for 4,613,734,400:
+   a 17 GB array allocated as 1.2 GB and written past (HEAD addressed in 64
+   bits). The auto plan targets at most 32,768 regions and 2,1147+ is
+   2^28.6 slots, but `--region 7 --slab-j 32768` at I16 gets there. Now one
+   64-bit bound, `bklay_fits` (nregion x (6s + m), exact for the uniform
+   layout), and the pipeline refuses before allocating, naming `--region`
+   and `--slab-j` (that case: exit 255); `run_bench` uses the same test,
+   and `bklay_make` lost the fallback and its `nregion` argument.
+2. **The gate missed it**: its fallback case checked regions below 4,096,
+   and the wrap starts near 371,000. slabtest now checks the largest array
+   `bklay_fits` admits, region by region against a 64-bit sum from three
+   starting rows, in both layouts (the uniform one to 2^32 - 1 slots), and
+   that one region more and the 2^19-region case are refused. Four negative
+   controls fail it: a bound twice too loose, one ignoring s, one admitting
+   everything, and a base whose `b * m` wraps at region 65,536.
+3. **Not changed: the uniform layout's index is the full array** (`--no-row-
+   cap`, `--sieve-skip 0`: +0.71 GB on 2,1147+ against HEAD's `cap / 2`),
+   and `--resieve-scan-cap` no longer shrinks it. Both are A/B and test
+   settings, a smaller index needs the second placement the landed form
+   removed, and side 0 is walked when it does not fit, output unchanged.
+   Written into the index paragraph above.
+4. **Answered: the `PIPE_CAP_PCT` cut.** The review read the f = 2 class as
+   barely cut. At 900 per mille the class capacities are cut 9.6% (f = 2)
+   to 10% (f = 6), since s shrinks and m stays; the small classes have a
+   little more headroom over their loads, so they overflow at slightly
+   lower settings. The overflow gate above drove skips as intended. The
+   test banner now says its figure is before the row-class layout.
+5. **The headline mixed runs for the first form's fill cost**: +1.5-1.9%
+   in its own run, +2.6% on C135 beside the landed form.
+6. **And for the resieve figure**: now the landed form's 24.0 -> 13.3
+   ms/q, also stated in its section; STATUS row 32 matches.
+7. **A stale 0.67 GB index figure** in pipeline.cuh's grow-failure
+   comment: 0.90 GB at I16 since this finding.
+8. **The same figure in STATUS row 23.**
+9. **`--no-row-cap`'s help** said "a third less memory": the default's
+   array is 2/3 of the uniform one under `--sieve-skip 2`, 3/4 under 1.
+10. **The run log** lost `--resieve-scan-cap`'s N ("index as the buckets,
+    N slots a region at most" again), and a new `bucket` note records the
+    layout: by row class with its capacity range, or uniform, marked
+    `--no-row-cap`.
+11. **The margin**: both estimates add `BKLAY_MARGIN`, not a literal 256.
+12. **Not changed: `k_fill_rows` places each hit with the full
+    `bklay_base`**, when its row terms could be hoisted per row. The kernel
+    is ~6% of c135's kernel time (`work/h2h-c135-20261027/`), so it holds a
+    fraction of C135's +0.6-0.8% fill; deferred until it can be timed.
+13. **The banners**: the bucket array's two branches, and `--resieve-
+    scan`'s two, are one each.
+14. **Guarded only: the class table is a hand copy** of the device skip
+    predicate, checked against slabtest's model of it. `--sieve-skip` is
+    range-checked to 0-2 and abcheck compares output at the levels; any
+    other level now gets the uniform layout, which holds any row, rather
+    than level 2's table. One shared host/device predicate is left.
+
+Gates of the reviewed sources, sm_120 (`work/rowcls/rev/`, `gate.sh` with
+`D=rev`, `gate.rev.run.txt`), 0 failed: abcheck 36 of 36 default, 18 of 18
+`--no-row-cap`, 17 of 17 `--resieve-scan-cap 1536`; fillcheck all arms;
+2,1147+ identical (368), 48 of 48 slabs from records; c183 at
+`--resieve-scan-cap 3072` identical (874), 8 from records and 12 walked;
+`make check` 119 (`all gates passed`); the refusal, and the banners and
+run-log notes in three arms with identical relations (`revchk/`). Installed
+`3ea5e9be`, the tree's fat build: no warnings but the 14 minnctapersm,
+132 k_apply, fill and scan entries at <= 40 registers with no stack,
+`treegate.sh` (abcheck 36 of 36, 2,1147+ identical with 48 of 48 from
+records) and `make check` 119 in the tree. No change reaches a kernel or
+the layout of a plan that fits, so the timing above stands.
+
+## Finding 133 — the guest's monotonic clock runs 5.5% fast against both Windows time and the card's own timer, so bench's absolute ms/q and rel/s read ~5% slow, while no ratio between two runs on this host changes. At c135 cado-gpu is now 1.26x ours at equal yield (1.37x in finding 124), and our card idles 8.4% of the time (16.6% in finding 122). That idle is mostly two latencies: a kernel already queued behind another stream's event starts 43.6 µs (median) after it, against 2.7 µs on its own stream (3.1% of wall), and a kernel launched onto an idle card starts 50-61 µs after the card went idle (4.0%). A micro-test on an idle card puts the first on the platform: any cross-stream event wait costs ~51 µs here, a same-stream handoff 3.5 µs, and a host sync-then-launch ~30 µs. TD's survivor-count readback costs 0.12%. CADO's small-prime skip, worth 1.13x per relation in finding 124, read 0.99x in this session's one run
+
+**Date:** 2026-10-27. The runs were at 15:45-16:00 on a quiet host (load
+1.4-6.7, mostly cado-gpu's own host threads), with the card free and the
+client off. The traces were analysed in the evening from their saved
+exports. Ours: `b247b432` (finding 132's landed form before its review; the
+review changed no kernel). cado-gpu (`las-glas`) as in findings 122 and
+124. Runs alternated. Relations are raw, not deduplicated. Evidence in
+`work/h2h-c135-20261027/`: `run.sh`, `run.txt`, both traces with
+`*.analyze.txt` and `*.gaps.txt`, `latency.py` / `latency.txt`,
+`gapmap.py` / `gapmap.txt`, and `clk.cu`.
+
+### The clock
+
+- **CLOCK_MONOTONIC runs fast.** The guest uses `clocksource tsc`,
+  calibrated at 4691.057 MHz. Against Windows time, read through
+  PowerShell (`[DateTime]::UtcNow.Ticks`) on either side of a 45 s sleep,
+  it ran 1.0545 with the host loaded and 1.0566 quiet. Against the card's
+  event timer over 40 s (`clk.cu`) it ran 1.0548. The events' 37.92 s
+  agree with Windows time's 38.14 s once the ~0.2 s that each PowerShell
+  call takes is removed.
+- **CLOCK_REALTIME is stepped toward Windows time**
+  (`hv_utils.timesync_implicit=1`). It is right on average and wrong over
+  seconds: over 45 s it read 0.9805 and 1.0169 of Windows time. The
+  Windows time service is not running (`w32tm`: "The service has not been
+  started").
+- **`hyperv_clocksource_tsc_page` is available but not selected.**
+  Switching to it takes root; left alone (Kyle's call).
+- **What the clock touches.** Bench's wall (`host_ms`,
+  `bench_monotonic_ms`) reads the fast clock: ms/q, rel/s, ETA, and the run
+  log's `+Ns`. Stage times read the card's events.
+  - A ratio between two runs on this host is unchanged. That covers every
+    comparison of our builds, and every head-to-head that timed both
+    programs on one clock.
+  - Absolute ms/q and rel/s are ~5.2% pessimistic.
+  - `unaccounted` and GPU-accounted / wall: wall is long and the stage sums
+    are not. About 0.23 ms of C135's 0.32-0.37 ms of single-queued
+    `unaccounted` is the clock (finding 132's `timing2c135/`, wall
+    4.29-4.45 ms/q). Earlier findings that read `unaccounted` as host time
+    over-read it by ~5% of wall.
+  - It was there on 2026-10-20 too. In finding 124 the two-ahead build ran
+    6,456 q at 3.64-3.66 ms/q, which is ~24.1 s on bench's clock with ~0.6 s
+    of setup. `/usr/bin/time`, which reads the stepped realtime clock,
+    reported 23.26, 23.03 and 24.23 s for the same runs.
+
+### c135 against cado-gpu, equal yield
+
+CADO's workunit [7,000,000, 7,100,000), 6,456 special-q. cado-gpu ran with
+`GLAS_SKIP_BOUND=0`; ours with `--pipeline --cofactor` as in finding 124.
+
+| | cado-gpu, skip off (3 runs) | ours, `b247b432` (3 runs) | cado-gpu / ours |
+|---|---:|---:|---:|
+| wall, Windows time (median) | 16.28 s | 20.89 s | |
+| wall, bench's clock (median) | 17.04 s | 21.87 s | |
+| relations | 592,535 | 603,124 | |
+| relations per second, Windows time | 36.4K | 28.9K | **1.26x** |
+| | skip on (its default, 1 run): 462,878 in 12.81 s, 36.1K/s | | |
+
+- **The gap went from 1.37x to 1.26x.** Ours went from 3.64-3.66 to
+  3.27-3.30 ms/q on bench's clock (−10%), through findings 125-132.
+  cado-gpu's skip-off runs went from 16.68 to 17.04 s (+2%) on the same
+  clock.
+- **Relations: 603,124, against 603,136 on 2026-10-20.** That is −12, from
+  the ECM effort cut of findings 125-127, which allowed up to 0.5%; this
+  is 0.002%.
+- Every run exited 0.
+
+### CADO's skip at c135
+
+With the skip on, cado-gpu made 36.1K rel/s against 36.4K off: 0.99x per
+relation, while losing 21.9% of the relations per q. Finding 124 read
+40.0K/s on (11.57 s), 1.13x. Almost all of the change is the skip-on run:
+11.57 -> 13.37 s on bench's clock (+16%), against +2% skip off. That is
+one run each way, both days, so it is not settled. Finding 124 noted that
+the skip-on mode keeps ~8.6 host cores busy, and that cado-gpu slowed under
+ECM load in finding 121 (13.99 s against 12.5 quiet). This run's load
+readings (5.2-6.7 before it) are mostly cado-gpu's own threads from the
+runs before it, so they neither show contention nor rule it out. Either
+way, this moves only the comparison with CADO. It says nothing about what
+a skip would buy our apply, whose tiniest moduli findings 129 and 131 have
+already made cheaper. Next: three interleaved on/off pairs on a quiet
+host.
+
+### The C148 (`work/AS3373380-2684/`)
+
+Kyle's C148 aliquot job: I14, lpb 30/29, run on 2026-10-25 from commit
+`3ca7fc7-dirty`. It found 65,040,215 relations in `+4418s` on bench's
+clock (11.52 ms/q, 14.7K rel/s). Its realtime stamps run from 15:12:23 to
+16:22:56, 4,233 s (15.4K rel/s). Each of its 300 s log windows is 287 s
+apart by the stamps, a rate of 1.045 against today's 1.055; the stamps are
+stepped, ±1 s each. So the run took 4,190-4,233 s, at 15.4-15.5K rel/s.
+
+Replay of the log's first window with `b247b432`, q from 10,000,000 for
+26,275 q: 11.53 ms/q against the log's 11.42, both on bench's clock.
+4,795,728 relations in 288.6 s of Windows time, 16.6K rel/s. That is one
+run each, on different days and builds: no change that one run can show.
+
+### The traces
+
+nsys, CUDA only, q in [7,000,000, 7,020,000), ~1,290 q. Finding 113's
+`analyze.py` and `gaps.py` read the middle 80% of launches (3.16 s, 1,016
+q for ours).
+
+| | ours, 2026-10-20 (finding 122) | ours, now | cado-gpu, now |
+|---|---:|---:|---:|
+| card idle | 16.6% | 8.4% | 0% |
+| summed kernel time / busy time | 1.19x | 1.38x | 2.25x |
+| fill overlapped with other kernels | 32% | 51% (`k_fill_atomic`) | 95% (`fill_ahead_kernel`) |
+| apply / region overlapped | 8% | 16% | 37% |
+
+Fill ahead (finding 123) took most of the idle: 16.6-20.8% -> 9.5% then.
+
+### Where the 8.4% goes (`latency.py`, `gapmap.py`)
+
+Each idle gap is classed by how its next kernel got there. It was either
+queued (its launch call had returned before the card went idle) or
+launched late (after the card went idle). Separately, the kernel that
+ended last was either on the same stream or on another one.
+
+| next kernel | gaps | median gap | share of wall |
+|---|---:|---:|---:|
+| queued, same stream | 8,551 | 2.7 µs | 1.2% |
+| queued behind another stream's event | 2,206 | 43.6 µs | 3.1% |
+| launched late, same stream | 1,472 | 60.9 µs | 3.4% |
+| launched late, other stream | 266 | 50.4 µs | 0.6% |
+
+- **A cross-stream wait costs ~44 µs, 16 times a same-stream handoff**,
+  even with the work queued long before. `k_gate_fold` was launched a
+  median 698 µs before it ran. The events are already
+  `cudaEventDisableTiming`. The micro-test below shows it is the platform,
+  not how we wait.
+- **A late launch costs more than its calls.** In one sampled q,
+  `k_group_counts` started 75 µs after its launch call. It and the three
+  launches after it had all returned before the card idled for 15.6 µs
+  between two other kernels. It started 25 µs after the host's next
+  `cudaStreamSynchronize`. That looked like launches being held until a
+  flush, as under WDDM. The micro-test rules that out, so this sample is
+  unexplained.
+
+The four largest pairs:
+
+1. **`k_cof_enqueue -> k_intersect_compact`** (1.9% of wall, 909 gaps,
+   mean 67.5 µs). Every one is a late launch. The host first pays the TD
+   record join, an event wait while the card is busy, then a legacy-stream
+   sync. Then it makes two synchronous `cudaMemset` calls (`d_n`, `d_pre`,
+   `pipeline.cuh:4015`), records `ea`, and launches. Of the mean gap,
+   ~14 µs is the memsets, ~4 µs the event, ~3 µs host code, and ~45 µs runs
+   from the launch call to the kernel's start.
+2. **`k_record_scan -> k_gate_fold`** (1.6%, 959 gaps, 54.2 µs). Every one
+   is queued. `st_sv` waits on `eisect`, which is recorded after the record
+   scan (`issue_behind_isect`), and the next sieve starts ~54 µs after the
+   scan ends.
+3. **`k_intersect_compact -> k_apply`** (1.6%, 953 gaps, 52.9 µs). 85%
+   are queued: the next q's side-1 apply, issued early under
+   `--fill-ahead`, waits on `eb`, which is recorded after the
+   intersection.
+4. **`k_scatter_sel -> k_gather_ab`** (1.2%, 507 gaps, 72.2 µs). Every one
+   is a late launch. The host waits (`cudaStreamSynchronize`) for TD's
+   accepted count, then records an event and launches `k_gather_ab`. Of
+   the mean gap, ~10 µs is the wait's return, ~14 µs the event, ~6 µs host
+   code, and ~42 µs the launch call to the kernel's start.
+
+So 3.1% of wall is cross-stream waits and 4.0% is late launches. The other
+1.2% is 2.7 µs same-stream handoffs, which is the floor.
+
+**TD's survivor-count readback is not a gap.** An outside review proposed
+passing the intersection's count into `pipe_td_perq` instead of reading
+the rank scan's back (`pipeline.cuh:1784`). Across 1,016 slabs, the time
+from the rank scan's last kernel to `k_emit_ranked` has a median of
+171 µs, but the card idles for only 3.6 µs of it on average: 3.68 ms in
+all, 0.12% of wall, because other streams' work runs through it. The
+change is worth making only if the wait makes the host late for one of
+the gaps above. If it is made, moving the consistency check (`:4280`)
+later must cover every kernel that indexes by rank, not only the emit,
+which already bounds its writes. `k_resieve_scatter` indexes `pcnt`,
+sized n, by `td_rank` (`td.cuh:693`).
+
+### The latency micro-test (`work/launchlat/`)
+
+`lat.cu` runs on an idle card, with `run.sh` refusing to start while
+anything else holds the card or the client runs. It ran 2026-10-27
+21:35, with the card idle and the host CPU loaded (~16, Kyle's ECM
+workers). Each kernel stamps its start and end with `%globaltimer`, the
+card's own clock. A gap is B's start minus A's end, taken as the median of
+400 repetitions; A spins 50 µs (10 µs before a sync) and B 1 µs, as one
+warp. Output: `run.load16.txt`. 0 failed.
+
+| B after A | median | p10-p90 |
+|---|---:|---:|
+| queued, same stream (non-blocking, or legacy) | 3.4-3.6 µs | 2.3-6.5 |
+| queued, another stream waiting on an event after A (non-blocking, legacy -> non-blocking, blocking) | 50.6-51.5 µs | 39.8-57.8 |
+| host syncs on A, then launches B (legacy or non-blocking) | 30.0-30.8 µs | 21.8-56.6 |
+| the same, with 300 µs of host work after B's launch | 31.3-38.0 µs | 24.7-59.5 |
+| the same, with `cudaStreamQuery` after B's launch | 30.9-31.7 µs | 24.1-60.1 |
+
+- **The cross-stream cost is the platform.** It is the same for every
+  stream kind, and matches the trace's 43.6 µs on a quiet host. Windows'
+  hardware-accelerated GPU scheduling is already on (`HwSchMode` = 2).
+- **Launches are not held for a flush.** B starts ~30 µs after A ends
+  whatever the host does next, and `cudaStreamQuery` changes nothing.
+- **So on this host only same-stream order is cheap.** A host round trip
+  (~30 µs) costs less than a GPU-side cross-stream wait (~51 µs). Turning
+  a readback into an event wait makes a gap longer, not shorter.
+
+### Next
+
+1. **Pairs 2 and 3** (3.2% of wall). In both, the next sieve on `st_sv`
+   waits on the legacy stream's intersection and record scan. Running
+   those two on `st_sv` ahead of the sieve makes both handoffs
+   same-stream. TD's inputs must then stay safe from the next slab's
+   intersection and record scan, which would overwrite `d_two` and the
+   pair list: either a second buffer, or a wait on TD's end that is
+   normally satisfied long before it is needed. The host already waits on
+   the intersection's count, so TD's launch needs no new GPU-side wait.
+2. **Pairs 1 and 4** (3.1%). Each is a host round trip with a ~30 µs
+   floor, plus 20-30 µs of calls between the wake-up and the launch. Make
+   the two memsets before the intersection async or fold them into a
+   kernel, cut the event records on that path, and keep `k_gather_ab`'s
+   count on the device.
+3. Closing every late launch and cross-stream gap (7.1% of wall) is worth
+   at most ~1.08x.
+4. **cado-gpu's skip:** three interleaved on/off pairs on a quiet host.
+
+## Finding 134 — fill ahead's early side-1 apply now has the record scan beside it, on a stream of its own at the device's greatest priority, and otherwise the intersection and record scan run on `st_sv` ahead of the next sieve: C135 −1.9% (18 rounds), C143, C148 and C183 −0.7 to −1.5%, plans of several slabs per q unchanged, relations identical; idle at c135 8.2% -> 6.5%. On this host a cross-stream wait costs only when its event is still pending as its stream reaches it. The first form, everything on `st_sv`, gained nothing: the scan lost the overlap it had in the apply's tail. And bench's wall clock was off by a different amount in every run: the WSL guest's CLOCK_MONOTONIC is steered between nominal and 6.6-8.3% fast every few seconds. Bench now reads CLOCK_MONOTONIC_RAW, which matches the card's timer to 1 part in 10,000
+
+**Date:** 2026-10-28, card free, client off, one single-threaded P+1 `ecm`
+on 1 of 16 cores (load 1.9-2.8). sm_120 builds against HEAD's (`b0c486d`)
+sm_120 build `be4b1115`: the first form `414ef993`, the landed form
+`0ab7d2d5`, and with the clock change base `0b2b7de9` and landed
+`189e97c8`. Installed: the tree's fat build `26cca731`. Evidence in
+`work/isect/`: `trace.v1/` and `trace/` (c135, `trace.sh`), `trace143/`,
+`seq.py`, `trans.py`, `stall.py`, `timing.v1.txt`, `timing.v2.txt`,
+`timing.raw.txt`, `timing.raw2.txt` (+ `timing.raw2/clocks.csv`),
+`paired.py`, `clk/` (`clk2.cu`, `ticks.py`), the gate logs; the micro-test
+in `work/launchlat/` (`run.full.txt`).
+
+### The first form: everything on `st_sv`
+
+Finding 133's next step 1 as written. Under `--q-pipeline` the
+intersection (its two memsets now async), the record scan, both copies and
+`eisect` run on `st_sv` behind this slab's sieve and ahead of the next, so
+pairs 2 and 3 hand off in stream order. TD's inputs (`d_two`, the pair
+list) are kept from the next slab's intersection by `etd`, recorded on the
+legacy stream once `pipe_td_perq` has queued TD. Every TD kernel is on that
+stream, and `k_cof_enqueue` after it reads only TD's compacted output.
+`st_sv` waits on `etd` only if the host has not already seen it complete,
+which it almost always has. Single-queued and `--fill-concurrent` are
+unchanged.
+
+It passed every gate and gained nothing. The c135 trace read 3.27 ms/q in
+both arms, and idle went 9.5% -> 9.0%. Timed 6 rounds on the old clock, the
+paired medians were 0.987-1.003 on all seven jobs.
+
+- **The scan lost its overlap.** On HEAD the scan is on the legacy stream,
+  but it does not run beside the early apply: its memset ran a median
+  61 µs after the intersection and the scan itself at 690 µs, as the
+  apply's last blocks drained (the apply's 4,096 blocks are queued
+  first). It filled the apply's tail, 79% overlapped. Queued behind the
+  apply on `st_sv` it had the card to itself: 0% overlapped, 19.9 µs per
+  slab exposed against ~6.5 µs.
+- **The stall moved.** HEAD's pair 2 (~47 µs before the next sieve's
+  16 KiB cursor memset) became a stall after that memset, before the next
+  4 B one. 834 of 1,268 slabs stalled, by a median 42 µs, with no host
+  call between the two memsets, both queued ~660 µs ahead, and the card
+  idle.
+  In exactly those slabs the host's own wait on `eisect` returned late:
+  62 µs after the memset, against 4.7 µs in the others. Neither the copies
+  nor the fill's wait on its transform (complete ~2 ms earlier) nor the
+  timing record reproduces it in isolation (below). Its cause is not
+  identified.
+
+### Pending and completed waits (the micro-test, extended)
+
+`work/launchlat/lat.cu`, an idle card, medians of 400. A spins 50 µs on
+one stream, then B (1 µs) runs on the same stream with the listed work
+between them.
+
+| between A and B | median |
+|---|---:|
+| nothing | 3.1-3.4 µs |
+| a wait on an event another stream completed long before (host-synced or not), or skipped after `cudaEventQuery` | 3.0-3.6 µs |
+| the fill's prologue: that wait, a timing record, a 16 KiB and two 4 B memsets | 7.2-8.7 µs |
+| the trace's whole sequence after the scan: two small D2H copies, two records, the prologue; the host spinning on one record, then submitting to the legacy stream | 15.0 µs |
+| (B on another stream, waiting on an event recorded after A: still pending as it is reached) | 31.6-48.7 µs |
+
+**So a cross-stream wait costs only while its event is pending.** A wait
+on a completed event costs what stream order does. On a busy card that is
+a design rule: a consumer on another stream is free if its producer
+finishes well before the consumer's stream reaches the wait. Same-stream
+order is free always, but it serialises.
+
+### The landed form: the scan beside the early apply
+
+When fill ahead's early side-1 apply is queued on `st_sv` behind the
+intersection (every q but the last of a one-slab plan), the record scan,
+both copies, `ws_free` and `eisect` go on `st_rs` behind `eb`. `st_rs` is
+a non-blocking stream at the device's greatest priority, created with fill
+ahead's other resources. The scan's blocks are dispatched ahead of the
+apply's undispatched ones, so the scan runs at the apply's start, not in
+its tail. `eisect` is then complete long before `st_sv` reaches its wait
+on it at the issue point, so the next sieve does not stall. The host's
+wait returns earlier too. TD's first launch call comes a median 115 µs
+after the intersection ends, against 732 µs, so TD is queued behind the
+apply instead of after it, and its first kernel starts at 668 µs against
+815. Without the early apply (plans of several slabs, or a q not prepared
+ahead), the first form's single-stream order stands.
+
+c135, same session, q in [7,000,000, 7,020,000), the middle 80% of
+launches:
+
+| | HEAD | landed |
+|---|---:|---:|
+| window (1,016 q) | 3.171 s | 3.114 s (−1.8%) |
+| wall per q (bench's old clock) | 3.15 ms | 3.11 ms |
+| card idle | 8.2% | 6.5% |
+| `k_record_scan` overlapped | 79.5% | 99.7% |
+| `k_record_scan -> k_gate_fold` | 1.64% | — |
+| `k_intersect_compact -> k_apply` | 1.55% | 0.82% |
+| `k_scan_pass3 -> k_gate_fold` | — | 0.42% |
+| `k_cof_enqueue -> k_intersect_compact` (late) | 1.82% | 1.97% |
+| `k_scatter_sel -> k_gather_ab` (late) | 1.20% | 1.50% |
+| TD's survivor-count round trip, card idle | 3.6 µs/slab (0.11%) | 18.6 µs/slab (0.61%) |
+
+TD's two round trips cost more now. TD runs where less of the next sieve
+is left to cover them.
+
+C143 (1,000 q from 2,200,000, `trace143/`): idle 5.6% -> 3.8%. Its windows
+(4.719 against 4.212 s) are not comparable: `k_apply` averaged 1,305 µs in
+HEAD's run and 1,194 µs in the landed one, for the same work, so the card
+itself ran faster in the second.
+
+### Bench's clock
+
+Finding 133 measured CLOCK_MONOTONIC 5.5% fast and called ratios between
+runs safe. They are not.
+
+- **The kernel's clock steering toggles.** Sampled once a second
+  (`clk/ticks.py`), adjtimex's `tick` switched every 1-8 s between 10000
+  (nominal at 100 Hz) and 10655, 10807 or 10833 (+6.6 to +8.3%); `freq`
+  between −0.3 and +47 ppm. Over the uptime, CLOCK_MONOTONIC gained
+  13,161 s on CLOCK_MONOTONIC_RAW in 263,714 s (+5.0%).
+- **Against the card, interval by interval** (`clk/clk2.cu`, 6 x 10 s):
+  CLOCK_MONOTONIC ran 1.0525, 1.0562, 1.0713, 1.0534, 1.0525 and 1.0766
+  of the card's event timer. CLOCK_MONOTONIC_RAW ran 1.0000 in every one.
+- **Two time sources are active.** `systemd-timesyncd` syncs to
+  `ntp.ubuntu.com` (offset −1.85 s, jitter 99 ms, poll 32 s), while
+  `hv_utils` steps realtime toward Windows time (finding 133). Which of
+  them writes `tick` was not identified. Choosing one source, or none, is
+  Kyle's call.
+- **What it did to timings.** A run's wall reads 0-8% long depending on
+  where its seconds fall. In the landed form's first timing, on the old
+  clock, C1147 base r4 read 208.3 s against 223-231 s for the other
+  rounds, with its fill and apply at their usual 85.0 and 64.8 ms/q; C135
+  base r5 read 2.89 ms/q against 3.20-3.40. Paired medians of a few rounds
+  absorb much of it, single runs do not, and nothing absorbs it at the 1%
+  level.
+- **The fix.** `bench_monotonic_ms` (`platform.c`) reads
+  CLOCK_MONOTONIC_RAW on Linux and falls back to CLOCK_MONOTONIC. Wall,
+  ms/q, rel/s, ETA, the run log's heartbeat and the watchdog read it. On a
+  host whose clock is not steered this changes nothing measurable (NTP
+  slews at most 500 ppm). Here, C135's base reads 3.115 ms/q against
+  3.29 on the old clock that day (−5.3%).
+
+### Timing
+
+Base `0b2b7de9` against landed `189e97c8`, both on the RAW clock,
+interleaved in rotated order, relations identical in every run, 0 failed:
+
+| job | plan | rounds | landed / base, paired median | landed faster |
+|---|---|---:|---:|---:|
+| C135 | one slab, fill ahead | 18 | 0.981 | 14 of 18 |
+| C143 | one slab, fill ahead | 18 | 0.993 | 12 of 18 |
+| C148 | one slab, fill ahead | 6 | 0.985 | 5 of 6 |
+| C183 | one slab, fill ahead | 6 | 0.986 | 5 of 6 |
+| NFS@Home I16 | 4 slabs | 6 | 1.011 | 2 of 6 |
+| C194 | 4 slabs | 6 | 1.002 | 2 of 6 |
+| 2,1147+ | 4 slabs | 6 | 1.001 | 3 of 6 |
+
+- **The noise is ~±1% per session.** Plans of several slabs run identical
+  code in the first and landed forms (no fill ahead, so neither `st_rs`
+  nor the early path). I16 read 0.989 in the first form's session and
+  1.007 and 1.011 in the landed form's two. C135 read 0.976, 0.979 and
+  0.986 in three sessions.
+- **The card's own speed varies.** In some runs the event-timed fill and
+  apply ran 6-8% slower in proportion: I16 landed r3-r5 and C194 r5 in
+  both arms. In the session logged once a second (`timing.raw2/clocks.csv`)
+  the SM clock held at 2,872-2,940 MHz under load, with one
+  clock-event-reason bit (0x400) set throughout, idle or loaded, and
+  48-71 °C. So it is not SM clock throttling. Its cause is not identified.
+
+### Gates and install
+
+The landed sources, sm_120, 0 failed:
+- `abcheck` 36 of 36;
+- fillcheck, all arms;
+- memcheck, 0 errors and identical relations: C143 fill ahead (633), C194
+  9 slabs (112), c183 5 slabs (93);
+- `make check` 119;
+- 2,1147+ 8 slabs, pipelined and single-queued, identical (368), 48 of 48
+  slabs from records;
+- degradecheck (`PIPE_K=8`) and skipcheck (`BN_LIMBS=4`);
+- grow-fail 5 of 5 identical, with the pair list failing and the scan off
+  from then on, which covers the early path with the scan off.
+
+The first form passed the same set. Installed as `bench/bench`: the tree's
+fat build `26cca731` (no warnings but the 14 minnctapersm). `treegate.sh`:
+abcheck 36 of 36 against HEAD's sm_120 build; 2,1147+ pipelined and
+single-queued identical (368); `make check` in the tree, binary unchanged.
+The binary it replaced, `3ea5e9be`, is kept as
+`work/isect/bench.installed.prev`.
+
+### Next
+
+1. **Pair 1** (`k_cof_enqueue -> k_intersect_compact`, 1.97% at c135), a
+   late launch. The host issues the next slab's intersection only after
+   issuing TD and joining the next sieve. To queue it on `st_sv` behind
+   that sieve, `d_two` needs either a second buffer (4 MiB at c135,
+   256 MiB at I16, so only where memory allows) or the `etd` wait while TD
+   is still pending (~35-50 µs, still less than the ~65 µs paid now). The
+   join's skip decisions come after it, but an intersection of a slab
+   that is then skipped is never read.
+2. **TD's two round trips**: the accepted count (pair 4, 1.50%), and the
+   survivor count, now 0.61% against 0.11%. Finding 133's outside review
+   proposed passing the intersection's count to `pipe_td_perq` instead of
+   reading the rank scan's. That is now worth doing, with the check moved
+   past every kernel that indexes by rank (`td.cuh:693`).
+3. **The slow-card runs**: a 6-8% kernel slowdown that lasts a run or
+   several, with the SM clock steady. Log the memory clock and the Windows
+   side's GPU load next to a timing.
+4. **cado-gpu's skip:** three interleaved on/off pairs (finding 133).
+
+## Finding 135 — TD's tail no longer holds the card: the record pass's wait and the enqueue's drain are left owed to the next slab, so its intersection runs beside them, and the record pass and enqueue are queued ahead of TD's counter readback on a count the device gates exactly as the host would. C135 −2.9% (18 of 18 rounds faster), C143 −1.1%, C148 and 2,1147+ −0.9%, C183, C194 and I16 within ±0.3%; relations identical; idle at c135 6.7% -> 3.6% under trace. A ~35 µs hold before the first record kernel is left; no isolated shape reproduces it
+
+**Date:** 2026-10-28, card free, client off, one single-threaded P+1 `ecm`
+on 1 of 16 cores (load 1.3-2.7). sm_120 builds against finding 134's
+sm_120 build `189e97c8` (`bench.v2raw`, the installed sources): fix A alone
+`a00ac36c`, A and B `6355f7b3`, and the final form `a9399a83` (adds an
+exact `d_sm_next` guard and a test hook, neither on the path the first two
+timings ran). Installed: the tree's fat build `0789a8cb`. Evidence in `work/tdtail/`: `NOTES.md`, `trace.A/`,
+`trace.B/` (c135, `trace.sh`), `trace143.C/` (`trace143.sh`), `hostseq.py`,
+`cycle.py`, `qdelay.py`, `flush.py`, `trigger.py`, `after_call.py`,
+`timing.txt` (A), `timing.AB.txt`, `timing.all.txt`, `timing.183.txt`,
+`trace183/`, the gate logs; the
+micro-tests in `work/launchlat/` (`lat2.cu`-`lat7.cu`, `run2.txt`-`run7.txt`).
+
+### What finding 134 left
+
+Its c135 trace (6.5% idle) had two late launches at the top, both in TD's
+tail: `k_cof_enqueue -> k_intersect_compact` 1.97% and `k_scatter_sel ->
+k_gather_ab` 1.50%. C143's had the same two at 1.2% and 1.1%.
+
+- **Pair 1 is the host, not a cross-stream wait.** `hostseq.py`: after
+  queueing the record pass, `k_cand_stats` and `k_cof_enqueue`, the host
+  waited ~57 µs in `cudaEventSynchronize(ev[13])` for the record pass and
+  ~11 µs in `cudaStreamSynchronize(0)` for the enqueue. Only then did it
+  run the loop top, the next slab's join (four event syncs, its sieve long
+  done), the `etd` query (done: no wait queued), two memsets, a record and
+  the launch, and the kernel took ~20 µs more to start. The card idled
+  from the enqueue's end through all of it.
+- **Pair 2 is TD's counter readback.** The host waits for the counter
+  block (flags, accepted count, overflow), then queues the record pass.
+  ~44 µs of the ~72 µs gap is from the launch call to the kernel's start:
+  a kernel launched onto an idle card on this host (finding 133: ~30 µs).
+
+### Fix A: the record pass's wait and the enqueue's drain left owed
+
+Under `--q-pipeline` the caller no longer pays `pipe_td_record_join` or
+drains the legacy stream after `k_cof_enqueue`. The next slab's
+`pipe_td_perq` pays the record wait first, before `ev[12]`/`ev[13]` are
+recorded again; its phase 1 wait drains the enqueue, before
+`pipe_td_grow` could free anything either reads. A flush, in the slab or
+at the loop top, runs behind both on the legacy stream. The band's end
+pays the last one before the summary. A fault in either now surfaces in a
+later call and still ends the band. Single-queued is unchanged.
+
+Two things the drain used to cover, and now don't:
+- **`etd`** was recorded after TD returned, so it also covered the record
+  pass, which reads neither `d_two` nor the pair list. `pipe_td_perq` now
+  records it (`two_free`) behind the last kernel that does read them:
+  behind phase 1, and again behind side 0's resieve or pair append. It has
+  completed by the time TD returns, so the next intersection's wait is
+  still never queued.
+- **The TD small-prime tables.** With one slab per q, the next q's tables
+  are uploaded into the spare set (`pipe_td_prepare_next`), and since the
+  loop top's swap that set is the one an owed record pass may still be
+  reading. On the legacy stream the uploads queue behind it. On `st_sv`
+  they now wait on `ev[13]`, but only when that swap happened while a
+  record pass was owed (`rec_swapped`).
+
+c135, same session (`trace.A/`): idle 7.7% -> 6.6%, wall under trace 3.02 ->
+2.99 ms/q; pair 1 1.8% (775 gaps) -> 0.5% (228). In most of the 228 left,
+the intersection was launched before the card went idle, but it waited for
+room behind `st_fa`'s `k_fill_atomic`, or for its own memsets (below).
+Timed alone (`timing.txt`, 12 rounds): C135 0.983 (new faster 12 of 12),
+C143 0.989 (10 of 12).
+
+### Fix B: the record pass and enqueue queued ahead of the readback
+
+Under `--q-pipeline`, unless the host reads the records (a candidate
+file), the first q's validation runs, or `--td-record-scalar` is set:
+- **The device makes the host's decision.** `k_scatter_sel` also writes
+  `spec`: the accepted count, or 0 if the flags carry
+  `TDF_NORM_OVERFLOW` or `TDF_LIST_TRUNCATED` or the count exceeds the
+  candidate list. Those are exactly the host's three refusals, and every
+  kernel that raises a flag has already run.
+- **What goes ahead, behind the counter copy.** A new event (`ev[14]`),
+  then the record pass (`k_gather_ab`, both `k_td_record_warp`,
+  `k_cand_stats`) on that count, with a grid sized for the bound
+  `min(survivors, list)`; `k_td_record_warp`'s blocks past the count
+  return before its tile loop. Then the caller's `k_cof_enqueue`, but only
+  if the queue has room for that bound. No flush can then be due, so the
+  flush points, and with them the relation order, are the host count's.
+- **The host waits for the copy alone** (`ev[14]`), not the stream.
+- **A skipped slab** returns with its no-op pass owed. **A list the
+  candidates outgrew:** drain the stream, join the no-op pass, grow,
+  scatter, record and enqueue as before.
+
+The kernels take the count as an optional device pointer, taken as a
+minimum with `n`. `PIPE_TD_TEST_CCAP` starts the list small so tests reach
+the growth branch.
+
+c135, same session (`trace.B/`):
+
+| | base (finding 134) | A and B |
+|---|---:|---:|
+| window (1,016 q) | 3.130 s | 3.034 s (−3.1%) |
+| wall per q, under trace | 2.86 ms | 2.78 ms |
+| card idle | 6.7% | 3.6% |
+| `k_cof_enqueue -> k_intersect_compact` | 2.1% | 0.3% |
+| `k_scatter_sel -> k_gather_ab` | 1.5% | 0.1% (6.9 µs) |
+| `k_intersect_compact -> k_apply` | 0.7% | 0.2% |
+| `k_gather_ab -> k_td_record_warp` | 0.3% (10.3 µs) | 0.7% (36.1 µs) |
+| first record kernel's start, after the counter copy ends | 77.8 µs | 36.5 µs |
+| TD's survivor-count round trip, card idle | 19.1 µs/slab (0.62%) | 12.5 µs/slab (0.42%) |
+
+0.9% of the new trace's idle is in gaps over 1 ms, against 0.3% in base's.
+Those are host stalls inside single CUDA calls (below).
+
+C143, 1,000 q (`trace143.C/`): idle 3.1% -> 2.8%. Pair 1 0.9% -> 0.2%,
+pair 2 0.9% -> 0.1%, the record hold 0.1% -> 0.6%. The new run also had
+~40 ms of host stalls (seven gaps over 0.5 ms, against base's two of 1.2
+and 1.6 ms): one `cudaEventRecord` took 12.1 ms, and two
+`cudaEventSynchronize` calls took 10.6 and 13.4 ms with the card idle.
+Without them, idle is ~1.9% against ~3.0%.
+
+### The hold before the first record kernel
+
+Queued ~1 ms ahead behind `k_gather_ab` on the legacy stream, the first
+`k_td_record_warp` starts a median 33 µs after it, against 4.5 µs when the
+host launched it after the readback. Work the host queues on `st_sv` as it
+wakes (the next intersection's memsets) is held as long. `after_call.py`:
+of 760 queued operations held over 20 µs with no kernel on the card, 531
+are that kernel. No host call kind consistently just precedes their start.
+They start ~41 µs after the host's last event sync returned. None of
+these reproduce it on an idle card (`work/launchlat/`, medians of 300):
+
+| shape | gap |
+|---|---:|
+| a grid of 19 to 4,096 blocks of 256 threads with 16 KiB shared, most returning at once, behind a 0-smem kernel (`lat4`) | 3.0-3.6 µs |
+| copy, event, small kernel, the record-like kernel; the host waits on the event, then queues a memset and kernel on another stream (`lat5`) | 2.0-3.0 µs |
+| the same with the host's real burst on waking: ~20 calls over two other streams, records, a cross-stream wait, 4 B copies (`lat7`) | 3.0 µs |
+| another stream blocked in a cross-stream wait, default or greatest priority (`lat6`) | 2.2-2.3 µs |
+
+Its cause is not identified. It costs 0.6-0.7% of the window, and B still
+starts the record pass 41 µs sooner than before.
+
+### Transitions and host calls (micro-tests)
+
+- **Memsets and small copies between kernels** (`lat2`, A -> X -> B on one
+  stream): a 4 B memset +1 µs, the fill's three-memset prologue +4, a
+  one-block zeroing kernel +3.5, a 4 B D2H copy +4, two of them +6, a
+  4 KiB H2D copy +4. The same with a long kernel on another stream, or on
+  the legacy one. With queues of short kernels and 4 B D2H copies on two
+  other streams, the prologue's p90 is 40 µs (the zeroing kernel's 13). In
+  the pipeline (`qdelay.py`), kernel -> 4 B D2H on `st_sv` has a p90 of
+  383 µs and kernel -> memset 36 µs, both only while other streams run.
+- **The host's cost per call** (`lat3`): 3.5-4.5 µs median with the card
+  idle, 5-9 µs with another stream busy, 4.7-7.5 µs just after a sync. So
+  the 15-80 µs calls seen in the trace's prep gaps are not batching: the
+  host thread was stalled.
+
+### Timing
+
+Against `bench.v2raw`, RAW clock, rotated order, relations identical in
+every run, 0 failed. A and B `6355f7b3` on C135 and C143 (12 rounds), then
+the final form on all seven jobs (6 rounds) and C183 again (12):
+
+| job | plan | rounds | new / base, paired median | new faster |
+|---|---|---:|---:|---:|
+| C135 | one slab, fill ahead | 18 | 0.971 | 18 of 18 |
+| C143 | one slab, fill ahead | 18 | 0.989 | 15 of 18 |
+| C148 | one slab, fill ahead | 6 | 0.991 | 5 of 6 |
+| C183 | one slab, fill ahead | 18 | 1.002 | 7 of 18 |
+| NFS@Home I16 | 4 slabs | 6 | 1.000 | 3 of 6 |
+| C194 | 4 slabs | 6 | 0.997 | 5 of 6 |
+| 2,1147+ | 4 slabs | 6 | 0.991 | 4 of 6 |
+
+A alone (`a00ac36c`, `timing.txt`, 12 rounds): C135 0.983, C143 0.989.
+
+- **C183 is flat.** Its first 6 rounds read 1.005 (1 of 6 faster), and 12
+  more 1.000 (6 of 12). A 60 q trace (`trace183/`) read −1.9% under trace,
+  idle 1.0% -> 0.1%. Its record pass is the largest of these (~1,915
+  candidates and 0.33 ms a q) and now shares the card (72% overlapped,
+  against 0%): its event time doubled, to 0.70-0.93 ms a q. Its grid is
+  sized for the bound (1,664 blocks) where ~240 are live, and at 2 blocks
+  per SM the empty ones queue behind the live ones. Whether that costs
+  anything was not measured separately.
+- **Plans of several slabs** gain at most ~1%. There the TD tail is a
+  smaller share of a much longer slab.
+
+### Gates and install
+
+The final form `a9399a83`, sm_120, against `bench.v2raw` (`allgates.sh`,
+`ccgate.run.txt`):
+- `abcheck` 36 of 36 identical;
+- fillcheck, all arms;
+- memcheck, 0 errors and identical relations: C143 fill ahead (633), C194 9
+  slabs (112), c183 5 slabs (93);
+- `make check`, all gates passed, binary unchanged. Its cofcheck A/B
+  against `--td-record-scalar` sets the record pass queued ahead against
+  the host-counted scalar one;
+- 2,1147+ 8 slabs, pipelined and single-queued, identical (368), 48 of 48
+  slabs from records;
+- degradecheck (`PIPE_K=8`), skipcheck (`BN_LIMBS=4`);
+- grow-fail 5 of 5 identical. These write candidates, so the pass ahead is
+  off there, and they cover A alone;
+- the growth branch (`ccgate.sh` on `tb_cc`, both arms `--no-td-verify`):
+  c135 300 q and C143 100 q identical (28,189 and 15,605), and C143 4 q
+  under memcheck (0 errors, 633). Each run took the branch.
+
+The clean run (`allgates.run.txt`) had 0 failures, with Kyle's GPU ECM
+sharing the card for part of it. It came after three harness slips, all
+fixed. The work copy first lacked its `oracle` link. The runner passed a
+step named "1". And the growth gate's first form never reached the branch:
+the first q's validation turns the pass ahead off, so its slab grew the
+list non-speculatively, and no later slab outgrew it.
+
+Installed as `bench/bench`: the tree's fat build `0789a8cb` (no warnings
+but the 14 minnctapersm). `treegate.sh`: abcheck 36 of 36 against
+`bench.v2raw`; 2,1147+ pipelined and single-queued identical (368);
+c135 300 q (`--no-td-verify`) identical to base and to `tb_cc`; `make
+check` in the tree, binary unchanged. The binary it replaced, `26cca731`,
+is kept as `work/tdtail/bench.installed.prev`.
+
+### Next
+
+1. **The hold before the first record kernel** (0.6-0.7%). Next to try:
+   record `ev[14]` behind `k_gather_ab` or the first record kernel instead
+   of right after the copy, and a pinned, device-written counter block
+   instead of the copy.
+2. **The fill prologue** (`k_scan_pass3 -> k_gate_fold` 0.3%: two 4 B
+   copies and three memsets on `st_sv` between the side-0 apply and the
+   next fill) and the memset before the early apply
+   (`k_intersect_compact -> k_apply` 0.2%). One zeroing kernel replaces
+   the three memsets, ~same median and a far shorter tail (`lat2`).
+3. **TD's survivor count from the intersection** (finding 134's next 2):
+   its round trip still idles the card 12.5 µs a slab at c135 (0.42%) and
+   9.7 µs at C143 (0.18%).
+4. **The record grid's bound.** Sizing it from recent slabs' counts (the
+   kernel loops if a slab exceeds it) would drop the empty blocks C183
+   carries; worth a C183 A/B.
+5. **Host stalls.** Single CUDA calls of 1-13 ms, ~1% of C143's window in
+   one run. Not the code. The Windows side holds ~2 GB and 6-12% of the
+   card at idle, which is worth a look.
+6. Finding 134's next 3 and 4 stand.
+
+## Finding 136 — The record pass and enqueue queued ahead (finding 135) now have a candidate-level gate: the cofactor queue's contents hash identically with and without them on five jobs, a mid-band-filling queue and a mutant that loses one candidate a slab. Capping that record pass's grid at the resident grid, an outside review's suggestion, gave no measurable wall-time gain and is not kept
+
+**Date:** 2026-10-29. The gate ran with Kyle's GPU ECM on the card (identity
+only); the timing and traces ran on a free card and quiet host (load 1.3-2.4),
+client off. sm_120 builds: finding 135's `a9399a83` (`bench.135`), the grid cap
+`33a65094` (`bench.136`); after the code review, `b53bde6a`. Installed: the
+tree's fat build `7cb58341` (the review's fixes, `--no-td-ahead`, the test
+hooks compiled out). The binary it replaced, `0789a8cb`, is kept as
+`work/tdtail/bench.installed.135`. The gate is
+`bench/qhcheck.sh`. Evidence in `work/tdtail/`: `NOTES.md`, `qhgate.sh` (its
+first form), `qhgate.135.txt`, `qhgate.final.txt`, `qhcheck.run.txt`,
+`timing136.sh`, `timing.136.txt`, `trace136/`.
+
+### The gap
+
+An outside review of findings 133-135 pointed out that the record pass and
+`k_cof_enqueue` queued ahead of the counter readback run only when no
+candidate file is written (`want_host` off). So none of the candidate-file
+identity checks ran them; only relation identity did. A candidate lost or
+left stale there that splits into no relation leaves the relations
+unchanged.
+
+### The gate
+
+`COFQ_TEST_HASH` (`cofac.cuh`, test builds only, set through DEFS) makes
+every `cofq_flush` print one stderr line. It holds the slot count and a
+hash over every queued slot: a and b, each side's status, its in-lpb
+residual or the limbs to split, and its factor list sorted
+(`cf_emit_sorted` sorts at output, so the order is not part of the
+result). At band end it also prints how many slabs were enqueued in TD and
+how many after. `CQ_FLUSH` became `#ifndef` so a test build can shrink the
+queue. A DEFS build refuses `--relations`, so no stop, checkpoint or
+limb-widening flush can fire. That leaves the queue's capacity and band
+end as the only flush points, the same in both arms.
+
+`qhgate.sh` runs each case pipelined (enqueue in TD wherever the queue has
+room for the slab's bound) and `--no-q-pipeline` (host count, every slab).
+Flush lines must match in order, and the pipelined arm must have enqueued
+in TD:
+
+| case | flushes | candidates | slabs in TD / after |
+|---|---:|---:|---:|
+| c135 300 q | 1 | 43,698 | 299 / 1 |
+| C143 100 q | 1 | 23,633 | 99 / 1 |
+| c183 20 q | 1 | 38,443 | 19 / 1 |
+| C194 3 q, `--slab-j 4095` | 1 | 15,823 | 25 / 1 |
+| I16 10 q | 1 | 27,862 | 39 / 1 |
+| c135, 16,384-slot queue (`tb_qf`) | 3 | 43,698 | 208 / 92 |
+| C143, `tb_qf` | 2 | 23,633 | 46 / 54 |
+| c183, `tb_qf` | 3 | 38,443 | 3 / 17 |
+
+All identical, on finding 135's code (`qhgate.135.txt`, the first five)
+and on the final source (`qhgate.final.txt`, all eight). The "after" slab
+in full-queue runs is the first q's, whose validation turns the pass ahead
+off. In `tb_qf` the queue fills mid-band. Slabs whose bound does not fit
+then have their record pass queued ahead and their enqueue made after the
+host's count and any flush, a combination no full-size run reaches. A
+mutant (`tb_qm`, `k_scatter_sel`'s device count one short) changes c135's
+hash (`eac274ad...` against `39cf8859...`), so the gate sees one lost
+candidate a slab.
+
+The gate's first form (`work/tdtail/qhgate.sh`) lived only in the
+git-ignored `work/`. The review asked for it in the repository:
+`bench/qhcheck.sh` builds its own five test copies and runs the same cases.
+c135 and I16 are skipped and counted when their `work/` inputs are absent;
+the small-queue and mutant cases use C143, which is in the tree. It also
+takes over finding 135's growth gate (`ccgate.sh`, `work/`). A build with
+`PIPE_TD_TEST_CCAP=16` must print the line the growth branch now prints
+from source under that macro, and match `--no-q-pipeline`'s queue
+contents. C143 4 q under memcheck must show 0 errors. After the code
+review below, the mutants are two. `qe` drops the last candidate inside
+`k_cof_enqueue`, so the hash must differ. `qm`, the one-short device
+count, must now make the run fail on the host's new check. One more case
+runs `--no-td-ahead`. Not in `check`; it needs a card.
+
+### The record grid's bound
+
+With the pass ahead, `k_td_record_warp`'s grid is sized for the bound
+min(survivors, list capacity), and blocks past the device count return
+before the tile loop. On C183 that is 1,664 blocks for ~240 live. The
+kernel strides over its candidates and stages the tile once per iteration
+per block, so a grid capped at the resident grid does the same work. The
+cap (`bench.136`): under the device count, at most the resident grid
+(occupancy x SMs, computed at init). Here that is 96 blocks, 2 per SM.
+
+Timed on the RAW clock against `bench.135`, 12 rounds rotated, relations
+identical in every run (`timing.136.txt`):
+
+| job | new / base (median) | range | new faster |
+|---|---:|---|---:|
+| C183 | 1.0004 | 0.9959-1.0029 | 5 of 12 |
+| C135 | 1.0000 | 0.9767-1.0135 | 3 of 12 |
+| C143 | 1.0000 | 0.9815-1.0208 | 5 of 12 |
+| I16 | 0.9998 | 0.9959-1.0051 | 8 of 12 |
+| C194 | 0.9990 | 0.9947-1.0027 | 8 of 12 |
+
+C183 trace, 60 q (`trace136/`): the cap took effect (1,664 -> 96 blocks on
+all 118 speculative launches). Each record kernel ran longer, 199.4 ->
+215.9 µs (mean). The runs read 38.12 and 38.04 ms/q. The cap gave no
+measurable wall-time gain. That does not price the empty blocks alone,
+though. A slab's ~1,920 candidates (~240 blocks' worth) through 96
+blocks is three passes of the tile loop each, 288 block-passes against
+240. The extra tile staging and lockstep could hide a small saving. A cap
+of 256-384 blocks would separate the two; it is not worth a run now.
+C183's longer record pass since finding 135 (154 -> 209.5 µs) fits the
+pass overlapping other streams' work, as the review suspected. The cap is
+reverted. `queue_record`'s comment records the measurement.
+
+### Code review
+
+`/code-review xhigh` over the uncommitted tree (findings 134-136) found no
+bug that changes a healthy run's output. Of its 11 items, 9 are fixed:
+- **The device's copy of the host's refusals.** `k_scatter_sel` named the
+  two flags by hand. One mask, `TDF_REFUSE` (`td.cuh`), now names them for
+  the device. `pipe_td_perq` also checks the device's count, from the same
+  24-byte copy, against its own decision on each way out of a slab with the
+  pass ahead (skipped, outgrown, recorded), and fails the band if they
+  differ. Were a flag refused on one side and not the other, the queue
+  could count slots nothing wrote. `qhcheck`'s `qm` mutant must now trip
+  this check (exit 255); `qe` is the one the hash must see.
+- **`qhcheck.sh` ran `make` after a failed `cd`** (`;`, not `&&`), which
+  would have rebuilt this directory's `bench/bench` as a pricing build.
+  `work/tdtail/tbbuild.sh` had the same pattern. Both now leave the
+  subshell instead.
+- **An error path drained `st_rs` only if `st_sv` drained cleanly**
+  (`issue_behind_isect`, finding 134's code). It now drains both, and
+  teardown drains `st_rs` before freeing the record scan's buffers.
+- **A lost q's rollback** (`PIPE_Q_ROLLBACK`, every slab skipped) also
+  rolled back the previous q's last record pass, which fix A pays in the
+  next q, so the band's `record` stage came out low. That pass is now paid
+  explicitly at the q's first trial division and kept through a rollback
+  (`carry_rec`, `carry_td`).
+- **`*spec_out`** is now 0 on the truncated-list skip, as its contract
+  says. The caller skipped the slab before reading it, so no output
+  changed.
+- **`--td-ahead` / `--no-td-ahead`**, on by default wherever `--q-pipeline`
+  is. It is a field fallback to the host's count that keeps the rest of the
+  pipeline. Refused without `--q-pipeline`, like the other pipeline-only
+  options; the run says so when it is off.
+- **One enqueue call for both paths** (an `enqueue(n, dn)` lambda), and
+  `spec_enqueue`'s `!cfg->cofactor` test, which could never fire, is gone.
+- `queue_record`'s `nb` is now `ncand`: it shadowed the rank scan's block
+  count.
+- Comments: the record join's names `pipe_td_grow_cand`, which frees what
+  the enqueue reads, not `pipe_td_grow`; `td_ctr_t`'s no longer says three
+  counters.
+
+Not changed: the intersection on `st_sv` waiting behind the next q's
+uploads and `k_transform` when fill ahead is off. That is finding 134's
+design, and the jobs it affects, C194 and I16, measured within ±0.3%.
+Nor the pass ahead's launches on slabs that accept nothing: the host
+cannot know that before the copy it is queued ahead of, and the kernels
+leave at once.
+
+Gates on the fixes (`work/tdtail/allgates.run.txt`, sm_120 `b53bde6a`), 0
+failed:
+- abcheck 36 of 36 against `bench.v2raw`;
+- fillcheck;
+- memcheck: C143 633, C194 112, c183 93;
+- `make check`;
+- 2,1147+ pipelined and single-queued (368, 48 of 48 slabs from records);
+- degradecheck, skipcheck, grow-fail;
+- the growth gate (c135 28,189, C143 15,605, C143 under memcheck 633);
+- `qhcheck.sh` 14 of 14 (`qhcheck.rerun.txt`: run from the work copy, its
+  c135 and I16 paths needed passing in). That covers the five full-size
+  cases, `--no-td-ahead`, three small-queue cases, two growth cases, the
+  growth case under memcheck (0 errors), and both mutants.
+
+C143 40 q gave identical relations from finding 135's build and from this
+one, with and without `--no-td-ahead`.
+
+Installed `7cb58341` (`treegate.sh`, `treegate.run.txt`), 0 failed:
+abcheck 36 of 36 against `bench.v2raw`; 2,1147+ pipelined and
+single-queued identical (368); c135 300 q identical to base and to
+`tb_cc`, and with `--no-td-ahead`; `make check` in the tree, binary
+unchanged. Not timed: the fixes add one comparison per slab on the host,
+and move a wait finding 135 already paid in the same place.
+
+### Next
+
+Finding 135's list, with item 4 closed here. On item 3, removing TD's
+survivor-count round trip: its phase-1 wait is also what drains the
+previous slab's enqueue before `pipe_td_grow_cand` can free what it reads. A
+change there needs that drain to move first. The review's other
+suggestions are for larger jobs:
+- side-0 norms gated by side-1 survivors, priced after counting empty
+  64-position groups and active lanes in the 16-bit scan's actual layout,
+  with finding 104's lazy-norm losses (C194, AS276) in mind;
+- the capacity high-water on I16 and SNFS301 (row 32);
+- no tiny-prime skip (row 26's `p < 96`) without an interleaved comparison
+  on one reliable clock.
+
+## Finding 137 — the cofactor queue's relations are formatted by hand instead of by `fprintf`: at every mid-band flush the card sat idle while the host printed them, ~2 µs a relation (5% of c135's wall). Now C135 −5.1%, C143 −4.5%, C148 −2.7% (12 of 12 rounds each), C183 and I16 flat, relations byte-identical. Also measured on the free card: finding 136's fixes cost nothing; cado-gpu is now 1.19x ours at c135 (1.26x in finding 133) and ours is 1.066x cado-gpu at I16; and finding 135's 35 µs hold follows the host waiting on a TIMED event (`E[14]`, never timed), which an untimed one removes, with no wall-time gain
+
+**Date:** 2026-10-29, afternoon and evening. Card free and client off
+throughout. One CPU `ecm -pp1` ran (host load 1.5-3.3). Firefox held a steady
+4.0-4.4% of the 5070's 3D engine (below). sm_120 builds of HEAD `29252cd`:
+`base` `03bfefe7`, the emitter `fast` `4d1666f6` (gated; the timing ran its
+fat rebuild `f968c644`, which finding 138 shows makes no difference).
+Installed: the tree's fat build `a1081c4d` (`29252cd8-dirty`, this change). The binary it replaced,
+`7cb58341`, is kept as `work/tdtail/bench.installed.136`. Evidence:
+`work/emit/` (`gate.sh`, `gate.txt`, `gate.fat.txt`, `gate.tree.txt`,
+`timing.sh`, `timing.txt`, `trace/`), `work/hold/` (`NOTES.md`, `trace.sh`,
+`trace*.txt`, `timing.n.txt`), `work/h2h-20261029/` (`run.sh`, `run.txt`),
+`work/tdtail/` (`timinginst.sh`, `timing.inst*.txt`, `NOTES.md`),
+`work/launchlat/lat8.cu` (`run8.txt`).
+
+### Where the flush's time went
+
+Traces of c135 (q in [7000000, 7020000)) written with `--relations` showed one
+card-idle gap per mid-band cofactor flush. In the base build it was 245 ms,
+after `k_cofac` and the readback. The readback's synchronous copies end 1.5 ms
+into it. The host then makes no CUDA call for 181 ms while `cofq_flush`
+formats relations. Each relation was a `qsort` with a comparator call per
+compare and ~30 `fprintf` calls. bench's own "readback + emit of relations"
+reads 0.195 ms/q at C135 (93 relations/q): 2.1 µs a relation, with the card
+idle. The trace without `--relations` (finding 133's `run.sh` form) shows
+none of it, because the loop only runs when a file is written.
+
+### The change
+
+`cofac.cuh`. `cf_fmt_sorted` formats one side into a buffer: an insertion
+sort (at most `TD_FMAX + CF_MAXFAC + 2` values), then hex by digit table.
+These are the bytes `%llx` wrote. `cofq_flush` builds whole lines, `a,b` in
+decimal by hand as `%lld` wrote them, into a 64 KiB stack buffer, with one
+`fwrite` per buffer. The `--cofac` path's emitter keeps its `FILE *`
+signature on the same formatter, so the two outputs still share one format,
+as `cf_emit_sorted`'s comment requires. `cf_u64cmp`, which only the `qsort`
+used, is gone.
+
+### Gates
+
+| gate | base `03bfefe7` vs `fast` | `7cb58341` vs fat `1b0c31bf` | `7cb58341` vs tree `a1081c4d` |
+|---|---|---|---|
+| abcheck, all four sets | 36 of 36 identical | 36 of 36 | 36 of 36 |
+| `--cofac` on base's candidate batch, C143 / c183 | identical, 23,850 / 728 | identical | identical |
+| `--check-relations`, c135 300 q | 28,189 of 28,189 | same | same |
+| `make check` | passed | passed | passed, binary unchanged |
+
+abcheck's `cof` and `stop` sets go through `cofq_flush`'s emitter, including
+C143's stop at 172,906 relations across mid-band flushes.
+
+### Timing
+
+`timing.sh` (`work/isect/timing.sh`): RAW clock, 12 rounds rotated,
+relations written and identical to base r1 in every run, 0 failed:
+
+| job | fast / base, paired median | range | fast faster | ms/q, base -> fast |
+|---|---:|---|---:|---|
+| C135 | **0.9494** | 0.9365-0.9559 | 12 of 12 | 2.96 -> 2.81 |
+| C143 | **0.9545** | 0.9406-0.9715 | 12 of 12 | 5.28 -> 5.04 |
+| C148 | **0.9727** | 0.9682-0.9859 | 12 of 12 | 10.63 -> 10.36 |
+| C183 | 0.9986 | 0.9961-1.0013 | 8 of 12 | 38.52 -> 38.50 |
+| NFS@Home I16 | 0.9989 | 0.9962-1.0030 | 10 of 12 | 143.83 -> 143.66 |
+
+On the c135 trace, readback + emit fell from 0.195 to 0.053 ms/q (0.57 µs a
+relation, the writes included). The host's silent stretch in the flush fell
+from 181.0 to 53.4 ms, and the whole gap from 245 to 121.5 ms.
+
+The rest of the gap: 62-66 ms in both builds after `cofq_flush` returns,
+before the next launch. The in-loop flush checkpoints there every time.
+Without `--cofactor`, checkpoints are throttled to one per 30 s
+(`pipeline.cuh`). An OS-runtime trace of the fast build (`trace/osrt.*`, its
+gap 88 ms) put the checkpoint's two `fsync` calls at 5.9 + 1.6 ms. A probe on
+this filesystem gave 7.7-15.1 ms to `fsync` an 11 MB append, but 7-105 ms for
+the `write` before it. So on this WSL disk the rest is write and sync latency
+that varies run to run; it was not pinned down further. At c135 a flush comes
+about every 3 s of sieving.
+
+### Also on the free card
+
+**Finding 136's fixes, timed** (`timinginst.sh`). The fat `7cb58341`
+against the fat `0789a8cb` it replaced, RAW clock, rotated, relations
+identical: C135 1.0000 over 36 rounds (17 slower, 12 faster, 7 tied; the
+first 12 read 1.0048 at 7/1/4, and the next 24 took that back), C143 0.9991
+(6 of 12 faster), C148 0.9978 (7 of 12), C183 1.0000 (5 of 12). No cost.
+
+**Against cado-gpu** (`h2h-20261029/run.sh`). Finding 127's commands and
+q ranges, cado-gpu's skip off (equal yield), `7cb58341` (before this
+change), three ABBA rounds each, Windows clock, medians:
+
+| job | cado-gpu | ours | |
+|---|---:|---:|---|
+| c135 | 592,535 rel in 17.15 s: 34,550/s | 603,124 rel in 20.73 s: 29,094/s | cado-gpu 1.19x (1.26x in finding 133) |
+| NFS@Home I16 | 23,292 rel in 60.10 s: 387.6/s | 23,465 rel in 56.78 s: 413.3/s | ours 1.066x (1.015x in finding 127) |
+
+With this change's −5.1% at C135 the c135 ratio should be about 1.13x; not
+measured. The c135 trace of `7cb58341` (no relation file): idle 3.2%, `k_gather_ab ->
+k_td_record_warp` 31.4 µs median.
+
+**Firefox shares the card.** All of this session's runs read 6-8% slower
+than finding 136's of the same binaries that morning (C183 40.6 against
+38.3 ms/q, C135 3.12 against 2.93). That included stage times on the card's
+own timer, at the same SM clock (2,894 MHz mean), memory clock, power and
+temperature. RAW clock against Windows time over 27.8 s: 0.991 (uptime
+1.082). The Windows GPU Engine counters on the 5070's adapter showed
+`firefox.exe` at 4.0-4.4% of the 3D engine, card idle or not. That probably
+accounts for STATUS row 33's "kernels 6-8% slower with the SM clock steady";
+not confirmed (it needs the tab closed and a run before and after). Every
+comparison in this finding is paired within the session, so its ratios
+stand. A volunteer's browser costs the siever about that much.
+
+### The hold before the first record kernel (finding 135's next 1)
+
+One sm_120 build of HEAD with switches read from the environment (`PIPE_HOLD`,
+`work/hold/src/`), one c135 trace per arm, relations identical to arm 0 in
+every arm. Gap `k_gather_ab -> k_td_record_warp`, median:
+
+| arm | gap |
+|---|---:|
+| HEAD: 24 B copy, `E[14]`, gather, record | 32.9-37.2 µs |
+| `cudaStreamQuery(0)` once the pass ahead is queued (to submit a batch) | 33.2 |
+| `E[14]` after gather | 34.4 |
+| an empty kernel after gather | 33.4 before it, 2.7 after |
+| counters written by a kernel to mapped host memory, no copy | 33.2 |
+| `--blocking-sync` | 33.8 |
+| no `cudaEventElapsedTime` reads after the wait | 35.9 |
+| a 60 µs spin with no CUDA call after the wait | 33.4 |
+| `E[14]` polled with `cudaEventQuery` | 33.7 |
+| `E[14]` after the first record kernel | 2.6 |
+| **`E[14]` created `cudaEventDisableTiming`** | **2.6** |
+| no `E[14]`: the host spins on a sequence word in mapped memory | 2.6 |
+
+The next launch after the host's wait on `E[14]` is held ~33 µs only when
+`E[14]` is a timing event; nothing times it. It is not the copy, the wait
+mode, submission batching or the host's calls after waking. With the spin,
+the record kernel starts at +37 µs from the copy while the host is silent
+until +68. Placed after the record kernel, the event's hold hides behind it,
+but the host wakes ~35 µs later each slab, and the gap before the next q's
+`k_group_counts` grows from 67 to 763 µs.
+
+On an idle card the shape does not reproduce (`lat8.cu`). The same-stream
+copy, event, gather and record, with the host waiting, gives 2.5-3.0 µs
+timed or untimed, on the legacy or a non-blocking stream. A cross-stream
+wait is 35-44 µs either way, which is finding 133's latency. Finding 135's
+`lat5`-`lat7` used untimed events throughout, which is why they never
+reproduced it. So the timed event interacts with something the pipeline
+has and the idle card does not; that was not identified.
+
+An untimed `E[14]` cut held queued ops from 657 to 377. But idle in gaps
+under 1 ms went 3.3% -> 3.5%, and the timing (`timing.n.txt`, one binary
+with and without the switch, 12 rounds) read C135 1.0016 (4 faster, 6
+slower), C143 0.9954 (8/4), C148 0.9982 (7/5), C183 0.9991 (7/4). At c135
+the sieve stream sets the pace, and the hold was not on that path. Not
+changed in the tree. It is a free one-line change, worth making only
+alongside something else.
+
+### Next
+
+1. **Done in finding 138** (a 30 s floor, 0.5-1% at c135-class jobs).
+   **The checkpoint at every in-loop flush.** At c135 that is one `fsync` of
+   the relation file and one sidecar write every ~3 s. A 30 s floor like
+   the non-cofactor path's would cost a crash at most 30 s more re-sieving.
+   That is Kyle's call (BOINC volunteers' disks included); the gain on this
+   host is up to the 62-66 ms a flush seen above, ~2% at c135, and not
+   isolated yet.
+2. **The emit's remaining 53 ms a flush** (`write` latency included). A
+   writer thread would hide it. A checkpoint must then wait for the writer to
+   go idle, which the flush-site checkpoint's precondition (whole q in the
+   file) already implies.
+3. **`k_cofac` runs alone**: 155 ms of kernels over the c135 trace's two
+   flushes, 0% overlapped, because the host blocks in the flush. Running the
+   next q's sieve beside it means an asynchronous flush, a larger design
+   (finding 108's territory).
+4. `PIPE_ZERO` (fill's three memsets as one kernel, finding 135's next 2) is
+   built in `work/hold/src/` and not yet measured.
+5. Finding 136's list stands: side-0 norm gating after a side-1 survivor
+   census, the I16/SNFS301 capacity high-water (row 32), no tiny-prime skip
+   without an interleaved comparison.
+
+## Finding 138 — the `--cofactor` band's in-loop checkpoint now waits at least 30 s (`PIPE_CKPT_MS`), as the non-cofactor path's already did. It had fsynced the relation file at every queue flush, every 2.6-6.7 s. Each skipped checkpoint is ~15-30 ms of flush on this disk: c135 −0.7% over a 20,000-q band, C143 −0.4% and C148 −1.3% on short bands, C183 and I16 flat, relations identical. The crash gate found that a crash before a band's first in-loop checkpoint could not be resumed: the resume check sampled the torn tail it was about to truncate. Before this change that state lasted milliseconds; with the floor it is the first 30 s of every band. Fixed. Finding 137's timing compared an sm_120 base against a fat build; fat against sm_120 of the same source is 1.0000-1.0015, so its gains stand
+
+**Date:** 2026-10-29, 21:20-22:46. Kyle's msieve-s queue held the card until
+21:20 and the runs waited for it. Then card free and client off throughout,
+Firefox at 1.4-1.7% of the 3D engine when checked. Builds of HEAD `29252cd` with finding
+137's emitter: `base` `5e2a889f` (sm_120, the installed source rebuilt), `new`
+`886b1e59` (sm_120, + the floor), `new` `4d53d6d4` (+ the resume fix, only
+`bench_main.o` rebuilt), `new` `126ca3ed` (+ a comment, rebuilt by `make
+check`). Installed: the tree's fat build `dab15da1` (`29252cd8-dirty`). The
+binary it replaced, `a1081c4d`, is kept as `work/emit/bench.installed.137`.
+Evidence: `work/ckpt30/` (`gate.sh`, `gate.txt`, `gate/`, `resume.sh`,
+`resume.txt`, `idgate.sh`, `idgate.fat.txt`, `timing.sh`, `timing.txt`,
+`timing2.sh`, `timing2.txt`, `tree.check.txt`, `stats.awk`).
+
+### The change
+
+Kyle, on finding 137's next 1: "I think every thirty seconds is more than
+often enough. Every 3 seconds is excessive IMO".
+
+`pipeline.cuh` defines `PIPE_CKPT_MS` (30000.0; not a `-D` knob, see the
+review below). The checkpoint after a mid-band `cofq_flush` at slab 0 now
+also needs `host_ms() - t_ckpt > PIPE_CKPT_MS`. That is the clock the non-cofactor
+q-boundary checkpoint already used; its literal 30000.0 is now the macro.
+`host_ms` is `CLOCK_MONOTONIC_RAW` (finding 134), so WSL's wall-clock steps
+(below) do not move it. Unchanged: the seed checkpoint at q0, and the
+unconditional checkpoints at a stop (stop file, signal, degraded, skip cap)
+and at the band's end.
+
+A flush that skips its checkpoint leaves whole q in the file past the
+sidecar's offset. Resume truncates them and re-sieves, as it always has for a
+later slab's flush. A crash now loses up to 30 s of sieving plus the wait for
+the next slab-0 flush, instead of ~3 s. `RUNBOOK.md` (the `.part` note and
+"Stopping and resuming") and a comment in `ckpt.h` updated.
+
+How often each job flushed, from records per q against the queue's ~131k
+cap (finding 137's timing outputs):
+
+| job | s between flushes |
+|---|---:|
+| C135 | 2.7 (905 q) |
+| C143 | 2.9 |
+| C148 | 6.4 |
+| C183 | 2.6 (68 q) |
+| NFS@Home I16 | 6.7 (47 q; 4 slabs a q, and only a flush at slab 0 checkpoints) |
+
+### The resume the gate refused
+
+`gate.sh` killed `new` 20 s into a c135 band of 20,000 q, before its first
+in-loop checkpoint. The sidecar was the band's seed (`rel_bytes 0`, `next_q`
+= q0), and the `.part` was 60,698,624 bytes, ending mid-line on a 4 KiB
+stdio boundary. The rerun exited 1: "1 of 16 sampled relations in ... do not
+reconstruct. Refusing to append to it."
+
+`check_relations_sample` reads `limit` 0 as the whole file. So on a seed
+checkpoint it sampled the torn final line that resume was about to truncate,
+along with everything else. Under BOINC management the refusal goes through
+`boinc_discard_bad_resume`; from the command line the band stays stopped
+until someone passes `--restart`. Before the floor, the state existed only
+between a flush's write and its checkpoint (milliseconds), and at I16 between
+a later slab's flush and the next slab-0 one. With the floor it is the first
+30 s of every band.
+
+The fix, in `bench_main.cu`: on a seed checkpoint, skip the sample, since
+nothing in the `.part` is kept, and say so. Past a checkpoint the sampler was
+already right: it stops at `rel_bytes`, and the 45 s case passed before the
+fix. The review below moved the fix into the sampler and changed the message
+to "the checkpoint records no relations; none of ... is kept".
+
+### Gates
+
+| gate | base `5e2a889f` vs `new` | fat `dab15da1` (installed) |
+|---|---|---|
+| abcheck, all four sets | 36 of 36 identical | 36 of 36 against base |
+| c135, 20,000 q | relations identical to base, 1,855,599 | identical to `new`'s |
+| checkpoint census, same band | base 23 sidecar writes: the seed + 22 in-loop, 2.77-2.90 s apart. `new` 2: the seed + one at 31.2 s | — |
+| kill -9, rerun the same command | at 5 and 20 s (seed only, torn tail) and 45 s (`rel_bytes` 121,388,257 of a 151,747,809-byte `.part`): all identical to the uninterrupted run (`4d53d6d4`) | at 10 s (seed only): identical |
+| `--check-relations` | 1,855,599 of 1,855,599 | same |
+| `make check` | passed (`886b1e59`, `126ca3ed`) | passed in the tree, binary unchanged |
+
+The census polls the sidecar's mtime every 0.25 s. Base's intervals
+include one of −0.82 s: WSL stepped the wall clock back. journald logged
+"Time jumped backwards" five times between 21:44 and 21:53. The mtimes
+are wall clock; the floor is not.
+
+### Timing
+
+`timing.sh` and `timing2.sh` (`work/isect/timing.sh`): RAW clock, rotated,
+relations identical to base r1 in every run, 0 failed. These bands are short:
+C135 3000 q is ~8.5 s, C143 ~10 s, C148 ~21 s. Base takes about three in-loop
+checkpoints in each, `new` none.
+
+| job | rounds | new / base, paired median | new faster | ms/q, base -> new | in-loop flush ms/q |
+|---|---:|---:|---:|---|---|
+| C135 | 12 | 1.0000 | 5 | 2.82 -> 2.81 | 0.147 -> 0.133 |
+| C143 | 12 | **0.9960** | 10 | 5.07 -> 5.03 | 0.252 -> 0.218 |
+| C148 | 12 | **0.9871** | 9 | 10.46 -> 10.33 | 0.206 -> 0.184 |
+| C183 | 12 | 0.9963 | 9 | 38.84 -> 38.69 | 4.16 -> 4.08 |
+| NFS@Home I16 | 12 | 0.9999 | 6 | 144.00 -> 143.67 | 6.43 -> 6.40 |
+
+C183 and I16 are the second pass (`126ca3ed`). The first pass's 6 rounds
+read 1.0048 and 1.0112 (2 of 6 each), with I16's rounds spread 4% against
+finding 137's 0.7%; `new` does strictly less work, so that pass is taken as
+noise. Their flush wall is mostly `k_cofac`, and they write few relations
+(6,847 and 4,341 a band), so each fsync has little to sync.
+
+The long band says more than the short ones. On the census's c135 20,000 q
+(~58 s, one pair, not rotated), wall went 2.88 -> 2.86 ms/q and in-loop flush
+0.21 -> 0.18 ms/q: ~0.6 s over 21 fewer checkpoints, ~29 ms each. The short
+bands' flush columns give 14-22 ms each. That puts the steady-state gain at
+c135-class jobs at 0.5-1% on this disk. Finding 137 estimated up to ~2% from
+the 62-66 ms gap after each flush; the checkpoint is less than half of that
+gap. The rest of the gap was not looked at here.
+
+### Finding 137's builds
+
+Finding 137's gate ran on `fast` `4d1666f6` (sm_120). The gate's closing
+`make check` then ran without `GPU_ARCH=120` and rebuilt `fast/` fat
+(`f968c644`, 17:39), and `timing.sh` timed that: its header reads
+`base 03bfefe7 new f968c644`. So finding 137's timing table compares an
+sm_120 base against a fat build of the change. Measured here, fat
+`f968c644` against `base` `5e2a889f` (the same source, sm_120), 12 rounds:
+
+| job | sm_120 / fat, paired median | range | sm_120 faster, tied, slower |
+|---|---:|---|---|
+| C135 | 1.0000 | 0.9894-1.0139 | 3, 7, 2 |
+| C143 | 1.0000 | 0.9829-1.0059 | 3, 4, 5 |
+| C148 | 1.0015 | 0.9828-1.0165 | 6, 0, 6 |
+
+(A first pass of 6 rounds read C135 1.0035, C143 1.0147 and C183 1.0005, 2-3
+of 6 each.) The fat binary runs the same sm_120 SASS, and no difference
+shows, so finding 137's −5.1/−4.5/−2.7% stand. This finding's gate passes
+`GPU_ARCH=120` to every `make check` in a work copy.
+
+### Review (2026-10-30)
+
+Kyle ran `/code-review xhigh` on the uncommitted diff (findings 137 and 138):
+12 findings. Each was checked against the code; one went to Kyle, eight were
+fixed, three were left.
+
+| # | finding | verdict |
+|---:|---|---|
+| 1 | The floor costs more under BOINC than a manual `kill -9` shows | Confirmed (below). Kyle's call: keep 30 s everywhere |
+| 2 | `--help` still said the `.part` is checkpointed after every cofactor flush | Fixed: "at most every 30 s ... up to ~30 s at c135, a minute or more where a q has several slabs", and a sentence on a BOINC suspend |
+| 3 | The torn-tail fix patched the caller; `check_relations_sample` still read `limit` 0 as the whole file | Fixed in the sampler: `limit` 0 checks nothing (`bench.h` comment updated) |
+| 4 | RUNBOOK's "typically 30 seconds to a minute" is no bound where a q has several slabs: a checkpoint also needs a flush that lands on slab 0 | Fixed: ~30 s at c135, ~a minute at I16 (a mean gap of ~57 s), more where flushes are rarer |
+| 5 | The seed checkpoint is written only under `--cofactor` | Left: predates this change; non-cofactor bands are not production |
+| 6 | A failed seed was not retried for 30 s; a band failure in that window deletes the `.part` | Fixed: until one checkpoint succeeds, every slab-0 flush tries again |
+| 7 | Finding 137's `cf_emit_sorted` capped `n` silently, so a longer factor list would write a wrong relation | Fixed: the `--cofac` emitter is now `cf_emit_side(o, r, side)`, which takes the record and sizes its buffer from the record's own arrays. No cap is left. Unreachable before (`cf_fill_side` caps at 68) |
+| 8 | The resume message said "band's seed" for any checkpoint with `rel_bytes` 0, and tested it twice | Fixed: "records no relations", one if/else |
+| 9 | `#ifndef PIPE_CKPT_MS` could never take effect: `-D` goes through `DEFS`, which marks a pricing build, and a pricing build refuses `--relations` | Fixed: a plain `#define`, with the reason in its comment; this finding's text corrected |
+| 10 | The non-cofactor host join still writes relations with `fprintf` | Left: a speed item on a path production does not use |
+| 11 | Stale comments from finding 137 (a comparator that is gone, `cf_emit_sorted` as the shared formatter) | Fixed in `cofac.cuh` and `td.cuh` |
+| 12 | `ckpt.h`'s fingerprint comment says dropping `--cofactor` swaps flush-anchored checkpoints for a timer | Left: still true. Both now wait on the timer, but the cofactor path checkpoints only where a slab-0 flush lands, the other at any q boundary |
+
+**BOINC.** In BOINC's source (master, read 2026-10-30), `client/app.cpp`
+`ACTIVE_TASK::preempt` handles a user or scheduler suspend with "GPU jobs:
+always remove from mem, since it's tying up GPU RAM", which sends the task a
+quit. In `api/boinc_api.cpp`, a quit with `direct_process_action` set
+(`boinc_options_defaults` in `api/boinc_api.h` sets it to 1, "true for regular
+apps, false for wrappers") and no critical section exits through
+`exit_from_timer_thread`. `boinc_support.cpp` takes the defaults and never
+reads `quit_request`. So under BOINC every suspend of this GPU task is a
+crash: the band restarts from its last checkpoint. At c135 a suspend now
+loses up to ~30 s plus the wait for a slab-0 flush, against ~3 s before; at
+I16 the mean gap between checkpoints goes from ~27 s to ~57 s. A host whose
+GPU sessions keep ending sooner than that never gets past its last
+checkpoint. Options put to Kyle: (A) under BOINC, keep a checkpoint at every
+slab-0 flush and pay its ~1%; (B) treat BOINC's quit as a clean stop, so a
+suspend loses nothing; (C) keep 30 s everywhere. Kyle: "Let's go with C".
+BOINC's own default checkpoint preference is 60 s. The cost is written down
+in `RUNBOOK.md` ("Under BOINC a suspend is a crash"), `bench --help` and the
+comment at `PIPE_CKPT_MS`.
+
+**Gates** (`work/ckpt30/run3.sh`, 11:14-12:03; it waited for Kyle's GPU-ECM
+stage 1 to exit and the card to stay empty for a minute, with the CUDA client
+off throughout). Kyle's msieve linear algebra (`-nc2 -nc3`) came onto the
+card at 11:17 and shared it with the gates to the end; they check identity
+only, so nothing here depends on that. `new2` is HEAD `29252cd` with both
+findings and the fixes, sm_120 `f7d536bb`; the fat build is `3d312d7d`
+(`29252cd8-dirty`), 6 SASS targets.
+
+| gate | base `5e2a889f` vs `new2` (`gate3.sh`) | fat `3d312d7d` (`idgate.sh`) |
+|---|---|---|
+| abcheck, all four sets | 36 of 36 identical | 36 of 36 against base |
+| `--cofac` emitter: base's candidate batches, cofactorised by both | C143 23,850 and C183 728 relations, identical | — |
+| c135, 20,000 q | identical to `new`'s, 1,855,599 | same |
+| kill -9 at 10 s (`rel_bytes` 0, `.part` 10,125,312 bytes), rerun | "records no relations; none of ... is kept"; identical | same |
+| kill -9 at 45 s (`rel_bytes` 50,586,805 of 60,699,829), rerun | "spot-checked 16 relations ... 16 rebuild both norms exactly PASS"; identical | — |
+| `--check-relations` | 1,855,599 of 1,855,599 | same |
+| `make check` | passed (`GPU_ARCH=120`) | passed in the tree after the install, binary unchanged |
+
+No timing: the fixes are off the hot path (the sampler and message run once
+at resume, the retry only while no checkpoint has succeeded, and the emitter
+change is on `--cofac`).
+
+Installed: `3d312d7d` as `bench/bench`, swapped by `mv` with the tree's
+objects, then `make all` (nothing to relink) and `make -q all` clean. The
+binary it replaced, `dab15da1`, is kept as `work/ckpt30/bench.installed.138`;
+the new one is also `work/ckpt30/bench.installed.138b`. Evidence:
+`work/ckpt30/` (`run3.sh`, `run3.txt`, `gate3.sh`, `gate3.txt`, `gate3/`,
+`idgate.fat2.txt`, `idgate.fat2/`, `build2.log`, `tree.relink2.log`,
+`tree.check2.txt`).
+
+### Next
+
+1. **The rest of the gap after a flush** (~35 ms of finding 137's 62-66 at
+   c135, not the checkpoint). Not yet traced.
+2. Finding 137's next 2-5 stand: the emit's remaining 53 ms a flush (a
+   writer thread), `k_cofac` running alone during a flush (an asynchronous
+   flush), `PIPE_ZERO` (built in `work/hold/src/`, not measured), and
+   finding 136's list.
+3. **Option B from the review:** handle BOINC's quit as a clean stop
+   (`direct_process_action` off, poll `quit_request`, drain and checkpoint),
+   so a BOINC suspend loses nothing. Needs a BOINC client to test; one to do
+   with Greg.
+
+## Finding 139 — a laptop RTX 5070 Ti at its 115 W cap against this desktop RTX 5070 on the same job, build and q: 16.35 against 13.94 ms/q, so the laptop runs at 85% of the desktop's speed (80-83% once the desktop's busy host is allowed for) on 38% less board energy per q. The desktop never reached its 250 W cap (217 W mean). Finding 94's undervolt, 30% less power for 5% less speed, does not carry over to a laptop's power cap
+
+**Date:** 2026-10-30. The laptop is Kyle's (WSL2, driver 13.5, runtime 13.3),
+sieving AS2982 (C152, index 1539) for real through `sievelocal.sh`, 12:03
+onward. Its `sieve.runlog` up to +1800 s is the data. The desktop band ran
+12:43-12:51 (`work/laptop/band.sh`) with the card free and the CUDA client
+off, but the host busy: msieve's square root (`-t 8`) and the CPU sieving
+client's 12 workers, load 21 on 16 logical CPUs. Both ran HEAD `29252cd8`,
+clean: the laptop its own build, the desktop `work/emit/base` `03bfefe7`
+(sm_120). Evidence: `work/laptop/` (`laptop.runlog`, `desktop.runlog`,
+`band.out`, `smi.csv`, `job.job`).
+
+The job: I14, rlim/alim 150M/200M, lpb 29/30, mfb 56/59, q from 10M, 72M
+relations wanted. The same settings as Kyle's C148 (`work/AS3373380-2684/`)
+except the limits, 80M/120M there.
+
+| AS2982, q 10,000,000-10,592,041 (36,685 q) | laptop 5070 Ti | desktop 5070 |
+|---|---:|---:|
+| SMs (`blocks` / 6) | 46 | 48 |
+| ms per q | **16.35** (its +600 s line) | **13.94** (band end; 13.56 at +300 s) |
+| relations per q | ~135 | 135.6 |
+| board power | 115.0 W in every busy sample: the cap | 217 W mean, 246 W max, 250 W cap; 2,894 MHz |
+| host load | 1.00 (bench's own spinning core, finding 105) | 21 |
+| board energy per q | **1.88 J** | **3.02 J** |
+
+- **Speed.** The laptop takes 1.17x the desktop's time per q, 85% of its
+  speed. The desktop's load of 21 is 1.3 busy threads per logical CPU, which
+  finding 96 prices at 3-6% at c183. Allowing for that (13.94 / 1.03-1.06
+  against 16.35), the laptop is at 80-83%. Its 46 SMs against 48 account for ~4% of the gap; the 115 W cap
+  for the rest.
+- **The forecast was optimistic.** I first gave the laptop 80-90% of the
+  desktop, then 85-90% from finding 94: the desktop's undervolt cut board
+  power 30% for 5% of speed. The undervolt kept the clock (~2,900 MHz at
+  950 mV against stock's 1,080 mV). A laptop's cap lowers the clock, and the
+  sieve is bound by L2 throughput, which runs at the core clock. The laptop's
+  log records no clock, so how far it drops is not measured.
+- **Yield is the same.** The desktop band wrote 135.63 relations a q. At the
+  same q count the laptop had written 4,938,741 with 39,890 candidates still
+  queued, about the 36,727 relations between the two.
+- **Energy.** Board energy per q is 38% lower on the laptop: 13.9 against
+  22.3 mJ a relation. Board only; neither machine's whole draw was measured.
+- **The desktop's card idled** at every flush on this build (utilization
+  samples of 0-35%, with 80-99% between): `29252cd8` predates finding 137's
+  emitter, and the busy host lengthens the flush. The laptop logged 99-100%
+  at five of its six 300 s samples. Both paid the same emitter.
+- **The job.** At its rate (8.0-8.4K relations/s a window, ms/q 16.32 ->
+  16.39 over the first 30 min), the laptop's 72M take ~2h28m. Kyle's
+  scheduler said 2h20m. On this build the desktop would take ~2h06m at its
+  band-end rate (2h28m x 13.94 / 16.35; 2h03m at its +300 s rate), and
+  ~2h00m only with the 3-6% host allowance as well.
+
+### Also: msieve's GPU linear algebra is power-bound on this card
+
+Before the band, msieve's `-nc2` held the desktop card at 249.6-250.5 W
+against the 250 W limit, at 2,715-2,737 MHz, with memory-controller use at
+42-43% (ten samples, 2 s apart). That is a power-capped workload, not a
+bandwidth-bound one, so a laptop's cap would slow msieve's LA too. One 20 s
+look, not a measurement of msieve.
+
+### Next
+
+1. The laptop's SM clock under the cap (`nvidia-smi --query-gpu=clocks.sm`
+   beside a run) would split the gap between clock and power.
+2. NFS@Home volunteers include laptops. This is one card on one job: the
+   ratio is for the jobs where L2 throughput sets the pace, as it does here.
+
+## Finding 140 — probes of the open items. Row-class capacity holds on the NFS@Home I16 job and SNFS301: side 1's fullest region is 88-90% of its class's capacity everywhere, side 0's at most 85% (SNFS301's lowest q). Side 1's survivors leave 60-86% of side 0's 64-position groups empty on the GNFS jobs, and side 0's per-position norm is 32-41% of its apply launch, so a gate on it is worth building. At c135 the gap after a flush is gone (it was the checkpoint): what is left is a 49 ms emit with the card idle and cofactor rounds that run on one SM
+
+**Date:** 2026-10-30, 13:05-13:40. Card free and the CUDA client off
+throughout. The capacity census and survivor census ran while the CPU
+sieving client drained (they count, they do not time); the traces and ncu
+ran after it stopped, with one CPU ECM P+1 process (load ~2.2). Source: HEAD
+`3b22151` (findings 137-138 committed) in three measurement copies, none of
+which touches `bench/`: `work/hw/` (bucket-region and survivor counters after
+every fill, `BKHW`), `work/flush/` (every watchdog phase as an NVTX range, and
+marks inside `cofq_flush`), `work/norm0/` (`NORM0CONST=1` gives side 0's
+apply `NORM_CONST`). Evidence: those directories (`hw.sh`, `hw.txt`,
+`census.sh`, `census.txt`, `trace.sh`, `trace.txt`, `flushgap.py`, `ncu.sh`,
+`ncuparse.py`, the CSVs and traces).
+
+### 1. Row-class capacity on the large jobs (STATUS row 32)
+
+Every fill's per-region record count (cursors, overflowed records included)
+against the region's own capacity, `bklay_base`. Fullest region by row class
+(f = sixths of a row `--sieve-skip 2` keeps), percent of that class's
+capacity:
+
+| job, q | fills a side | side 1: f = 6 / 4 / 3 / 2 | side 0: f = 6 / 4 / 3 / 2 | side 0's fullest rows |
+|---|---:|---|---|---|
+| NFS@Home I16, 297M, 200 q | 800 | 89.75 / 89.30 / 89.17 / 89.22 | 21.5 / 14.3 / 11.4 / 8.2 | 285-5320 |
+| SNFS301, 60M, 100 q | 400 | 89.47 / 88.86 / 89.58 / 88.34 | **85.3** / 81.0 / 74.9 / 63.3 | 2-11 |
+| SNFS301, 200M, 200 q | 800 | 89.44 / 89.15 / 89.38 / 88.48 | 80.7 / 77.3 / 66.9 / 61.0 | 2-11 |
+| SNFS301, 450M, 100 q | 400 | 89.46 / 89.22 / 89.09 / 87.94 | 77.2 / 70.2 / 57.7 / 47.0 | 3-10 |
+| C194, 60 q | 240 | 89.31 / 89.28 / 88.79 / 87.92 | 34.0 / 24.9 / 19.3 / 14.7 | |
+| 2,1147+, 60 q | 240 | 89.35 / 89.89 / 89.10 / 88.51 | **86.2** / 83.8 / 79.7 / 72.2 | 4-49 |
+| c183, 150 q | 150 | 89.04 / 89.24 / 89.03 / 88.72 | 33.9 / 22.7 / 16.7 / 11.4 | |
+
+- **No class is undersized.** In 3,030 fills a side, no region overflowed,
+  no index overflowed, and no region on either side passed 90% of its
+  capacity. Side 1's means are 81-85% in every class on every job, its
+  maxima 88-90%: finding 132's 1.15x margin holds the same way at I16 and on
+  the SNFS.
+- **Side 0 is closest on SNFS301 at its lowest q,** 85.3% in row 11 at
+  q = 60M (36 regions over 80%), falling to 77% at 450M. Its fullest regions
+  sit in the first dozen rows, where side 1 survives densely and the fill
+  gate opens. The job runs q = 60-450M, so ~15% is its least headroom.
+  2,1147+ is as close (86.2%), as finding 132 found.
+
+### 2. Side 1's survivors where side 0 is sieved (item 10's census)
+
+At each side-0 fill, side 1's survivor bitmap (the fill gate's input),
+counted in 64-position groups: one warp step of both the 16-bit threshold
+scan (positions k and k + 32 in lane k) and the norm init (positions 2k and
+2k + 1). Groups are aligned to 64 in every region.
+
+| job | side-1 survivors / position | groups holding one | lanes active in those, of 32 | two-sided survivors / q |
+|---|---:|---:|---:|---:|
+| c135 | 0.28% | **15.8%** | 1.15 | 6,144 |
+| C143 | 0.24% | **13.6%** | 1.13 | 10,728 |
+| C148 | 0.42% | **22.4%** | 1.20 | 41,527 |
+| c183 | 0.88% | 39.6% | 1.42 | 80,993 |
+| C194 | 0.63% | 31.2% | 1.29 | 236,997 |
+| AS276 (I16) | 0.61% | 30.1% | 1.29 | 122,824 |
+| NFS@Home I16 | 0.42% | **22.8%** | 1.19 | 110,475 |
+| SNFS301 | 1.94% | 64.0% | 1.91 | 106,680 |
+| 2,1147+ | 5.27% | 90.2% | 3.57 | 88,216 |
+
+In a group that holds a survivor, 70-88% hold exactly one on the GNFS jobs
+(50% on SNFS301, 20% on 2,1147+).
+
+**What side 0's norm costs** (`ncu --clock-control none`, 24 `k_apply`
+launches a run after 8 skipped, alternating side 1 then side 0 as the
+pipeline issues them; medians):
+
+| job | side 0, real norm | side 0, flat norm | side 0's norm | side 1 (unchanged, the noise) |
+|---|---:|---:|---:|---:|
+| c135 | 0.442 ms | 0.299 | **−32.3%** | +0.1% |
+| C148 | 1.390 | 0.814 | **−41.4%** | −0.1% |
+| c183 | 5.908 | 3.638 | **−38.4%** | −3.3% |
+| C194 | 6.586 | 4.295 | **−34.8%** | +2.4% |
+| NFS@Home I16 | 7.164 | 4.310 | **−39.8%** | −5.7% |
+| SNFS301 | 7.084 | 4.326 | **−38.9%** | −0.3% |
+
+Side 0's apply is light everywhere else: the fill gate keeps its buckets
+small, so the norm, computed at every position, is a third of the launch.
+(The comment in `k_apply` that prices the norm at 1.76 ms of a 27 ms apply
+dates from before the gate.)
+
+**A gate on it.** Side 0's survivors count only where side 1 survived, at the
+intersection. A warp whose 64 positions hold no side-1 survivor can skip its
+norm and start its cells at 0, as the both-even positions already do: a
+warp-uniform branch on one 64-bit read of side 1's bitmap, which is complete
+before side 0's fill. Kernel time it would remove per q, if the groups the
+census counts as empty cost nothing (the flat-norm arm is the limit where
+every group is skipped):
+
+| job | side-0 slabs a q | norm a slab | groups skipped | kernel ms saved a q | against wall (finding 138) |
+|---|---:|---:|---:|---:|---:|
+| c135 | 1 | 0.143 ms | 84% | 0.12 | 4.2% of 2.81 ms/q |
+| C148 | 1 | 0.576 | 78% | 0.45 | 4.4% of 10.33 |
+| c183 | 1 | 2.270 | 60% | 1.37 | 3.5% of 38.69 |
+| C194 | 4 | 2.291 | 69% | 6.3 | |
+| NFS@Home I16 | 4 | 2.854 | 77% | 8.8 | 6.1% of 143.67 |
+| SNFS301 | 4 | 2.758 | 36% | 4.0 | |
+
+Upper bounds: the pipeline overlaps kernels (1.38x summed kernel time over
+busy time at c135, finding 133), so the wall moves less than the kernel time.
+It is not finding 104's lever. Those designs deferred the norm until after
+the scan and paid for it with extra passes and barrier stall that grew with
+job size (C194 +3%, AS276 +16%). A gate adds no pass. The flat-norm arm, the
+gate's limit, showed no such loss: C194 −34.8%, the I16 jobs −39 to −40%.
+Relations should not change; the build's identity gates decide that.
+
+### 3. The c135 flush on this build
+
+Two nsys traces of c135, q in [7000000, 7020000) with `--relations`:
+CUDA + NVTX, and CUDA + NVTX + OS runtime. Both runs give 118,655 relations,
+identical. The band (1,290 q, ~4 s) has one in-loop flush. Per trace:
+
+| the in-loop flush | NVTX | NVTX + osrt |
+|---|---:|---:|
+| flush, host side | 150.6 ms | 149.3 |
+| its kernels, card busy | 97.8 | 98.1 |
+| card idle after them | **51.4** | **50.4** |
+| of which: readback | 2.1 | 1.6 |
+| format + write | **49.1** | **48.7** |
+| from `cofq_flush`'s return to the next kernel (`k_cof_enqueue`) | 0.05 | 0.1 |
+
+- **Finding 137's "rest of the gap" is gone.** Its 62-66 ms after the
+  return were the checkpoint: with finding 138 this flush skipped its
+  checkpoint, and the card resumed 0.05-0.1 ms after the return. The ~35 ms
+  finding 138 left unexplained was write and sync latency inside it.
+- **The emit is 49 ms with the card idle,** ~83k relations at 0.59 µs each.
+  No system call in it took over 0.5 ms (the osrt trace's 100 ms `poll`s
+  are runtime threads), so it is formatting, not the disk. At a flush every
+  ~2.6 s that is ~1.9% of c135's wall; ~1% at C148 (170 relations a q);
+  nothing at I16.
+
+**The flush's kernels** (`ncu`, the first two flushes of a c135 band of 2,000
+q, 40 `k_cofac` launches; each round is one full launch and one ~2 µs
+launch for the chunk's remainder):
+
+| round | side 0 | SM cycles active | side 1 | SM cycles active |
+|---|---:|---:|---:|---:|
+| 1 | 21.3-21.8 ms | 89-90% | 32.8-33.8 ms | 93-94% |
+| 2 | 5.0-5.4 | 19-20% | 8.1-8.3 | 78-79% |
+| 3 | 4.3-4.6 | **2.1%** | 7.3 | 20% |
+| 4 | 2.3-2.7 | **2.1%** | 4.9-5.2 | **2.1%** |
+| 5 | | | 2.8-3.0 | **2.1%** |
+
+- **Round 1 fills the card**: every SM active, 27% of warps, because 128
+  registers a thread allow two 256-thread blocks an SM. Nothing else could
+  run beside it.
+- **The later rounds are tails.** The records still open after round 1 are
+  few, and in four of a flush's nine launches they all sit on one SM (2.1% =
+  1 of 48) for 2.3-5 ms. Over a flush, ~27 ms of `k_cofac` runs with the card
+  at most 20% busy, ~30 ms of idle SM time: ~1.2% of c135's wall. This is
+  what an asynchronous flush would fill (finding 137's next 3), and it is
+  measured now.
+
+### Next
+
+1. **Gate side 0's norm by side 1's survivors, per warp** (section 2). It is
+   a branch in `k_apply`'s init loop, and side 1's bitmap passed to side 0's
+   apply (fill already takes it). Gates: abcheck and relations byte-identical,
+   then timing on c135, C148, c183, I16, C194 and SNFS301. Bound: 3.5-6% of
+   wall by kernel time.
+2. **A writer thread for the emit**: ~1.9% at c135, ~1% at C148 (finding
+   137's next 2). A checkpoint waits for it to go idle.
+3. **The cofactor tail**: rounds 2+ leave the card ≤20% busy for ~27 ms a
+   flush (~1.2% at c135). Either an asynchronous flush, or records still
+   open after a round carried into the next flush's first round.
+4. Unchanged: `PIPE_ZERO` (`work/hold/src/`), TD's survivor-count round trip,
+   and no tiny-prime skip without an interleaved comparison.
+
+## Finding 141 — side 0's norm gated by side 1's survivors (`--norm-gate`, finding 140's next 1): relations byte-identical, wall −2.4 to −3.2% on every GNFS job (c135 to I16) and −1.4% on SNFS301, apply −5.7 to −6.8% (−3.2%). The gate has to be a template parameter: a runtime test of the pointer cost both sides' apply 2.5-4.0% with the gate off, which ate half the win. Gathering the bitmap loads ahead, to hide their latency, was slower than one load per word
+
+**Date:** 2026-10-30, 21:25-23:20. Card free, both NFS@Home clients off,
+one CPU ECM P+1 process (load 1.6-2.7). Source: HEAD `3b22151` plus this
+change, built sm_120 in `work/ngate/new/`; base is HEAD's own sm_120 build
+(`work/ckpt30/new2`, `f7d536bb`). Evidence: `work/ngate/` (`gate.sh`,
+`gate.txt`, `gate2.txt`, `gate.fix.txt`, `gate.fat.txt`, `timing.sh`, `timing/`, `timing2/`,
+`timing.txt`, `timing2.txt`, the build logs and SASS dumps).
+
+### The change
+
+`--norm-gate`, on by default wherever `--fill-gate` is (so everywhere the
+pipeline runs the sides serially), refused without it. Side 0's `k_apply`
+takes side 1's unfolded survivor bitmap (one bit a position, the fill gate's
+input before `k_gate_fold`), and in its init loop a cell whose bit is clear
+gets no norm and starts at 0, as a both-even cell does. Such a cell can
+never be a two-sided survivor, and `k_intersect_compact` ANDs the two
+bitmaps, so nothing downstream sees it; side 0's own survivor count, already
+"[gated by side 1]" in `--verbose-q`, shrinks. Side 1's apply has finished
+by then in stream order whenever the fill gate is on (one legacy stream, or
+`st_sv` under `--q-pipeline`, with `--fill-ahead` included), which is what
+the fill gate already relies on.
+
+The branch is per lane, not per warp: a warp runs the norm when any lane's
+cell has a bit and branches over it when none does. In SASS the both-even
+test and the gate bit form one predicate that jumps the whole norm block.
+
+### Three builds
+
+| build | gate | bitmap load | `k_apply` registers |
+|---|---|---|---|
+| simple (`d0e71794`) | runtime test of `ngate` | one word per word, used two instructions later | 40, no spill |
+| gathered (`9bdcf4c4`) | runtime test | the next 16 words' bits in one batch of 16 loads | 40, no spill |
+| **NGATE (`cf53e396`)** | template parameter, side 0's instance only | one word per word | 40, no spill |
+
+The gathered build came from reading the simple one's SASS: a warp whose
+norm is skipped does almost nothing per iteration but wait out its load, so
+batching the loads looked free. The NGATE build came from the first timing.
+Its four new instances (`SLABBED` x `SSTAIL`, `NGATE = true`) bring `k_apply`
+to 15 instances; the ungated ones are instruction for instruction HEAD's
+(3,992, 4,016 and 4,096 instructions, 0 differ with immediates masked), so
+side 1, `--no-norm-gate` and the standalone harness run the old kernel.
+
+### Identity
+
+On both the gathered and the NGATE build, against base:
+
+| gate | result |
+|---|---|
+| `abcheck.sh`, all four sets | 36 of 36 identical, no overflow warnings |
+| `abcheck.sh`, `NEWARGS=--no-norm-gate`, pipeline sets | 18 of 18 identical |
+| c135, 20,000 q | 1,855,599 relations, byte-identical to finding 138's reference |
+| `--check-relations` on it | 1,855,599 of 1,855,599 rebuild both norms |
+| SNFS301 (special-q on side 0, I16), 10 q | 669 relations, identical |
+| refusals: `--no-fill-gate`, `--fill-concurrent`, no `--pipeline`; banner on, silent under `--no-norm-gate` | all as specified |
+
+Every timing run below also had to match base r1's relations for its job:
+all 336 did. (`gate.sh`'s first no-pipeline check passed `--logI 13` with
+the default `--region 14`, so the region refusal fired first; that was the
+script, fixed and rerun, `gate.fix.txt`.)
+
+### Timing 1: simple and gathered, gate on and off
+
+`timing.sh`, four arms rotated each round, 8 rounds, the job sizes as
+listed in it. Rounds 6 and 7 ran ~12% slow on every arm (host contention),
+so these are medians of per-round ratios against base's run in the same
+round:
+
+| job | off (gathered, `--no-norm-gate`): wall / apply | gathered: wall / apply | simple: wall / apply |
+|---|---|---|---|
+| c135 | +1.7% / +2.5% | −1.7% / −4.3% | −0.5% / −4.9% |
+| C148 | +1.5% / +4.0% | −2.0% / −4.7% | −2.4% / −4.8% |
+| c183 | +1.6% / +3.7% | −1.4% / −3.5% | −1.6% / −3.9% |
+| C194 | +1.5% / +3.8% | −1.5% / −3.2% | −1.7% / −3.9% |
+| NFS@Home I16 | +1.6% / +3.2% | −2.2% / −4.9% | −2.4% / −5.6% |
+| SNFS301 | +1.3% / +3.6% | −0.2% / −0.5% | −0.6% / −0.9% |
+
+- **The runtime test costs 2.5-4.0% of apply with the gate off,** on both
+  sides, since side 1 runs the same instance with a NULL pointer. Not root-
+  caused; it is the reconvergence lesson of `SSTAIL` (`td.cuh`: two loops in
+  one kernel cost apply +24% at I16) at a smaller scale, and a template
+  parameter removes it rather than explaining it.
+- **Gathering was slower,** apply 0.4-0.7% of base behind the simple load
+  on five jobs of six (C148 a tie). Not profiled; presumably three blocks of
+  16 warps an SM already hide one load an iteration, and the batch only adds
+  its 16 predicated loads and the refill bookkeeping.
+
+### Timing 2: the NGATE build
+
+`ARMS="base off on" timing.sh`, 8 rounds. Base wall and gate-on wall are
+means in ms/q; the percentages are medians of per-round pairs against base.
+Rounds 7-8 had slow runs again, single arms this time: I16 gate on r7,
+SNFS301 gate on r7, C194 base and off r7, C148 and c135 base r8, c183 off
+r8, all three I16 arms r8. Each is slow in fill as well (I16 gate on: fill
+54.79 and 55.14 ms against 53.39-53.55 in r1-6), which the gate does not
+touch, so it is the host, not the gate. The medians shrug them off and the
+means do not: I16's means give −2.6% and C148's −3.0% against the medians'
+−3.2% and −2.4%. Rounds 1-6 alone give the same wall medians within 0.1%,
+and apply within 0.3% except c135 (−5.4%):
+
+| job | base wall | gate on wall | wall | apply | off: wall / apply |
+|---|---:|---:|---:|---:|---|
+| c135 | 2.819 | 2.741 | **−2.5%** | −6.1% | 0.0% / −0.3% |
+| C148 | 10.400 | 10.089 | **−2.4%** | −6.8% | +0.1% / +0.1% |
+| c183 | 38.001 | 37.104 | **−2.5%** | −5.9% | +0.1% / −0.1% |
+| C194 | 153.27 | 148.85 | **−2.7%** | −5.7% | −0.1% / +0.3% |
+| NFS@Home I16 | 143.05 | 139.32 | **−3.2%** | −5.7% | 0.0% / −0.1% |
+| SNFS301 | 156.25 | 154.35 | **−1.4%** | −3.2% | +0.2% / +0.5% |
+
+- `--no-norm-gate` is now base within noise on every job, wall and apply.
+- Against finding 140's kernel-time bound (c135 4.2%, C148 4.4%, c183 3.5%,
+  I16 6.1%) the wall gain is 52-71% of it, as overlap predicted.
+- SNFS301 gains least because its side 1 survives densely: 64% of side 0's
+  groups hold a survivor (finding 140), against 16-40% on the GNFS jobs.
+  2,1147+ (90%) was not timed and would gain little.
+
+### Install and next
+
+1. **Installed 23:40, Kyle's call**: `work/ngate/fat/bench/bench`
+   (`6c7c2a84`), the fat build of exactly the tree's source (six SASS targets
+   plus compute_80 PTX, 2 min 19 s to build), after `gate.sh` on it passed
+   every gate above (`gate.fat.txt`). `work/ngate/install.sh` did it the way
+   finding 138's was, with the CUDA client off: objects copied, the binary
+   swapped by `mv`, `make -q all` clean in the tree before and after
+   `make check` (all gates passed). Copy: `work/ngate/bench.installed.141`;
+   the previous `3d312d7d` is `work/ckpt30/bench.installed.138b`.
+2. Finding 140's next 2-4 stand: the emit's writer thread (~1.9% at c135),
+   the cofactor tail (~1.2% at c135), and the rest unchanged.
+
+### The review's follow-ups (2026-10-31)
+
+An xhigh code review found no defect in the gate: it re-derived the identity
+(a gated cell starts at 0, as at the norm's ceiling, and side 1's clear bit
+drops it at the intersect), the stream order on all three paths, and 0 stack
+and local memory for all 90 `k_apply` entries of the fat build. It found doc
+errors, fixed in place: Timing 2's "no slow rounds" (above), the runtime
+test's 2.4% (a mean; the medians give 2.5%), finding 139's ~2h00m and 81-83%,
+and STATUS rows 29 and 32. The code and test items, all done:
+
+- **`pipe_apply_kern<SLABBED>(ngate, tail)`** (`pipeline.cuh`) is the one
+  place a pipeline `k_apply` instance is picked. The launch, the
+  shared-memory opt-in (now all four instances, unconditionally) and the
+  occupancy banner all read it, so they cannot drift apart.
+- **The occupancy banner covers every instance a run can launch,** both
+  SSTAIL ones and the NGATE pair under `--norm-gate`, and prints the fewest
+  blocks per SM, adding "another runs N" when they differ. Before, it
+  queried only the ungated one-step instance, so a third block lost by side
+  0's instance alone would have been silent (finding 128's failure).
+- **`--help`** lists `--norm-gate` after `--fill-gate-shift`, not inside
+  `--resieve-scan`'s sub-options, and says it is refused without the gate.
+- **`bench_kernels.cu` comments:** 15 instantiations, not nine (30-40
+  registers, no stack or local memory, on all six targets); the 1.76 of 27 ms
+  norm figure is marked stale against finding 140's 32-41%.
+- **`fillcheck.sh`** gains `gate3-nonorm` (the fill gate alone; every other
+  gated arm now runs the norm gate too) and names `--norm-gate`.
+- **`cofcheck.sh`** (`make check`) pins `--no-norm-gate` to the default's 37
+  relations byte for byte, unslabbed and on odd slab starts, checking each
+  banner says which ran, and refuses `--norm-gate` with `--no-fill-gate` and
+  with `--fill-concurrent`, checking the message.
+
+Build `work/ngate2/fat/bench/bench` (`aff3bc31`, `3b221517-dirty`), the fat
+build of exactly the tree's source. Its device SASS matches the installed
+`6c7c2a84`'s in all 642 arch x function bodies (`work/ngate2/sass/`; only
+the order of the four pipeline instances in the cubin moved), so the change
+is host code. `work/ngate2/gate.sh` passed every check: finding 141's gate on
+it (refusals, abcheck 36/36 and 18/18, c135 20,000 q identical to the
+reference with `--check-relations` 1,855,599/1,855,599, SNFS301 669
+identical); the apply banner line the installed binary's, gate on and off, at
+c135 and SNFS301 (3 blocks); `make check` all gates passed, the four new
+cases among them; `fillcheck.sh` 65 of 65 arms byte-identical. Not timed: the
+kernels are the installed ones. **Installed 13:07, Kyle's call**, by
+`work/ngate2/install.sh`, the way `work/ngate/install.sh` did it, with the
+CUDA client off: `make -q all` clean in the tree before and after `make
+check` (all gates passed, the four new cases among them; run beside Kyle's
+GPU ECM, which an identity gate does not mind). Copy:
+`work/ngate2/bench.installed.141b`; `6c7c2a84` is
+`work/ngate/bench.installed.141`.
+
+## Finding 142 — the cofactor flush's relations formatted and written on a writer thread (finding 140's next 2): relations byte-identical, wall c135 −1.8%, C143 −1.5%, C148 −0.9% (8 of 8 rounds each), I16 flat. c135's card-idle gap after a flush goes from 42.0 ms to 1.8 ms, the readback
+
+**Date:** 2026-10-31, 17:29-17:59. Card free, both NFS@Home clients off,
+one CPU ECM P+1 process (load 2-4). Source: HEAD `8d0c1a7` plus this change
+(`cofac.cuh`, `pipeline.cuh`), built sm_120 in `work/emitw/new/`
+(`bed719e8`); base is HEAD's own source (`git archive`), sm_120
+(`work/emitw/base/`, `2dc0490d`). Their device SASS is identical in all 107
+functions (`work/emitw/sass.*.txt`), so the change is host code.
+
+### The change
+
+`cofq_flush` reads a batch's relations back and hands them to a writer
+thread (`std::thread`; Linux, the BOINC link's static libstdc++ and MSVC
+all have it), which formats and writes them while the band loop goes back
+to the card. One batch is in flight, in the queue's pinned host arrays, and
+whatever touches those arrays or the relation file waits for the writer
+first:
+
+- the next flush, before its readback overwrites the arrays;
+- every checkpoint (`pipe_try_checkpoint`), before its fflush, fsync and
+  tell, so the offset it records covers every relation its count does;
+- both `pipe_finalize_outputs` calls (`cofq_writer_stop`), so the file is
+  never closed under the writer, error exits included; and `cofq_free`.
+
+The lines go out in queue order, the inline writer's bytes exactly. A thread
+that cannot be started leaves the flush writing inline, with one warning.
+The band report's "readback + emit of relations" line becomes three: the
+readback, the emit on the writer thread, and the band's waits for it.
+
+### Gates (`work/emitw/gate.sh`, all passed)
+
+- abcheck base new: 36 of 36 identical.
+- c135 20,000 q byte-identical to finding 138's reference (1,855,599
+  relations), and `--check-relations` 1,855,599 of 1,855,599.
+- Crash and resume: kill -9 at 20 s (only the seed checkpoint) and at 45 s
+  (past an in-loop one), rerun to completion: both byte-identical to the
+  reference.
+- Clean stops with the writer up, at 30 s, by SIGINT, SIGTERM and the stop
+  file: each exits 0 with a sidecar covering the whole `.part` (106.9-109.7
+  MB), so the drain waited out the writer, and each resumes to the
+  reference byte for byte.
+- SNFS301 10 q, base against new: 669 relations, identical.
+- `make check` in `new/`: all gates passed.
+
+### Timing (`work/emitw/timing.sh`, 8 rounds, rotated)
+
+| job | base wall | new wall | wall (median of pairs) | rounds faster |
+|---|---:|---:|---:|---:|
+| c135 | 2.758 | 2.704 | **−1.8%** | 8 of 8 |
+| C143 | 4.887 | 4.807 | **−1.5%** | 8 of 8 |
+| C148 | 10.067 | 9.979 | **−0.9%** | 8 of 8 |
+| NFS@Home I16 | 139.54 | 139.58 | +0.05% | flat |
+
+Walls are means in ms/q. All 64 runs matched base r1's relations.
+
+**Corrected 2026-10-31 (the review of the change, `/code-review xhigh`):
+these walls leave out the last batch's emit.** `cofq_writer_stop` waits it
+out after `cofac_tail` is taken, so 'wall clock per q, COMPLETE' omits it,
+where base paid it inside the final flush. With each new run's 'waits for the
+writer' added back (an upper bound: these runs are under 30 s, so the waits
+are almost all that band-end wait), the medians of pairs are **c135 −1.63%,
+C143 −1.31%, C148 −0.82%**, still 8 of 8 rounds each, and I16 +0.05%. The
+waits were 0.005, 0.014 and 0.009 ms/q (0.20%, 0.29% and 0.09% of new's
+wall). The same omission makes `testsieve.sh`'s short samples, which never
+reach an in-loop flush, drop their whole emit from COMPLETE. Finding 144's
+timing is not affected: both of its arms have the writer.
+
+- **c135 gets ~85% of finding 140's 1.9% bound** (corrected above; ~95% as first read), and C148 ~80% of its ~1%.
+- **The trace** (nsys, c135 q in [7000000, 7020000), one in-loop flush):
+  base idles the card 42.0 ms after the flush, new 1.8 ms (the readback's
+  copies). Gaps over 1 ms: 46.4 ms of a 3,092 ms window, against 1.8 ms of
+  3,043.
+- **The writer takes longer than the inline emit did** (c135 0.064 ms/q
+  over 20,000 q, against finding 137's 0.053), beside the band's spinning
+  host thread. It is off the critical path and done long before the next
+  flush.
+- **The waits are the band's end and checkpoints.** The last batch must be
+  in the file before it closes, which base paid inline too. A checkpoint
+  that follows its flush waits out that batch: ~50 ms at c135, at most once
+  per 30 s (≤0.17%). A checkpoint deferred until the writer goes idle would
+  save that (the file holds nothing past the batch until the next one). Not
+  done.
+
+### Next
+
+1. Install: **done 2026-10-31 21:49**, Kyle's call (see "The install"
+   below).
+2. The cofactor tail (finding 140's next 3, ~1.2% at c135). Facts from the
+   code: `cf_run_rounds` issues every round with no host sync (the live count
+   stays on the device), each round launches the full grid, and the live
+   records are packed from the first block, so a late round's few hundred
+   records run on one SM. The host blocks at the flush's end for all ~100 ms
+   of its kernels. Three ways at it:
+   - **(a) Spread a round's live records over the SMs**, a permuted record
+     index in `k_cofac`. Byte-identical by construction (records are
+     independent). It gains only if one SM's 8 warps are issue-bound rather
+     than each record's ECM chain latency-bound, which is the likelier case.
+     One `ncu` of the tail rounds would tell.
+   - **(b) An asynchronous flush**: the flush's kernels on their own
+     non-blocking stream, completed when its event has fired (polled at each
+     q top), with a second queue's input arrays (~86 MB at 131,072 records,
+     scratch shared) so the band enqueues while the last batch flushes, and
+     a fits-check falling back to today's flush, as `--q-pipeline` does.
+     Checkpoints move to the completion, with the q boundary and counts
+     captured at issue. Same batches in the same order, so byte-identical.
+     Bound: the tail's ~1.2% at c135, plus whatever of round 1 fills
+     sieving's own gaps.
+   - **(c) A tail record's curves in parallel**: no. `mz_split` restarts its
+     factor stack from the cofactor on every call and sigma is `c0*1000 +
+     cv + 6`, so splitting curves changes results unless done as speculate
+     and commit, a large change to the ECM kernel.
+
+### The install (2026-10-31)
+
+- **Build:** `work/emitw/build.sh`, every tracked file of the tree copied
+  into `work/emitw/fat/` and built at the default (fat) `GPU_ARCH`:
+  `73901347`, stamped `8d0c1a71-dirty`. Its device SASS matches the
+  installed `aff3bc31`'s in all 642 arch x function bodies, so only the
+  host side changed.
+- **A first build left `make -q all` stale:** `bench_main.o` was stamped
+  1 s before its own source was unpacked, and the build stamps after it.
+  The likely cause is a backward step of WSL2's clock; nothing in `dmesg`
+  confirms it. A second `make all` rebuilt that object and relinked, and
+  `make -q all` was clean.
+- **Gates (`work/emitw/fatgate.sh`, the installed binary against the fat
+  build), run once msieve's linear algebra left the card:** abcheck 36
+  of 36; c135 20,000 q byte-identical to finding 138's reference and
+  `--check-relations` 1,855,599 of 1,855,599; kill -9 resumes at 20 and
+  45 s and SIGINT/SIGTERM/stop-file stops all resumed to the reference;
+  SNFS301 669 identical. `make check` failed at first because the copy
+  held only tracked files and cofcheck reads the untracked
+  `oracle/c183.fb1`. With `oracle/` linked to the tree's, as earlier
+  build copies had it (now in `build.sh`), it passed: 120 PASS lines,
+  and `make -q all` clean.
+- **Installed 21:49** by `work/emitw/install.sh`: the fat objects copied
+  into `bench/` and the binary swapped. `make all` in the tree left it in
+  place, and `make check` in the tree passed. A copy is at
+  `work/emitw/bench.installed.142`; `aff3bc31` stays at
+  `work/ngate2/bench.installed.141b`.
+
+### The review's fixes (2026-10-31, `/code-review xhigh`, installed 23:32)
+
+The review found nothing that breaks correctness. Seven of its eight items
+are fixed. Device SASS is unchanged, so all seven are host side.
+
+1. **The final flush waits for the writer inside its timer**
+   (`pipeline.cuh`). The band-end wait had been in `cofq_writer_stop`,
+   after `cofac_tail` was taken, so COMPLETE left out the last batch's
+   emit. Base paid that emit inside the final flush. The corrected
+   timing is in the section above. A band shorter than one flush emits
+   everything there (`testsieve.sh`'s samples), so their COMPLETE had
+   dropped the whole emit.
+2. **'= device time per q' is the band thread's cost again**: rational +
+   algebraic + readback + the waits for the writer. That is what it summed
+   with the emit inline, and `lpbsweep/*.sh` read it. The writer's own emit
+   is printed after the sum, not indented under the readback.
+3. **The writer and watchdog threads start with every signal blocked**
+   (`pthread_sigmask` around their creation, POSIX only). BOINC's runtime
+   suspends and quits from its SIGALRM handler, which must run on the worker
+   thread. A process-directed signal goes to any thread that does not block
+   it. The watchdog thread had the same exposure before the writer existed.
+   Its backtrace request is thread-directed at the stalled thread, so it is
+   unaffected.
+4. **The wait is its own watchdog phase** (`cofq.writer_wait`, with the
+   caller's phase put back after it; `wd_phase_now` is new). A write hung on
+   the disk now reports as that phase, not as the caller's.
+5. **`pipe_finalize_outputs` stops the writer itself**, before it closes the
+   relation file, instead of each of its two callers doing it by hand.
+6. **A post to a writer that is not idle fails the flush** (-2). The
+   readback has already overwritten the batch the writer is still writing,
+   so the band must not be committed. The code avoids `abort()` (a core of
+   a 12 GB address space).
+7. **A writer that could not be started is remembered** (`w_failed`), so
+   the band writes inline from then on without retrying the thread at every
+   flush.
+
+Not done: item 8, the checkpoint that follows a flush and waits out its
+batch. It was already noted above (≤0.17%).
+
+**Build and gates** (`work/emitw2/`): fat build `d7defb03`, device SASS
+identical to the installed `73901347` in all 642 bodies.
+`work/emitw/gate.sh`, installed against new, all passed: abcheck 36/36,
+c135 20,000 q against finding 138's reference with `--check-relations`
+1,855,599/1,855,599, kill -9 resumes at 20 and 45 s, SIGINT/SIGTERM/
+stop-file stops and resumes, SNFS301 669 identical, `make check`. Three
+checks were added for the fixes:
+- The printed sum equals its parts (0.04 + 0.06 + 0.002 + 0.002 against
+  0.11, at the print's rounding).
+- A 200-q c135 band, with no in-loop flush, waits out its one batch (waits
+  0.055 against the emit's 0.054 ms/q).
+- At 12 s into a c135 band, the new binary has one thread blocking SIGALRM
+  (the writer; the watchdog is not armed by default) where the installed one
+  had none. The main thread blocks nothing.
+
+Installed by `work/emitw2/install.sh`, and `make check` in the tree passed.
+`73901347` is kept as `work/emitw/bench.installed.142`, and the new binary
+as `work/emitw2/bench.installed.142b`.
+
+## Finding 143 — finding 142's option (a) measured: dealing a late round's live records over the blocks puts them on 6-85% of SMs instead of one, but the tail launches get only 3.5% shorter and the fuller rounds up to 69% longer, so `k_cofac` is +5.4% over a flush. The tail is each record's ECM chain, not one SM's throughput. Not adopted
+
+**Date:** 2026-10-31, 18:16-18:25. Card free, both NFS@Home clients off,
+one CPU ECM P+1 process. Base `work/emitw/new/` (finding 142's build);
+new `work/spread/new/`, the same source with `k_cofac`'s first index
+transposed (`threadIdx.x * gridDim.x + blockIdx.x`) whenever the slice is
+smaller than the grid, a bijection of the grid, so each record still runs
+once on its own thread. Registers ≤128 on every instance (two blocks an SM
+kept). `work/spread/ncu.sh`: ncu `--clock-control none`, the first 40
+`k_cofac` launches of a c135 band of 2,000 q (two flushes), then the band's
+relations, identical (185,982).
+
+| launch (first flush) | base ms | SM active | spread ms | SM active | spread/base |
+|---|---:|---:|---:|---:|---:|
+| side 0 round 1 | 23.44 | 87.5% | 24.13 | 93.5% | 1.03 |
+| side 0 round 2 | 5.97 | 20.1% | 6.25 | 85.8% | 1.05 |
+| side 0 round 3 | 4.55 | 2.1% | 3.25 | 64.5% | **0.71** |
+| side 0 round 4 | 2.34 | 2.1% | 2.31 | 25.3% | 0.99 |
+| side 1 round 1 | 33.16 | 92.8% | 33.74 | 93.7% | 1.02 |
+| side 1 round 1, remainder slice | 7.65 | 78.8% | 12.88 | 83.6% | **1.69** |
+| side 1 round 2 | 7.73 | 19.8% | 8.38 | 85.3% | 1.08 |
+| side 1 round 3 | 4.90 | 2.1% | 3.96 | 57.1% | 0.81 |
+| side 1 round 4 | 2.80 | 2.1% | 2.79 | 15.2% | 1.00 |
+
+Over all 40 launches: base 226.5 ms, spread 238.8 ms (+5.4%). The launches
+base runs below 50% of SMs: 78.5 ms against 75.8 ms (−3.5%). The second
+flush repeats the pattern (`work/spread/ncu.cmp.txt`).
+
+- **The last round of each side does not move** (2.3-3.0 ms either way):
+  one record's chain of curves sets it, wherever it runs. Round 3 gains
+  20-29% (~1 ms), where a few hundred records shared one SM's schedulers.
+- **A slice just under the grid gets slower,** up to +69%. Dealt lane-major,
+  a warp's lanes read records a grid apart, so the loads of `sel`, the
+  cofactor and the status, and the factor stores, stop coalescing.
+- **Restricted to the true tail** (a slice under a sixteenth of the grid,
+  say) it would keep round 3's ~1 ms on each side and lose nothing: ~2 ms a
+  flush, ~0.08% of c135's wall. Not worth the code.
+
+So the tail's ~27 ms a flush is latency: only work run beside it can use the
+idle SMs. That is option (b), the asynchronous flush (finding 142's next 2).
+**(b) is not pursued (Kyle's call, 2026-10-31):** at most ~1.2% at c135,
+less at C148 and nothing at I16, for a second queue, a stream of its own
+and checkpoints moved to each batch's completion. STATUS row 38 is closed.
+`work/spread/` is kept for reference; the tree does not carry the change.
+
+## Finding 144 — the norm's polynomial degree made a compile-time constant in `k_apply`'s init: a prototype that picks one of eight specialised copies per block cuts `k_apply` 5-11% under ncu and wall 1.5-3.0% on six jobs (8 of 8 rounds each), relations byte-identical. The tiny fold is priced at the same time: 1.9-4.1% of a side's instructions, parked. The tree does not carry the change yet
+
+The lead came from an outside, read-only review (ChatGPT, 2026-10-31) of
+what was left to speed up. The norm loop (`bench_kernels.cu:1220`) always
+runs `BENCH_MAX_DEGREE` (8) unrolled steps, each guarded by `k < N.deg`, and
+starts from `N.d[N.deg]`, a dynamic index. Every GNFS job here has degree 5 on
+the algebraic side, SNFS301 6, C1147 7, and the rational side is degree 1.
+
+### The prototype (`work/deg/`, sm_120, measurement only)
+
+- **`proto2/`** (`aba4dcba`): the init loop becomes a generic lambda over a
+  compile-time degree (`deg_c<D>`), called once per block from a switch on
+  `N.deg` over 1..8, with the runtime-degree loop as the default. With `D`
+  fixed, the guards and `N.d[deg]` fold at compile time. The arithmetic and
+  its order are unchanged. `NORM_CONST` instances keep a single copy.
+  `k_apply` gets no new template instances. Registers stay at 38-40, with no
+  stack and no local memory, and every instance still runs 3 blocks per SM.
+- **Compile cost:** sm_120 `bench_kernels.o` takes 21.7 s in base, 23.4 s in
+  `proto/` and 25.4 s in `proto2/` (+17%). The object grows from 3.01 MB to
+  3.46 MB (+15%).
+- **A first version (`proto/`, `95e1a4cc`) specialised only 1, 5 and 6.**
+  C1147 (degree 7) then ran the generic copy, and its dense side got 4.5%
+  slower under ncu (instructions −1.5%), so the runtime loop costs more in
+  the new layout than in base's. Specialising every degree 1..8 means no legal
+  polynomial reaches it.
+
+### Where the instructions go
+
+From per-line instruction counts (ncu SourceCounters, base against `proto/`),
+on I16's dense side, which lost 8.5% of its instructions:
+
+- **The `|.|` chain lost 3.6% of the side's instructions** and the main
+  Horner chain 1.1%. With the degree known, the first step's `vp *= v` and
+  `vpa *= av` start from 1.0, which folds exactly, and its coefficients
+  become constant-bank operands.
+- **The `k < N.deg` guards were 1.0%.**
+- **The rest** is the `N.d[N.deg]` start (0.3%) and setup lines the
+  compiler scheduled differently.
+
+So the review's guess (guard overhead) was about an eighth of what the
+prototype saved. The rest is the constant folding that a known degree allows.
+
+### Identity
+
+- abcheck base against `proto/` and against `proto2/`: 36 of 36 identical
+  each.
+- c135 3,000 q (279,675 relations), SNFS301 10 q (669) and C1147 4 q (253):
+  identical, for both prototypes. The apply occupancy line is unchanged.
+- The timing's 96 runs all matched base r1's relations.
+
+### ncu (`proto2/` against base, `--clock-control none`, 12 launches a side)
+
+| job (degree) | dense side | gated side | `k_apply` | dense-side instructions |
+|---|---:|---:|---:|---:|
+| C135 (5) | −8.2% | −1.5% | −5.7% | −9.8% |
+| C148 (5) | −12.5% | −9.6% | −11.4% | −10.9% |
+| I16 (5) | −8.0% | −2.2% | −5.8% | −10.1% |
+| SNFS301 (6) | −4.1% | −5.4% | −4.7% | −12.4% |
+| C1147 (7) | −7.4% | −10.3% | −8.8% | −12.4% |
+
+The same runs of `proto/` read −8.3 to −10.3% on the dense side, except
+C1147's +4.5%. Single ncu passes without clock control vary by a few
+points (SNFS301's dense side: −8.5% for `proto/`, −4.1% for `proto2/`,
+though both run a degree-6 copy of the same source). The instruction counts are
+steadier.
+
+### Timing (`work/isect/timing.sh`, unprofiled, 8 rotated rounds, sm_120 against sm_120)
+
+| job | base ms/q | `proto2` ms/q | wall (median of pairs) | apply stage | rounds faster |
+|---|---:|---:|---:|---:|---:|
+| C135 | 2.738 | 2.692 | **−1.5%** | −5.6% | 8 of 8 |
+| C143 | 4.856 | 4.771 | **−1.7%** | −3.7% | 8 of 8 |
+| C148 | 10.190 | 9.969 | **−2.2%** | −5.3% | 8 of 8 |
+| NFS@Home I16 | 142.13 | 137.93 | **−3.0%** | −5.9% | 8 of 8 |
+| SNFS301 | 158.35 | 153.20 | **−2.7%** | −7.3% | 8 of 8 |
+| C1147 | 214.16 | 209.76 | **−2.2%** | −8.2% | 8 of 8 |
+
+Base is `work/emitw/new` (sm_120, the installed `73901347`'s source).
+`work/isect/timing.sh` gained an SNFS301 job (30 q) for this.
+
+### The tiny fold, priced (the review's second lead)
+
+`ss_fold_word`'s own lines, as a share of the side's `k_apply` instructions
+(base, one launch a side):
+
+| job | dense side | gated side |
+|---|---:|---:|
+| I16 | 2.8% | 1.9% |
+| C135 | 3.8% | 4.1% |
+
+Its result is already computed once per thread and reused for every word
+that thread initialises (8 at c135, 16 at I16). A per-row pattern prepared
+once would remove the repetition between warps and regions, but at most
+these shares, before the cost of the preparation step and its loads: about 1%
+of wall at best. Parked. `ss_setup`, which the fold shares with the table and
+the small-sieve tiers, is 5-10% across all its callers. The fold's part of it
+is one call per lane per 32 entries.
+
+### The production form (2026-11-01, in the tree; installed 00:19)
+
+`bench_kernels.cu` carries `proto2`'s dispatch (`work/deg2/port.py`): the
+loop body indented inside the lambda, a comment, and a
+`static_assert(BENCH_MAX_DEGREE == 8)` tying the eight cases to the bound.
+`git diff -w` is about 40 lines. The re-indent pushes 31 comment lines just
+past 80 columns; they were left as they are.
+
+- **The same device code as the timed build:** an sm_120 build of the tree
+  (`work/deg2/sm120/`, `fcae3f3c`) matches `proto2`'s SASS in all 107
+  functions, so the timing above is this code's.
+- **Fat build** `6148a21b` (`work/deg2/fat/`): 2:44 elapsed and 424 s of CPU,
+  against 2:40 and 390 s for `d7defb03`. Its sm_120 SASS matches the sm_120
+  build in all 107 bodies (with cub's arch-list namespace normalised: the fat
+  build's is `_V_300403_SM_750_..._120`).
+- **Other archs:** `k_apply`'s registers rose in 30 of its 90 arch x instance
+  bodies. On sm_80/86/89 they went from 36-38 to 40, the `__launch_bounds__`
+  cap; on sm_75 from 37-38 to 40-42. sm_90 and sm_120 were already at the
+  cap. No body has a stack or local memory, and blocks per SM are unchanged
+  on every arch. sm_75 is held to 2 by its 1,024 threads either way, the rest
+  run 3. The speed on those cards is unmeasured.
+- **Gates** (`work/deg2/gate.sh`, installed `d7defb03` against `6148a21b`),
+  all passed: abcheck 36/36; c135 20,000 q byte-identical to finding 138's
+  reference, with `--check-relations` 1,855,599/1,855,599; kill -9 resumes
+  and SIGINT/SIGTERM/stop-file stops all resumed to the reference; SNFS301
+  669 identical; `make check`; C1147 (degree 7) and short c135/SNFS301 runs
+  identical, with the apply line unchanged (3 blocks of 512 threads per SM);
+  fillcheck 65 of 65 arms byte-identical. The first run failed both new
+  device checks on the checks' own design: cub's names, and requiring equal
+  registers instead of equal blocks per SM. Both checks were fixed and
+  rerun.
+
+### Next
+
+1. **Install: done 2026-11-01 00:19**, Kyle's call. `work/deg2/install.sh`
+   copied the fat objects into `bench/` and swapped the binary; `make all` in
+   the tree left it in place and `make check` in the tree passed.
+   `bench/bench` is `6148a21b` (copy at `work/deg2/bench.installed.144`);
+   `d7defb03` is kept as `work/emitw2/bench.installed.142b`.
+2. **The tier and fill sweep** (the review's third lead). `SS_BLOCK_CUT` (64)
+   and `SS_WARP_CUT` (1024) were set in findings 101-102, before
+   `--tiny-fold` and `--tiny-table` took the moduli up to 32, and 3, 5, 7
+   and 9, out of the walk. `--fill-blocks 4608` was last confirmed in finding
+   85, before the row-banded fill and the fill gate. The bounds:
+   `SS_FOLD_MAX < SS_BLOCK_CUT <= 128`, and `SS_WARP_CUT <= 32768`.
+
+## Finding 145 — the small-sieve tier cutoffs and the fill grid re-swept (finding 144's next 2, the outside review's third lead): with the smallest moduli folded and tabled, both cutoffs belong far lower. `SS_BLOCK_CUT` 36 (from 64, the lowest the fold allows) with `SS_WARP_CUT` 256 (from 1024) is −1.1% (C1147) to −5.3% (C143) on wall across six jobs, 8 of 8 rounds each, with relations byte-identical. The fill grid has no consistent winner and stays at 4608. Installed 2026-11-01 as fat `c07d3c75`, after every gate passed (`work/tier/`)
+
+`SS_BLOCK_CUT` (64) and `SS_WARP_CUT` (1024) were set in findings 101-102,
+before `--tiny-fold` (finding 129) and `--tiny-table` (finding 131) took the
+moduli up to 32, and 3, 5, 7 and 9, out of the walk. `--fill-blocks` 4608 was
+last confirmed in finding 85, before the row-banded fill and the fill gate
+(finding 107). The tiers and the fill grid change no output: every run below
+matched base r1's relations byte for byte.
+
+### Stage 1 (`work/sweep/`, 2026-11-01 00:29-01:19, 5 rotated rounds)
+
+Base is `work/deg2/sm120` (sm_120, the installed `6148a21b`'s source). The
+tier arms are copies of it with one `#define` changed (`build.sh`;
+registers 38-40, no stack, like base). The fill arms are base with
+`--fill-blocks N`. Medians over rounds of arm/base wall, and the rounds the
+arm was faster:
+
+| arm | C135 | C148 | I16 | SNFS301 |
+|---|---:|---:|---:|---:|
+| `SS_BLOCK_CUT` 48 | −1.12% (3/5) | −0.31% (3/5) | −0.77% (5/5) | −0.42% (4/5) |
+| `SS_BLOCK_CUT` 96 | +1.94% (0/5) | +2.77% (0/5) | +1.98% (0/5) | +0.61% (1/5) |
+| `SS_BLOCK_CUT` 128 | +4.49% (0/5) | +3.38% (0/5) | +3.70% (0/5) | +1.40% (0/5) |
+| `SS_WARP_CUT` 512 | **−2.26% (5/5)** | +1.12% (2/5) | **−0.51% (5/5)** | **−1.30% (5/5)** |
+| `SS_WARP_CUT` 2048 | +1.62% (0/5) | +2.40% (0/5) | +1.81% (0/5) | +0.92% (0/5) |
+| `SS_WARP_CUT` 4096 | +8.09% (0/5) | +4.66% (0/5) | +5.36% (0/5) | +3.57% (0/5) |
+| `--fill-blocks` 2304 | −0.32% (3/5) | +0.10% (2/5) | +0.87% (1/5) | +0.20% (1/5) |
+| `--fill-blocks` 3456 | −0.97% (3/5) | +0.00% (2/5) | −0.17% (5/5) | −0.44% (4/5) |
+| `--fill-blocks` 6912 | −1.29% (3/5) | +0.00% (2/5) | +0.14% (1/5) | −0.07% (3/5) |
+| `--fill-blocks` 9216 | −0.65% (3/5) | +1.21% (0/5) | +0.82% (0/5) | −0.10% (3/5) |
+
+Base walls: C135 2.824, C148 10.092, I16 139.93, SNFS301 155.93 ms/q.
+
+- **The tiers move monotonically:** every raised cutoff is slower on every
+  job, by up to 8%, and both lowered ones are faster on most. With the
+  smallest moduli folded and tabled, a block-tier or warp-tier entry now
+  costs more than the thread tier would.
+- **`SS_WARP_CUT` 512 at C148 is +1.1% on wall with its apply stage −2.6%.**
+  C148's fill arms read apply −2.6 to −4.3% with flat walls, so this job's
+  apply stage was noisy in this run. Stage 2 repeats it.
+- **The fill grid stays at 4608:** no arm is consistently ahead. The largest
+  readings are C135's 3/5 rounds, inside that job's round-to-round spread.
+
+### Stage 2 (`work/sweep/run2.sh`, 2026-11-01 01:38-02:19, 6 rotated rounds)
+
+`build2.sh`: `SS_WARP_CUT` 256 and 384, `SS_BLOCK_CUT` 40, and `SS_BLOCK_CUT`
+48 with `SS_WARP_CUT` 384 or 512, all with base's registers (38-40) and no
+stack. B48 and W512 ran again. The run waited for msieve's linear algebra
+to start and finish, so it never held VRAM when msieve started. Medians over
+rounds of arm/base wall, and the rounds the arm was faster:
+
+| arm (block, warp cutoff) | C135 | C148 | I16 | SNFS301 |
+|---|---:|---:|---:|---:|
+| B48 (48, 1024) | −0.57% (4/6) | −0.81% (4/6) | −0.87% (6/6) | −0.28% (6/6) |
+| B40 (40, 1024) | −0.57% (5/6) | −1.43% (6/6) | −1.09% (6/6) | −0.59% (6/6) |
+| W512 (64, 512) | −1.14% (6/6) | +0.15% (2/6) | −0.77% (6/6) | −0.51% (5/6) |
+| W384 (64, 384) | −1.14% (5/6) | −0.87% (4/6) | −0.97% (6/6) | −0.87% (6/6) |
+| W256 (64, 256) | −1.71% (6/6) | −1.28% (6/6) | −1.04% (6/6) | −0.99% (6/6) |
+| B48W512 (48, 512) | −1.71% (6/6) | −1.53% (6/6) | −1.65% (6/6) | −0.98% (6/6) |
+| **B48W384 (48, 384)** | **−1.89% (6/6)** | **−1.94% (6/6)** | **−1.89% (6/6)** | **−1.00% (6/6)** |
+
+Base walls: C135 2.635, C148 9.802, I16 136.18, SNFS301 151.33 ms/q. All
+four are 2.7-6.7% below stage 1's base. Stage 1 ran 50 minutes earlier
+with Kyle's machine in use, and the arms are compared within a round, so
+the ratios stand. The run prints C135's wall to 0.01 ms, which is 0.38% of
+2.6 ms, so C135's column moves in steps of about 0.38%.
+
+- **B48W384 is the fastest arm on every job, 6 of 6 rounds each.** The two
+  cutoffs add up: on every job, B48's gain plus W384's is within 0.05-0.26
+  points of the pair's.
+- **The warp cutoff still falls monotonically, W256 > W384 > W512,** and B40
+  beats B48 on three of four jobs. The bottom is not found yet: stage 3
+  goes lower.
+- **W512 alone at C148 is flat again** (+0.15%, 2/6), with apply −2.0%. So
+  stage 1's +1.1% was not only noise. Every arm that lowers the block cutoff
+  too is faster at C148, on all 6 rounds. Pipelined stage times overlap
+  other q, so they cannot say where W512's apply gain goes.
+
+### Stage 3 (`work/sweep/run3.sh`, 2026-11-01 02:23-03:04, 6 rotated rounds)
+
+`build3.sh`: block cutoffs 48, 40 and 36 with warp cutoffs 384, 256 and 128.
+All have registers 38-40 and no stack. Stage 2's B48W384 ran again.
+
+| arm (block, warp cutoff) | C135 | C148 | I16 | SNFS301 |
+|---|---:|---:|---:|---:|
+| B48W384 (48, 384) | −1.71% (6/6) | −1.18% (5/6) | −1.78% (6/6) | −1.21% (6/6) |
+| B48W256 (48, 256) | −2.29% (6/6) | −1.03% (6/6) | −1.83% (6/6) | −1.22% (6/6) |
+| B48W128 (48, 128) | −1.34% (6/6) | −1.38% (6/6) | −1.51% (6/6) | −0.74% (6/6) |
+| B40W384 (40, 384) | −2.66% (6/6) | −1.69% (6/6) | −1.99% (6/6) | −1.42% (6/6) |
+| B40W256 (40, 256) | −2.67% (6/6) | −2.15% (6/6) | −1.92% (6/6) | **−1.57% (6/6)** |
+| B40W128 (40, 128) | −2.65% (6/6) | −1.74% (6/6) | −1.77% (6/6) | −1.20% (6/6) |
+| **B36W256 (36, 256)** | **−2.66% (6/6)** | **−2.61% (6/6)** | **−2.55% (6/6)** | −1.40% (6/6) |
+
+Base walls: C135 2.628, C148 9.773, I16 136.10, SNFS301 151.20 ms/q. Every
+arm beat base in every round but one.
+
+- **The warp cutoff bottoms out at 256-384.** 128 is slower than 256 in
+  seven of the eight job and block-cutoff pairs, by 0.02-0.95 points. The
+  exception is B48 at C148, where 128 is 0.35 points faster.
+- **The block cutoff still falls as low as it can go.** B40 beats B48 at
+  every warp cutoff, and B36 beats B40 by 0.5-0.6 points on C148 and I16,
+  ties on C135, and trails by 0.2 on SNFS301. Small-sieve moduli are prime
+  powers, so 37 is the only modulus that B36 moves out of the block tier
+  that B40 kept. None lies in 33-35, so 36 is the same split as 33,
+  the lowest the static_assert allows: `SS_FOLD_MAX` (32) must stay below
+  `SS_BLOCK_CUT`. At B36 the block tier walks only 11, 13, 17, 19, 23, 29
+  and 31, plus 25 and 27 when the factor base holds prime powers. The fold
+  takes the powers of two and the tables take 3, 5, 7 and 9.
+  Moving those to the warp tier as well would need the fold's and tables'
+  leading-run rule reworked, not just a cutoff changed.
+- **B48W384's repeat runs 0.2-0.8 points from stage 2's** (C148 −1.18%
+  against −1.94%), which is this sweep's round-to-round spread. Gaps
+  smaller than that between neighbouring arms do not rank them.
+
+### Stage 4, the confirmation (`work/sweep/run4.sh`, 2026-11-01 03:05-03:38, 8 rotated rounds)
+
+Stage 3's two leaders against base, on the four sweep jobs plus C143 and
+C1147 (degree 7), which `timing.sh` gained for this run:
+
+| job | base ms/q | B36W256 (36, 256) | B40W256 (40, 256) | B36 faster than B40 |
+|---|---:|---:|---:|---:|
+| C135 | 2.645 | **−3.21% (8/8)** | −2.84% (8/8) | 3/8, 3 ties |
+| C143 | 4.694 | **−5.33% (8/8)** | −5.01% (8/8) | 5/8, 3 ties, none slower |
+| C148 | 9.810 | −1.95% (8/8) | −1.98% (8/8) | 5/8 |
+| I16 | 136.27 | **−2.71% (8/8)** | −2.07% (8/8) | **8/8** (−0.30 to −0.75%) |
+| SNFS301 | 151.07 | −1.36% (8/8) | −1.31% (8/8) | 4/8, 1 tie |
+| C1147 | 207.18 | −1.13% (8/8) | −1.21% (8/8) | 4/8 |
+
+Every run matched base r1's relations.
+
+- **B36W256 is the pick: −1.1% (C1147) to −5.3% (C143) on wall, 8 of 8
+  rounds on all six jobs.** C143 gains the most, with its apply stage
+  −11%.
+- **B36 against B40 is a clear win only on I16** (8 of 8). On C143 it is
+  ahead or level in every round. On C135, C148, SNFS301 and C1147 it is
+  inside the spread, either way. It is never measurably behind, and it is
+  the floor (stage 3), so it is taken.
+- **Measured on sm_120 only** (the RTX 5070). The cutoffs trade a block's
+  or a warp's shared setup against per-thread walks, so the best values
+  could differ on other architectures. NFS@Home's queue runs whatever cards
+  volunteers have. S2 of the install gate checks only that `k_apply` keeps
+  its blocks per SM everywhere.
+
+### The change, gated (`work/tier/`, 2026-11-01 03:45-04:03)
+
+`edit.py` sets the two `#define`s and rewrites the tier comment above them:
+the old entry counts were for the old cuts. It also records why 36 is the
+floor. `build.sh` applied it to a copy of the tree (HEAD 05e8f83 plus finding
+144's uncommitted change), not the tree, and built it fat: `c07d3c75`.
+`gate.sh` against the installed `6148a21b`, all passed:
+
+- **S1:** fat's sm_120 SASS is identical to the sweep's B36W256 (107 of 107
+  function bodies), so the build that was timed is the build gated.
+- **S2:** `k_apply`'s registers are unchanged on every arch (0 of 90
+  instances moved), with no stack and no local memory.
+- **G:** `work/emitw/gate.sh` passed. abcheck was 36 of 36 identical. The
+  c135 20,000-q band matched finding 138's reference, with all 1,855,599
+  relations rebuilding both norms. Both kill -9 resumes and the SIGINT,
+  SIGTERM and stop-file stops resumed to the reference. SNFS301 was
+  identical, and `make check` passed.
+- **X1:** C135, SNFS301 and C1147 were identical, with the apply occupancy
+  line unchanged (3 blocks of 512 per SM).
+- **X2:** with `--no-tiny-fold --no-tiny-table`, so the block tier holds
+  the powers of two and 3, 5, 7 and 9 again, c135 (300 q) and C148 (200 q)
+  were identical.
+- **X3:** `fillcheck.sh` was byte-identical on all 65 arms.
+
+**Installed 2026-11-01 06:28, Kyle's call.** `edit.py` was applied to the
+tree's `bench_kernels.cu`, which `cmp` showed to be fat's. Then
+`work/tier/install.sh` copied fat's objects in, swapped the binary by `mv`,
+and ran `make all`, `make -q all` and `make check` in the tree, all
+passing. `bench/bench` is `c07d3c75`; `6148a21b` is kept at
+`work/deg2/bench.installed.144`. The first attempt stopped at
+`make -q all`. The tree's source had been edited after fat was built, so
+`make all` rebuilt `bench_kernels.o` and relinked an ungated binary. No
+client was running. `install.sh` now gives the tree's byte-identical
+sources fat's timestamps first; `6148a21b` was restored and the install
+rerun.
+
+## Finding 146 — the small-sieve tier cutoffs as runtime flags, and `bench/tune.sh` to time the speed-only knobs on one card (Kyle's question after finding 145: are cutoffs tuned on sm_120 right for other cards?). `--ss-block-cut` and `--ss-warp-cut` move only host code: every arch's 642 function bodies are identical to the installed `c07d3c75`. At the defaults the build times the same as the installed one (−0.5% to +0.3% median over four jobs). Set to 64/1024, it times the same as the old compiled 64/1024 build (−0.3% to +0.6%). Relations stay byte-identical at the extremes (33/34, 128/32768). `tune.sh` keeps the defaults on the 5070 at C135 and C148; C148's lean toward `--fill-blocks` 2304 confirmed at −1.0% over 8 rounds, below the bar. Built and gated as fat `9e67c7e4` (`work/tunecut/`); installed 2026-11-01 10:00, Kyle's call. After Kyle's code review, `tune.sh` was fixed, `cofcheck.sh` gained the tier-cut cases, and `0c7dda1f` was installed at 18:46. It carries three `bench_kernels.cu` fixes that leave the code unchanged
+
+### Why runtime, and why the fill grid stays absolute
+
+Finding 145 swept the cutoffs on one card, the 5070. The best block cutoff
+differed little between nearby settings (B36 led B40 measurably only on
+I16), and other archs
+divide shared memory, registers and SMs differently, so the sm_120 optimum
+need not hold elsewhere. Making the cutoffs flags costs nothing in device
+code. Every cutoff build in finding 145's sweep already had identical
+device SASS, because the kernels see only the entry counts `nblk` and
+`nwrp`, which the host computes from the cutoffs. So a flag lets any card
+be tuned without a rebuild, and a report from one names a setting that
+others can try.
+
+`--fill-blocks` stays an absolute count, not a per-SM one. Its old optimum
+(1152) was the same total count on a 48-SM 5070, a 128-SM 4090 and a 170-SM
+5090 (finding 52), and its optimum moves with geometry, not card: c194
+prefers 4608, c183/I15e 9216, c147 slabbed 1152 (STATUS item 2, `bench.h`).
+It joins the cutoffs as a tune lever with finding 76's five-rung grid. The
+startup fill autotuner in STATUS item 2 was built and deleted on 2026-09-01
+because it timed repeat fills, the wrong regime. `tune.sh` is offline and
+times whole runs of real q, so it does not repeat that mistake, but it is
+not the in-band autotuner item 2 describes either.
+
+### The change (the tree, uncommitted)
+
+- **`bench.h`:** `bench_cfg_t` gains `ss_block_cut` and `ss_warp_cut`
+  (0 = the default). `SS_BLOCK_CUT_DEFAULT` 36 and `SS_WARP_CUT_DEFAULT` 256
+  replace `bench_kernels.cu`'s `#define`s, with the limits
+  `SS_BLOCK_CUT_MIN` 33, `SS_BLOCK_CUT_MAX` 128 and `SS_WARP_CUT_MAX` 32768,
+  and the resolvers `ss_block_cut(cfg)` and `ss_warp_cut(cfg)`.
+- **`bench_kernels.cu`:** `ss_tiers` takes `cfg` and resolves the cutoffs.
+  The static_asserts that guarded the old constants now guard the limits:
+  folded moduli stay below the minimum block cutoff, block-tier fields pack
+  in 8 bits up to 128, and warp-tier fields pack in 16 bits up to 32768.
+  `ss_tab_set_ok`'s check runs to `SS_WARP_CUT_MAX`.
+- **`bench_main.cu`:** the flags `--ss-block-cut N` (33-128) and
+  `--ss-warp-cut N` (above the block cutoff, at most 32768). Both are refused
+  under `--no-smallsieve`. A warp cutoff at or below the resolved block
+  cutoff is refused. The banner gains `small sieve tiers: block m < B, warp
+  m < W`, tagged `[--ss-block-cut]` / `[--ss-warp-cut]` when set.
+- **`pipeline.cuh`:** `ss_tiers` is passed `cfg`.
+
+Output is identical at every setting, so the resume fingerprint does not
+include the cutoffs; a run may resume under different ones.
+
+### `bench/tune.sh` (new)
+
+As first written and run below; the code review at the end changed its
+ordering, busy checks and tie rule.
+
+`sh tune.sh [-b BENCH] [-r ROUNDS] [-o DIR] [-a ARMS] -- BENCH-ARGS` times
+one job's short band (BENCH-ARGS, without `--relations`) on this card. By
+default it tries 11 settings, one knob at a time away from the defaults:
+block cutoff 40, 48, 64; warp cutoff 128, 384, 512, 1024; fill-blocks 1152,
+2304, 9216, 18432. Method, from STATUS item 2 and findings 85 and 145:
+
+- Every arm sieves the same q, interleaved within a round, with the order
+  rotated each round (6 rounds by default, at least 3).
+- Every run's relations are compared byte for byte with the defaults' first
+  run. A difference fails the run (exit 1).
+- It refuses to start with anything on the card or a local client running
+  (exit 2), and stops if either appears between runs (exit 3). Under WSL it
+  warns that `nvidia-smi` cannot see Windows programs (finding 137).
+- An arm is ADOPTED only if it beat the defaults in every round and its
+  median gain is above 1% and above the defaults' own spread between rounds.
+  Each knob's largest adopted gain wins. When two or more knobs have
+  winners, stage 2 times the combination against the defaults under the
+  same rule.
+- It writes `DIR/report.txt` (card, driver, binary hash, job, the table and
+  the verdict), `walls.txt` and `differs.txt`.
+
+Dry-run with a fake `bench` and a fake `nvidia-smi`, it adopted a true 2.5%
+gain and rejected a 1.6% one under ±1% noise.
+
+### Gates (`work/tunecut/`, 2026-11-01)
+
+`build.sh` built copies of the tree, never the tree: sm_120-only `5fd39260`
+and fat `9e67c7e4`. The sm_120 build's SASS is the installed binary's
+(107 of 107 function bodies). `gate.sh`, fat against the installed
+`c07d3c75`, 08:17-08:32, all passed:
+
+- **S1:** 642 of 642 function bodies identical on sm_120, 75, 80, 86, 89
+  and 90.
+- **S2:** every function's resource usage identical.
+- **G:** `work/emitw/gate.sh` passed. abcheck was 36 of 36 identical. The
+  c135 20,000-q band matched finding 138's reference, with all 1,855,599
+  relations rebuilding both norms. Both kill -9 resumes and the SIGINT,
+  SIGTERM and stop-file stops resumed to the reference. SNFS301 was
+  identical, and `make check` passed.
+- **X1:** 7 of 7 bad settings refused.
+- **X2:** the default banner reads `block m < 36, warp m < 256`, untagged,
+  and C135's relations are identical.
+- **X3:** c135 (300 q, 28,189 relations) and C148 (200 q, 36,476) are
+  identical to the installed binary at 33/34, 128/32768 and 64/1024 (c135
+  only), with the banner naming and tagging the settings.
+
+### Timing: the flags cost nothing (`equiv.sh`, 08:03-08:17, 4 rotated rounds)
+
+Four arms: the installed `c07d3c75`, the new sm_120 build at its defaults,
+the old sm_120 build compiled at 64/1024 (`work/deg2/sm120`, `fcae3f3c`),
+and the new build with `--ss-block-cut 64 --ss-warp-cut 1024`. Median wall
+per q (ms), and the change within each pair:
+
+| job | installed | new | change | old 64/1024 | new at 64/1024 | change |
+|---|---:|---:|---:|---:|---:|---:|
+| C135 | 2.555 | 2.545 | −0.39% | 2.650 | 2.665 | +0.57% |
+| C148 | 9.580 | 9.605 | +0.26% | 9.895 | 9.865 | −0.30% |
+| I16 | 133.100 | 133.100 | 0.00% | 136.840 | 136.545 | −0.22% |
+| SNFS301 | 150.735 | 149.995 | −0.49% | 151.005 | 151.635 | +0.42% |
+
+Both pairs sit within ±0.6%, below the C135 wall's resolution steps
+(0.38%) and the rounds' spread. The defaults' lead over 64/1024 matches
+finding 145's: C135 −4.5%, C148 −2.6%, I16 −2.5%, SNFS301 −1.1%.
+
+### `tune.sh` on the 5070
+
+`run.sh` ran `tune.sh`'s default grid with fat's binary on two jobs, 6
+rounds each, with every run's relations identical to the defaults':
+C135 (3000 q, about 9 s a run, 08:32-08:42) and C148 (2000 q, about 23 s,
+08:54-09:20). Median wall against the defaults, and the rounds faster:
+
+| arm | C135 | C148 |
+|---|---:|---:|
+| `--ss-block-cut` 40 | +1.76% (0/6) | +0.27% (3/6) |
+| `--ss-block-cut` 48 | +3.11% (0/6) | +0.41% (2/6) |
+| `--ss-block-cut` 64 | +1.95% (0/6) | +1.14% (1/6) |
+| `--ss-warp-cut` 128 | +1.36% (2/6) | −1.19% (5/6) |
+| `--ss-warp-cut` 384 | 0.00% (3/6) | −0.72% (4/6) |
+| `--ss-warp-cut` 512 | +1.76% (1/6) | −0.26% (4/6) |
+| `--ss-warp-cut` 1024 | +2.54% (0/6) | −0.26% (3/6) |
+| `--fill-blocks` 1152 | +0.59% (3/6) | −1.40% (4/6) |
+| `--fill-blocks` 2304 | +1.36% (1/6) | −1.64% (6/6) |
+| `--fill-blocks` 9216 | 0.00% (2/6) | +0.77% (2/6) |
+| `--fill-blocks` 18432 | +0.78% (1/6) | +1.32% (0/6) |
+
+Defaults 2.565 ms/q at C135 (spread between rounds 2.73%) and 9.680 at C148
+(5.17%). Both reports: keep the defaults.
+
+- **C135:** every raised block cutoff lost every round, as in finding 145.
+  Nothing else beat the defaults in more than half the rounds.
+- **C148's `--fill-blocks` 2304 beat the defaults in 6 of 6 rounds** but was
+  not adopted: its 1.64% is below the defaults' 5.17% spread, most of which
+  is round 6 running slow for every arm. An 8-round confirmation
+  (`tune.sh -a`, 09:21-09:33, defaults' spread 2.08%) gave `--fill-blocks`
+  2304 −1.04% (7/8, the eighth a tie), 1152 −0.58% (7/8), and
+  `--ss-warp-cut` 128 +0.21% (2/8). W128's lead was noise, and F2304's shrank
+  by a third. So the rule did its job: rankings reproduce, margins do not.
+- **C148 leans about 1% toward fewer fill blocks**, the same direction as c147
+  slabbed (STATUS item 2). 4608 stays. Under finding 145's old cutoffs F2304
+  was flat on C148 (+0.10%, 2/5) and +0.87% on I16, and 1% is below
+  `tune.sh`'s bar.
+- **Is the spread rule too strict?** Drift that hits every arm in a round
+  inflates the defaults' raw spread, and interleaving already cancels it.
+  Taking it out (dividing each run by its round's median over arms) gives
+  1.69% at C148, still above F2304's 1.64%, and 4.97% at C135 (one fast
+  defaults run). On this data the rule would adopt nothing different, so it
+  is unchanged.
+
+### The guard's false alarm
+
+`run.sh` queued all of this behind Kyle's msieve GPU polynomial selection,
+which held the card until 08:03. A guard checked every 15 s for a process on
+the card whose binary was not under `work/`, and stopped the C148 tune at
+08:52:20 with nothing else on the card. A bench run had exited at
+08:52:20.008: `nvidia-smi` still listed its PID, but `/proc/PID/exe` was
+already gone, and the empty link read as foreign. The guard now checks a hit
+again 3 s later, and the C148 tune was rerun from the start.
+
+### Installed (2026-11-01 10:00, Kyle's call)
+
+Its device code is `c07d3c75`'s, so the install changes no speed. What it
+adds is the two flags and the banner line. `work/tunecut/install.sh` is
+`work/tier/install.sh` with the new precondition (`bench/bench` is
+`c07d3c75`). It checked that the tree's sources are fat's, gave them fat's
+timestamps, copied fat's objects in, swapped the binary by `mv`, and ran
+`make all`, `make -q all` and `make check` in the tree, all passing.
+`bench/bench` is `9e67c7e4`; `c07d3c75` is kept at
+`work/tier/bench.installed.145`.
+
+### Next
+
+1. Volunteers or Greg run `tune.sh` on other archs. The defaults, the grid
+   and finding 145 were all measured on sm_120.
+2. Defaults per arch should come from several reports that agree, not from
+   one machine and not from tuning at startup.
+
+### The code review (2026-11-01, after the install)
+
+Kyle ran `/code-review xhigh` on the uncommitted tree: 15 findings, 11 in
+`tune.sh`. All 15 were checked against the code; all hold.
+
+**`tune.sh`, fixed** and dry-run with a fake `bench` and `nvidia-smi`
+(`work/review/tunefake/`; every path below exercised):
+
+- **The CPU client blocked it.** The busy pattern matched
+  `ggnfs-sieve-client`, which the CPU client shares. It is now
+  `run-cuda-client|ggnfs-sieve-client.*(engine=cuda|cuda-bench)`: a dummy
+  CPU-client process let it run, a CUDA one refused it.
+- **Rotation alone did not balance drift within a round.** Shifting the
+  order by one each round keeps every arm's offset from the defaults, so an
+  arm just before them stayed there in 5 of 6 rounds. The order now rotates
+  every two rounds and reverses in the second of each pair, so a linear
+  drift favours an arm in one round and the defaults in the other.
+- **A combination that failed stage 2 discarded the single winners** and
+  reported "keep the defaults". The single winner with the largest gain now
+  stands.
+- **Busy was checked only between runs.** It is now also checked every 3 s
+  while bench runs, leaving out bench's own PID, with a hit checked again
+  3 s later (the exit race that stopped `run.sh`). Every card counts, since
+  which one bench will pick is not known before it starts.
+- **The report named `nvidia-smi`'s first card and a commit guessed from
+  `strings`.** Every run now takes `--log`, and the report quotes the
+  defaults' first run log's `# commit` and `# device` lines (name and PCI
+  bus).
+- **Ties at bench's 0.01 ms resolution counted as losses.** At C135 one step
+  is 0.38%. The rule is now "slower in no round"; ties are reported.
+- **A failed or empty first defaults run** made every later run read
+  "RELATIONS DIFFER". It now stops with the cause (exit 1).
+- **A reused `-o DIR`** let bench resume an interrupted run's `.rel.part`.
+  Each run's files are removed first, and the stage pick files at the start.
+- **Arm names:** `combined` (stage 2's) and duplicates are refused.
+- **The default DIR lands in the checkout** and would mark the next build
+  `-dirty`: `.gitignore` gains `tune.*/`.
+
+**In-tree gate for the flags:** `cofcheck.sh` (in `make check`) gains
+byte-identity at 33/34 and 128/32768 against the defaults on its c183 q,
+and six refusals: block cut 32 and 129, warp cut 32769, warp at the block
+cut, `--ss-warp-cut 36` against the default block cut, and the flags under
+`--no-smallsieve`. It passed with both binaries (below).
+
+**`bench_kernels.cu`, built in `work/review/`, then installed:**
+
+- **`ss_tab_set_ok`'s compile-time loop** had grown from 2048 to 32,767
+  iterations. MSVC stops constexpr evaluation at 100,000 steps by default,
+  and `build_windows.bat` compiles this file with cl.exe as nvcc's host
+  compiler, so the Windows build likely no longer compiles. The bound is now
+  `2 * SS_BLOCK_CUT_MAX`. A host-only g++ test still rejects a tabled 25, 45
+  or 200 and accepts 15, which divides table A's period.
+- **The default cuts are static_asserted** against the flags' limits; a 0 in
+  `cfg` resolves to them unchecked. The suggested runtime check in `ss_tiers`
+  was not added: only `bench_main` fills `cfg`, and it range-checks.
+- **The tier comment** said the block tier walks only 11-31 by default. It
+  also walks 3, 5, 7 and 9 on a side whose tables do not pay (a rational
+  side, or x^7 + 2).
+
+None of the three should change generated code. Built fat as `0c7dda1f`
+and gated against the installed `9e67c7e4` (`work/review/gate.sh`,
+11:58-12:03):
+
+- **S1:** 642 of 642 function bodies identical on sm_120, 75, 80, 86, 89
+  and 90.
+- **S2:** every function's resource usage identical.
+- **H:** host `.text` is not byte-identical: 282 of 274,308 lines differ.
+  `work/review/hostcheck.py` explains all 282, with none left over. One is
+  nvcc's per-build anonymous-namespace hash in a symbol name. The other 281
+  are `__LINE__` immediates from `CK(...)` and `CUDA_CHECKED` on 213 source
+  lines. Each moves by exactly 11, the lines the edits add above them, and
+  each pair maps old line to new line through a diff of the two sources,
+  with the same text and a macro call on that line.
+- **C:** `cofcheck.sh` with the tier-cut cases, once Kyle's GPU-ECM left the
+  card (`work/review/run.sh`, 17:48-17:54): 80 PASS, 0 FAIL with `0c7dda1f`
+  and again with the installed `9e67c7e4`. Relations are byte-identical at
+  33/34 and 128/32768, and all six bad settings are refused.
+
+**Installed** with Kyle's OK, 18:46 (`work/review/install.sh`, output
+in `install.txt`). `edit.py`'s result is now the tree's `bench_kernels.cu`,
+and `bench/bench` is `0c7dda1f`. `make all` left the binary alone,
+`make -q all` is clean, and the tree's `make check` printed "all gates
+passed", tier-cut cases included. `9e67c7e4` is kept at
+`work/tunecut/bench.installed.146`, the new one copied to
+`work/review/bench.installed.146r`. Speed is unchanged. The Windows build
+should compile again, but that has not been tried here.
+
+## Finding 147 — where findings 137-146 leave us (STATUS rows 27 and 10): cado-gpu's lead at c135 is down to 1.03x (1.19x in finding 137), and ours leads at I16 by 1.14x (1.066x). In the same session, the installed `0c7dda1f` is 1.153x finding 137's binary at c135 and 1.076x at I16. Fill is now the largest kernel at C135 and C148 and a close second at I16, still memory-latency-bound; the four installs since finding 137 came out of apply and TD. Wider fill blocks still do not pay (finding 76), at C135 or C148
+
+**Date:** 2026-11-01, 20:18-21:04. Card free and no client throughout. One
+CPU `ecm -pp1` ran; host load 1.6-7.6. Windows GPU users (finding 137):
+Firefox held 1.2-3.5% of the 3D engine at 20:15. When the run started at
+20:18 only one unidentified 0.5% user remained, and from the end of the
+head-to-head (20:40) there was none. Binaries:
+- **new:** the installed `0c7dda1f`.
+- **old:** `7cb58341`, the binary finding 137 timed, run in the same session
+  to anchor it to that one.
+
+Evidence: `work/stand-20261101/`:
+- `run.sh`, `run.txt`
+- `h2h.txt` and `h2hsum.py`; the runs are in `h2h/`
+- `trace/` (nsys, `analyze.py`, `gaps.py`)
+- `ncu/`, `ncusum.py`, `ncusum.txt`
+- `fill.sh`, `fill.c135/`, `fill.c148/`
+
+### Against cado-gpu
+
+The method is finding 137's (`work/h2h-20261029/run.sh`): finding 127's
+commands and q ranges, cado-gpu's small-prime skip off (equal yield),
+Windows clock. There are three arms, and six rounds in which each arm takes
+each position twice. Medians:
+
+| job | cado-gpu | new `0c7dda1f` | old `7cb58341` |
+|---|---:|---:|---:|
+| c135 | 592,535 rel in 16.41 s: 36,108/s | 603,124 rel in 17.16 s: 35,148/s | 603,124 in 19.91 s: 30,286/s |
+| NFS@Home I16 | 23,292 rel in 57.05 s: 408.3/s | 23,465 rel in 50.48 s: 464.9/s | 23,465 in 54.28 s: 432.3/s |
+
+Relations per second, paired by round:
+
+| job | cado-gpu / new | cado-gpu / old | new / old |
+|---|---|---|---|
+| c135 | **1.031** (0.964-1.065, cado-gpu faster in 4 of 6) | 1.181 (6 of 6) | **1.153** (6 of 6) |
+| I16 | **0.878**: ours 1.139x (cado-gpu faster in 0 of 6) | 0.945: ours 1.058x | **1.076** (6 of 6) |
+
+- **The session matches finding 137's.** cado-gpu against the old binary
+  reads 1.181 at c135 (1.19 then) and 0.945 at I16 (ours 1.058x against
+  1.066x then).
+- **At c135 the two sievers are now within the rounds' noise.** cado-gpu's
+  own six runs spanned 16.22-17.31 s, and ours was faster in two rounds.
+- **new / old against the product of the installs' measured gains:**
+  - c135: 1.153 measured. The emitter (5.1%), the norm gate (2.5%), the
+    degree (1.5%) and the tier cuts (3.2%) multiply to 1.134.
+  - I16: 1.076 measured, against 1.095 from the norm gate (3.2%), the degree
+    (3.0%) and the tier cuts (2.7%). Finding 137 measured the emitter flat at
+    I16.
+- **Relations:** new's are byte-identical to old's on both jobs, and every
+  round's to its arm's first.
+- **bench's own wall per q:** c135 new 2.52-2.62 ms against old 2.91-3.00 ms.
+  I16 new 131.3-131.7 ms against old 143.1-143.4 ms.
+
+### Where the time goes now
+
+nsys CUDA traces of new (`analyze.py`, middle 80% of launches). c135 is
+q [7000000, 7020000) with relations written. C148 is 400 q and I16 60 q,
+both with relations. Share of summed kernel time:
+
+| kernel | c135 | C148 | I16 |
+|---|---:|---:|---:|
+| `k_fill_atomic` | **32.8%** | **29.3%** | 34.8% |
+| `k_apply` | 25.6% | 22.3% | **37.0%** |
+| `k_resieve_scatter` | 9.9% | 16.7% | 8.1% |
+| `k_td` | 8.7% | 7.8% | 6.1% |
+| `k_transform` | 4.8% | 12.1% | 2.4% |
+| `k_fill_rows` | 5.9% | 4.9% | — |
+| `k_classify` | 3.3% | 2.6% | 1.2% |
+| `k_cofac` | 2.6% | (no flush in the window) | 5.2% |
+| card idle | 5.0% | 1.4% | 0.5% |
+
+Against finding 137's c135 trace of the old binary (no relation file, same
+q, so the new run without one is the one to compare), mean time per launch:
+- `k_apply` 594.0 → 482.8 µs (−18.7%)
+- `k_td` 188.9 → 168.4 µs (−10.9%)
+- `k_fill_atomic` 621.5 → 618.7 µs (flat)
+- `k_resieve_scatter` 368.5 → 391.4 µs (+6.2%; it runs 97% overlapped)
+
+The card's idle time rose from 3.2% to 5.4% as the kernels shrank. It is
+spread thin: no kernel-to-kernel gap is above 0.8% of the window.
+
+### What each kernel waits on (ncu)
+
+`ncu --set full --clock-control none`, one kernel per run, 4 launches after
+16 (`k_cofac`: its first 2), at C135, C148 and I16 (`ncusum.txt`). Issue
+active is the share of cycles that issue an instruction. Stalls are the
+share of stalled warps per issued instruction.
+
+- **`k_fill_atomic`: latency-bound.**
+  - Issue active 22-25%, and the SMs run at 12-24% of peak.
+  - long_scoreboard is 78-80% of its stalls on all three jobs: each record's
+    store needs its cursor `atomicAdd`'s result.
+  - Warps active 42-49% of peak, at the 50% cap that 24 one-warp blocks per
+    SM set (finding 76).
+  - About 16 of 32 lanes are active per instruction.
+  - L2 throughput 35% (C135), 61% (C148), 80% (I16). Finding 76 measured
+    69% at c194, where it called the kernel L2-bound.
+- **`k_apply`: issue-bound.**
+  - Issue active 80-82%, warps active 98-99%.
+  - not_selected, wait and long_scoreboard lead its stalls.
+  - long_scoreboard grows with job size: 2.43, 2.96, 3.40 stalled warps per
+    issue, as its L2 traffic rises from 5.6% to 9.2% to 19.6%.
+  - Barrier stall: 1.73, 1.42, 1.23 per issue (13%, 11%, 9%). This falls
+    with job size, so row 10's growth question, which concerned the parked
+    lazy designs (finding 104), does not arise here. The tier cuts raised it
+    (below).
+- **`k_resieve_scatter` at C148:**
+  - long_scoreboard is 67% of its stalls (31% at C135, 29% at I16).
+  - Issue active 38% (57%, 66%).
+  - It is 16.7% of C148's kernel time, against 8-10% elsewhere.
+- **`k_transform`: balanced.** Issue 61%, DRAM up to 52% at I16, with wait,
+  math-pipe throttle and not_selected about equal.
+- **`k_td`:**
+  - wait is 38-47% of its stalls.
+  - 94 registers per thread hold warps active to 21-30% of peak.
+- **`k_cofac` at I16:**
+  - long_scoreboard is 39% of its stalls, with warps active 27%.
+  - It runs with nothing beside it: 16 flushes of 25.6 ms in the trace.
+  - Row 38 closed its tail rounds.
+
+### Wider fill blocks, retimed (finding 76's lever where L2 is not saturated)
+
+Finding 76 found 64- to 256-thread fill blocks slower at c194, the kernel
+being L2-bound there. At C135 the L2 is at 35%, so the question was open.
+`tune.sh` (6 rounds, relations identical, against the installed binary) with
+three arms:
+- **T64x2304:** 64-thread blocks, the same 147,456 threads.
+- **T64x4608:** 64-thread blocks, twice the threads.
+- **T128x1152:** 128-thread blocks, the same threads.
+
+| arm | C135 (2.585 ms/q, spread 4.64%) | C148 (9.670 ms/q, spread 1.86%) |
+|---|---|---|
+| T64x2304 | +2.52%, faster in 2 of 6 | −0.88%, faster in 5 of 6 |
+| T64x4608 | +0.77%, faster in 0 of 6 | −0.31%, faster in 3 of 6 |
+| T128x1152 | +1.75%, faster in 1 of 6 | −1.29%, faster in 5 of 6 |
+
+Both jobs keep the defaults. C135 loses with more resident warps although
+its L2 is far from saturated. C148 leans about 1% toward them, the same size
+as finding 146's C148 lean toward fewer blocks, and below the bar. The fill's
+occupancy is worth about 1% at most on this card.
+
+### `k_apply`'s barrier stall: the tier cuts' side effect, under 1% of wall (2026-11-01, 21:52-21:56)
+
+The first version of this finding compared today's stall with finding 104's
+0.5-0.7 per issue as "2-3x", and guessed at the norm gate and the degree.
+Both were wrong. Finding 104's readings were c183, C194 and AS276, not these
+jobs, and the kept binaries below show the tier cuts did it.
+
+**Where it sits** (`ncusrc/`, `srcb.py`, `srcb2.py`: SourceCounters, 4
+launches, 2026-11-01 21:52). Samples are attributed by address to the
+`BAR.SYNC` before them, as share of each side's not-issued samples:
+
+| barrier (`bench_kernels.cu`) | C135 side 1 | C135 side 0 | I16 side 1 | I16 side 0 |
+|---|---:|---:|---:|---:|
+| 1363, after the small sieve and the bucket add | **12.1%** | **18.3%** | **11.2%** | **10.5%** |
+| 1339, after norm init | 11.1% | 2.2% | 5.7% | 1.9% |
+| 806 and 1190, the tiny table's | 5.5% | not run | 3.7% | not run |
+
+The tables do not run on side 0. ncu labels the 1363 samples line 1170, the
+scan's first read of a parameter, because a stall lands on the instruction
+after the barrier.
+
+**Which change raised it** (`barhist.sh`, `barhist.py`, `barhist.txt`: metrics
+only, 4 launches). One cell per binary, oldest first: barrier stall per
+issue, then issue active. `0c7dda1f` at 64/1024 reproduces `6148a21b`'s
+instruction counts to the digit shown and its stall exactly, so the cuts
+alone account for the step from `6148a21b` to `0c7dda1f`.
+
+| job, side | `6c7c2a84` norm gate | `d7defb03` emitter | `6148a21b` degree | `0c7dda1f` tier cuts | `0c7dda1f` at 64/1024 |
+|---|---:|---:|---:|---:|---:|
+| C135 side 1 | 1.54, 86.4% | 1.53, 86.4% | 1.46, 85.1% | **1.75, 83.4%** | 1.46, 85.1% |
+| C135 side 0 | 1.40, 81.7% | 1.40, 81.7% | 1.33, 80.3% | **1.71, 77.7%** | 1.33, 80.2% |
+| I16 side 1 | 0.96, 88.4% | 0.96, 88.4% | 0.92, 86.6% | **1.25, 85.3%** | 0.92, 86.6% |
+| I16 side 0 | 0.89, 80.8% | 0.89, 80.8% | 0.83, 79.1% | **1.22, 76.7%** | 0.83, 79.0% |
+
+`7cb58341` has no per-side instance. Over both sides it read 1.36 at C135
+and 0.83 at I16, with issue active 89.0% and 89.7%. So side 0 sits about 7
+points (C135) and 9 points (I16) below it since the norm gate. Finding 104
+saw that pattern in the lazy designs at a far larger scale; here it came
+with a net gain.
+
+**What it costs.** The tier cuts removed 8.9% (side 1) and 14.0% (side 0) of
+`k_apply`'s instructions at C135, and it got 7.2% and 11.5% faster. They are
+a net win, and the gap is the lower issue rate. Restoring the issue rate
+`6148a21b` had would save 1.5-3.2% of `k_apply`, or about 0.6-0.8% of wall at
+c135 and I16. That is an estimate from those two columns, not a measurement.
+It is not worth a design: finding 145's sweep already chose these cuts on
+wall.
+
+### C148's `k_resieve_scatter`: the summary's loads, and the coarse filter does not help (2026-11-01, 22:00-22:15)
+
+**Where it waits** (`work/stand-20261101/ncurs/`, `srcr.py`: SourceCounters, 4
+launches). At C148, 64.8% of not-issued samples are long_scoreboard, against
+37.3% at C135. By source line (`td.cuh`):
+
+| line | share of C148's long_scoreboard samples | share of C135's |
+|---|---:|---:|
+| 694, first use of the summary load's result | 42.6% | 24.2% |
+| 696, the survivor bitmap's load | 30.6% | 26.1% |
+| 646, the prime's own record | 15.4% | 32.9% |
+
+Its summary is 256 KB at C148 (2^27 positions, one bit per 64) against 64 KB
+at C135, and its L1 hit rate is 48% against 91%.
+
+**The coarse filter, tried and rejected.** I16 avoids this load with the
+shared-memory filter, which `PIPE_RS_COARSE_MIN` keeps off below 2^29
+positions per slab. The note above that constant says pipelined wall gained
+1-6% at 2^27 and 2^28 on 2026-10-16, so C148 looked held out by a gate set for
+the single-queued path. It is not. `work/rscoarse/` built an sm_120 copy with
+the gate read from the environment, host code only, and `timing.sh` ran it on
+and off, 8 rounds with the order swapped, relations identical to the
+installed binary's in every run:
+
+| job | positions | wall off → on (ms/q) | on / off, paired median | on faster in | resieve off → on (ms) |
+|---|---:|---|---|---:|---|
+| C148 | 2^27 | 9.545 → 9.780 | **1.025** (0.986-1.048) | 2 of 8 | 4.312 → 4.478 |
+| C143 | 2^26 | 4.450 → 4.545 | **1.018** (0.976-1.032) | 1 of 8 | 1.345 → 1.417 |
+| C135 | 2^25 | 2.560 → 2.630 | **1.035** (0.996-1.049) | 1 of 8 | 0.645 → 0.761 |
+
+The gate stands. The likely reason is density. The filter holds one bit per
+2048 positions, and if survivors fall evenly, about 47% of bits are set at
+C148 (41,509 survivors in 65,536 bits), 28% at C143, 31% at C135, and 10% at
+I16 (27,600 survivors a slab in 262,144 bits). So it passes about half of
+C148's steps, and those pay both loads. That is a calculation, not a
+measurement of the filter's pass rate. The note above `PIPE_RS_COARSE_MIN`
+still reads as if 2^27 gains; it should say otherwise when that code is next
+touched.
+
+**`UNROLL` 8, tried and rejected (2026-11-02, 06:26-06:41).** More summary
+loads in flight is `td.cuh`'s own fix for latency, and the pipeline's 4 came
+from the single-queued sweep. `work/rsunroll/` built an sm_120 copy that runs
+either depth from the environment, on both the plain walk and the coarse
+filter's. In isolation at C148 (ncu, 4 launches) 8 costs registers:
+
+| | `UNROLL` 4 | `UNROLL` 8 |
+|---|---:|---:|
+| registers per thread | 40 | 48 |
+| register limit, blocks per SM | 6 | 5 |
+| warps active, % of peak | 71 | 57 |
+| long_scoreboard stalls per issue | 14.9 | 11.0 |
+| instructions | | +7.0% |
+| duration, mean µs | 1,615 | 1,810 (+12.0%) |
+
+In the pipeline, 8 rounds with the order swapped, relations identical to the
+installed binary's in every run, host load 2.2-2.7:
+
+| job | wall, 4 → 8 (ms/q) | 8 / 4, paired median | 8 faster in | resieve, 4 → 8 (ms) |
+|---|---|---|---:|---|
+| C148 | 9.730 → 9.760 | **1.007** (0.995-1.097) | 2 of 8 | 4.396 → 4.563 |
+| C143 | 4.495 → 4.500 | **1.004** (0.978-1.016) | 2 of 8 | 1.336 → 1.476 |
+| C135 | 2.570 → 2.610 | **1.016** (0.996-1.054) | 1 of 8 | 0.629 → 0.708 |
+| I16 | 132.80 → 135.83 | **1.020** (0.994-1.091) | 1 of 8 | 14.243 → 17.700 |
+
+The stalls per issue fall, as intended, but the lost warps take back more
+than the extra loads in flight give. `UNROLL` 4 stands. With the coarse filter
+out too, C148's resieve has no cheap lever left.
+
+### Next
+
+1. **Fill is the largest kernel and the least touched.** Taken up by finding
+   148: it is bound by L2 request rate, and no large win is left on this card.
+
+## Finding 148 — what binds fill, and what a redesign can buy: `k_fill_atomic` is bound by L2 request rate, and its cost is additive per request. Warps, cursor spacing and fill beside apply do not help. Fill's largest stage gains do not reach wall: one launch for both tiers takes 12-18% off isolated fill and 18-24% off the fill stage on single-slab jobs, but −0.4 to −3.6% off wall. A gcd skip on 5 and 7 is −1.4 to −1.6% on multi-slab jobs. No large fill win is left on this card
+
+**Date:** 2026-11-02, 06:48-09:44. Card free, no client, host load 1-3.
+Everything was measured on sm_120 copies in `work/fillprof/`; the tree and
+`bench/bench` are untouched. Relations were compared with the installed
+`0c7dda1f` in every timed run, 0 differed. Scripts and logs there:
+`prof.sh`, `cut.sh`, `lab.sh`, `bothtime.sh`, `both2time.sh`, `skiptime.sh`,
+`gsh.sh`, `ovltime.sh`.
+
+### What binds it
+
+**Warps do not.** ncu, isolated launch, us, side 1 / side 0, with warps active
+going from about 45% to about 85%:
+
+| job | 32 x 4608 | 64 x 2304 | 128 x 1152 |
+|---|---:|---:|---:|
+| C135 | 643 / 470 | 667 / 491 | 658 / 580 |
+| C148 | 2,357 / 1,309 | 2,511 / 1,346 | 2,503 / 1,340 |
+| I16 | 8,342 / 4,176 | 9,114 / 4,767 | 8,602 / 4,857 |
+
+**The tail mostly does not, above `--fill-rows` 8.** Moving the cut takes the
+smallest moduli out of the walk, and its time then falls with its work, at
+about 85M warp instructions per ms on side 1 at both C148 and I16. Finding
+107's tail is real below that and at C135 still costs some warps.
+
+**The fill lab** (`k_fill_lab`, launched after each real fill on its inputs
+with scratch outputs, so the pipeline and relations are untouched) takes the
+memory operations out one at a time. Share of a normal launch:
+
+| | C135 | C148 | I16 |
+|---|---:|---:|---:|
+| side 1, walk only | 21% | 21% | 16% |
+| side 1, walk + no-return atomic | 55% | 59% | 53% |
+| side 1, walk + atomic with its result used | 71% | 68% | 57% |
+| side 1, normal | 100% | 100% | 100% |
+| side 0, walk only | 34% | 33% | 25% |
+| side 0, walk + gate load | 79% | 79% | 83% |
+| side 0, normal | 100% | 100% | 100% |
+
+So time adds up per request. Waiting for the atomic's result is 4-16 points;
+sending it is 34-38. The store is 29-43. On side 0 the gate probe is 45-58% and
+every record together about 20%. L2 throughput on a normal launch is 40-76% on
+side 1 and 29-82% on side 0, and adding warps does not raise it. A store-only arm with the
+slot scattered inside its region was 3.6 to 12 times slower: appends are what
+keep the stores cheap.
+
+**Cursor contention does not, here either.** Finding 80 ruled it out at c194
+scale. Spacing the cursors 64 B to 4 KB apart moved side 1 −4 to +5% at C135
+and C148 and +9 to +24% at I16.
+
+### One launch for both tiers (`k_fill_both`)
+
+The row tier is issue-bound and the walk is L2-bound, so they should share a
+card. `bothedit.py` and `both2edit.py` run them as one kernel, blocks evenly
+interleaved, with the fill's row cut set apart from resieve's and
+`k_rows_walk_next` carrying the walks resieve still needs across slabs.
+
+Isolated, it delivers: C135 1,326 → 1,123-1,157 us per side pair (−13 to
+−15%), C148 4,254 → 3,487-3,756 us (−12 to −18%), best at cut 8-16 and blocks
+of 64-256 threads. Blocks of 32 threads leave the row tier short of warps.
+
+Wall, against the tree's fill, 8 rounds on single-slab jobs at 128-thread
+blocks and 6 on multi-slab jobs at 64:
+
+| job | cut 8 | fill stage, cut 8 | cut 16 | faster at cut 8 |
+|---|---:|---:|---:|---:|
+| C135 | −1.0% | −23.5% | +0.8% | 8 of 8 |
+| C143 | −3.6% | −18.5% | +1.1% | 8 of 8 |
+| C148 | −2.3% | −18.1% | +0.4% | 8 of 8 |
+| C183 | −1.4% | −19.1% | +1.7% | 8 of 8 |
+| I16 | −1.0% | +2.3% | +2.8% | 6 of 6 |
+| C194 | −0.4% | +12.0% | +2.6% | 5 of 6 |
+| SNFS301 | −1.6% | +1.2% | +1.6% | 6 of 6 |
+
+Two things limit it. On one-slab plans `--fill-ahead` has side 1's fill beside
+the rest already, so it is off the chain, and a faster fill mostly moves idle
+time. And fill's wider blocks hold warps its neighbours want: in the c135 trace
+`k_td` went 168 → 247 us per launch. Narrower blocks on single-slab jobs were
+not wall-timed. At multi-slab jobs the row tier costs more, since a row spans
+four regions, and it needs `k_rows_walk_next`.
+
+The identity gate caught one bug here: a fixed-point block ratio rounded down
+dropped the last row block, and C135 lost 3 of 28,189 relations. Rounded up, 16
+arms on each of four jobs and 5 on each of three were identical.
+
+### Cheaper levers
+
+**Skipping 5 | gcd(i,j) and 7 | gcd(i,j)** in fill takes about 5.5% of records
+and gate probes away; `k_intersect_compact`'s test rejects those positions
+anyway. Relations identical. Wall, 6 rounds: I16 −1.4%, SNFS301 −1.6% (6 of 6
+each), C135 +0.2%, C148 +0.3%. Adding 11 and 13 gives nothing more.
+
+**`--fill-gate-shift`**, from 3 (`tune.sh`, 6 rounds): C148 −1.05% at 1
+(adopted by its rule), I16 −0.67% at 2, C135 flat. 0 is +28.4% at I16. It differs
+by job, so it belongs in `tune.sh`'s grid, not a new default.
+
+### Fill beside apply: no
+
+I16 runs 84% of the time with one kernel on the card, so taking fill off the
+chain, as `--fill-ahead` does for one-slab plans, looked like the big lever, and
+memory allows it (0.90 GB against 6.49 GB free). `ovledit.py` priced it first:
+an extra side-1 fill into scratch beside each slab's apply. A fill that shares
+the card costs nothing; one that does not costs its ~33 ms/q on the chain.
+
+| extra wall, ms/q | I16 | C194 | SNFS301 |
+|---|---:|---:|---:|
+| default priority, 3 blocks of apply | +30.0 | +28.6 | +28.2 |
+| default priority, 2 blocks | +30.0 | +28.7 | +28.5 |
+| greatest priority, 3 blocks | +29.0 | +28.4 | +28.3 |
+| greatest priority, 2 blocks | +28.8 | +28.5 | +27.9 |
+
+At default priority the trace shows why: the fill starts when apply has
+dispatched its last block (finding 134), so they run in turn. At greatest
+priority they start together and the fill is 96% overlapped, but apply goes
+from about 9.5 to 17.0 ms: it barely moves while the fill runs. Two blocks of
+apply cost +8.0 to +10.3% of wall and change nothing else. So a fill-ahead for
+multi-slab plans would save about 3%, not the side-1 fill's 25% of wall.
+
+### Not tried
+
+A buffered two-level partition (hits sorted in shared memory, whole sectors
+written, one atomic per batch) is the design that attacks requests per record.
+Against this data it looks poor: side 1 is off the chain on one-slab plans, and
+on multi-slab plans its extra pass over 0.9 GB meets the DRAM-bound regime of
+finding 81. An estimate, not a measurement.
+
+### An outside review's three follow-ups (ChatGPT, relayed by Kyle, same day)
+
+It checked this finding's numbers against the logs and proposed a control, a
+factorial and one new probe. All three ran from one sm_120 binary
+(`comboedit.py`, `matrix.sh`, `msum2.py`), relations identical in every run.
+
+**A control at cut 8, and narrower blocks** (`matrix1.txt`, 6 rounds; Firefox
+reached 23% of the 3D engine right after this run, so read it for direction):
+
+| arm | C135 | C143 | C148 |
+|---|---:|---:|---:|
+| separate kernels, fill cut 8 | +1.6% | +1.9% | +2.4% |
+| one launch, 32-thread blocks | +2.3% | +0.4% | +2.1% |
+| one launch, 64-thread blocks | −1.5% | −5.2% | −3.4% |
+| one launch, 128-thread blocks | −1.9% | −4.9% | −4.5% |
+
+The gain is the merge, not the cut: raising the cut alone loses. 64 and 128
+threads are level, and 32 loses, so `k_td`'s slowdown is not what limits it.
+
+**Dropping both-even positions before resieve's summary load**, the review's
+new idea. `k_resieve_scatter` loaded the summary for positions that can never
+be survivors. The test sets such an `xs[u]` to `NONE` during the walk (`rs1`),
+and also 3 | gcd(i,j) (`rs2`), with no extra register held. At C148 registers
+stay 40, 6 blocks per SM, and summary and bitmap loads fall 15% and 21%, but
+instructions rise 30% and isolated time does not fall (1,647 → 1,696 and 1,671
+us). Wall (`matrix3.txt`, 6 rounds):
+
+| arm | C135 | C143 | C148 | I16 | SNFS301 | C194 |
+|---|---:|---:|---:|---:|---:|---:|
+| `rs1` | +2.1% | +0.3% | −0.1% | +0.8% | +0.9% | −0.7% |
+| `rs2` | +1.2% | −0.1% | −0.5% | +0.3% | +0.5% | −0.1% |
+
+Closed: fewer loads, no less wall.
+
+**The factorial.** A first run (`matrix2.txt`) had rounds spread ±5-11% with
+Firefox on the card, so the arms were rerun on all six jobs with Windows GPU
+use logged each round (`matrix4.txt`; nothing above 0.5% but one sample at 3.8%).
+Wall, paired median, rounds faster:
+
+| arm | C135 | C143 | C148 | I16 | SNFS301 | C194 |
+|---|---:|---:|---:|---:|---:|---:|
+| one launch (128) | −0.4%, 4/6 | **−3.4%, 6/6** | **−3.4%, 6/6** | −1.2%, 4/6 | −1.9%, 5/6 | −0.9%, 5/6 |
+| gcd skip on 5, 7 | +1.0%, 1/6 | +0.8%, 0/6 | +0.1%, 2/6 | −1.2%, 5/6 | −1.9%, 6/6 | −1.8%, 5/6 |
+| both | −0.6%, 3/6 | −1.8%, 4/6 | −3.0%, 6/6 | −1.5%, 6/6 | −3.2%, 6/6 | −0.6%, 4/6 |
+
+The two do not add, and they suit different plans: the merge pays on one-slab
+plans, the skip on multi-slab ones and costs up to 1% on one-slab plans. Both
+together beat the better single arm at I16 and SNFS301 and lose at C194.
+
+### Next
+
+Kyle took all three: the gcd skip on multi-slab plans, the one launch on
+one-slab plans (by quantity the small jobs are the standalone client's), and
+`--fill-gate-shift` in `tune.sh`'s grid. Finding 150.
+
+## Finding 149 — the first `tune.sh` report from another generation: on a rented RTX 3060 (sm_86) the tier defaults hold, and `--fill-blocks 18432` wins four jobs of four, up to −5.26% at C194, the top of the grid. The 5070 prefers 4608. The optimum may lie past 18432
+
+**Date:** 2026-11-02, Kyle, rented RTX 3060, `5996c23f-dirty`, bench `b78b2f70`,
+driver 12.2, 6 rounds. Evidence: `work/tune3060/report.txt`.
+
+Wall against the defaults, paired median, rounds faster:
+
+| arm | C143 | C183 | C194 | c147 |
+|---|---:|---:|---:|---:|
+| default, ms/q (spread) | 11.515 (1.04%) | 141.480 (0.09%) | 712.890 (0.30%) | 20.715 (1.26%) |
+| block cut 40 / 48 / 64 | +0.09 / +1.34 / +2.43 | +0.08 / +0.31 / +0.67 | +0.10 / +0.13 / +0.62 | +0.19 / +0.39 / +1.21 |
+| warp cut 128 / 384 / 512 / 1024 | +0.17 / +0.22 / +0.35 / +1.65 | +0.14 / +0.08 / +0.07 / +0.46 | +0.09 / +0.00 / +0.08 / +0.33 | +0.19 / +0.10 / +0.19 / +0.72 |
+| fill 1152 | +1.78 | +4.08 | +3.99 | +4.05 |
+| fill 2304 | +0.65 | +1.82 | +1.56 | +1.62 |
+| fill 9216 | −0.69, 5/6 | +0.07 | −0.13, 6/6 | −0.12 |
+| **fill 18432** | **−1.35, 6/6, adopted** | **−1.72, 6/6, adopted** | **−5.26, 6/6, adopted** | −1.23, 6/6, kept |
+
+**The tier cuts:** no arm beat 36 and 256 on any job, so finding 145's defaults
+hold on sm_86 as on sm_120. Raising either cut costs the same way on both.
+
+**The fill grid:** more blocks help on this card, and the curve does not turn
+over inside the grid. On the 5070 18432 is slower (+0.78% at C135, +1.32% at
+C148, tune.c135 and tune.c148), so this is the card, not the jobs. No code path
+changes at 18432 (`fblocks` is only the launch size), and why 9216 is flat
+while 18432 is not, by 5% at C194, is not known.
+
+**The rule:** c147's −1.23%, 6 of 6, was kept out by a spread of 1.26%. Finding
+146 found that drift common to all arms inflates the spread but changed no
+verdict; here it does.
+
+The 5070's lead grows with job size: 2.6x at C143, 3.9x at C183, 5.0x at C194.
+
+### After `--fill-merge` (2026-11-03, the same rental, `4583fbc7`)
+
+C143, 6 rounds, default 10.955 ms/q (11.515 before, a different session), spread
+1.19%: `--no-fill-merge` +5.71%, so the merge is worth about −5.4% on sm_86,
+against −2.4% on the 5070. `--fill-blocks` 18432 +1.37%, 36864 +2.28%, 73728
++3.83%, all 0 of 6. The merge has taken the two-launch fill's −1.35%, and the
+default stands at C143 on this card.
+
+C194, 6 rounds, default 693.070 ms/q (712.890 before, a different session),
+spread 0.35%. It has no merge, so the fill grid's gain stands and grows:
+`--fill-blocks` 9216 −0.21%, 18432 −5.21%, **36864 −8.53%**, all 6 of 6, and
+36864 is the top of the grid. 2304 +1.67%, 1152 +4.06%. The tier cuts hold again.
+`--fill-gate-shift` 4 −0.49% (6 of 6), 2 +1.72%, 1 +4.84%. Why a multi-slab plan
+on this card wants so many more blocks than the 5070 does is not known.
+
+C194 past the grid (`tune.3060.c194.b`, 6 rounds, default 693.345 ms/q, spread
+0.36%): `--fill-blocks` 36864 −8.42%, 73728 −12.71%, **147456 −16.50%**, all 6
+of 6. The curve has still not turned.
+
+The first C194 run's outputs put the gain in fill. Means per q, which overlap
+under `--q-pipeline`:
+
+| | wall | fill | apply |
+|---|---:|---:|---:|
+| 3060, default | 687 | 465 | 172 |
+| 3060, 36864 | 628 | 403 | 161 |
+| 5070, default (finding 150, 30 q) | 136.5 | 50.2 | 60.3 |
+| 3060 / 5070 | 5.0x | 9.3x | 2.8x |
+
+Apply scales with the card and fill falls much further. The plan targets 32768
+bucket regions per slab, so 4 MB of open lines, against this card's 2 MB of L2
+(28 SMs, banner) and the 5070's 48 MB. Finding 1's footprint rule is the leading
+suspect, not confirmed. The card has 11.76 GB.
+
+To the cap (`tune.3060.c194.c`, 13:55, load 0.48, default 693.330 ms/q, spread
+0.17%), all 6 of 6:
+
+| `--fill-blocks` x threads | threads | entries per thread, side 1 / side 0 | wall |
+|---|---:|---:|---:|
+| 147456 x 32 | 4.7M | 2.8 / 1.9 | −16.52% |
+| 294912 x 32 | 9.4M | 1.4 / 0.95 | −18.26% |
+| **589824 x 32** | 18.9M | 0.70 / 0.48 | **−19.02%** |
+| 1048576 x 32 | 33.6M | 0.39 / 0.27 | −18.50% |
+| 36864 x 128 | 4.7M | 2.8 / 1.9 | −13.36% |
+
+The bucketed entries are 13,153,734 (side 1) and 8,967,916 (side 0), from the
+banner. **The curve turns at the first grid that gives every entry its own
+thread on both sides.** Past it, idle blocks cost 0.5%. So the gain comes from
+the grid-stride loop running once, not from blocks as such. At the same 4.7M
+threads, 128-thread blocks keep most of it (−13.36% against −8.42% for 36864 x
+32) but lose 3.2 points to 32-thread blocks. Why one entry per thread pays this
+much here is not known.
+
+C183, one slab and merged (`tune.3060.c183.b`, 14:33, default 145.875 ms/q,
+spread 0.36%), all 6 of 6: 36864 −3.33%, 147456 −6.03%, 589824 −6.30%. Its
+bucketed entries are 7,601,776 and 3,953,784, so 147456 x 32 covers side 0, and
+589824 x 32 covers both. **This gain does not need several slabs.** Across the
+three jobs on this card, it follows the open-line footprint:
+
+| job | bucket regions | open lines | bigger grids |
+|---|---:|---:|---|
+| C143 | 8192 | 1 MB | lose (+2.28% at 36864) |
+| C183 | 32768 | 4 MB | −6.30% at 589824 |
+| C194 | 32768 per slab | 4 MB | −19.02% at 589824 |
+
+All three are against 2 MB of L2. The default is 3.1% above 2026-11-02's 141.480
+(`b78b2f70`, before the merge, another session). C143 and C194 came out faster
+across the same change. The 3060 has no M0 arm on C183, and its merged walk
+runs 128-thread blocks, which lost 3.2 points at C194.
+
+C183 with the merge off (`tune.3060.c183.c`, 14:49, default 145.955 ms/q,
+spread 0.40%), all 6 of 6:
+
+| arm | wall |
+|---|---:|
+| `--no-fill-merge` | −2.67% |
+| `--fill-blocks 589824` (merged) | −6.34% |
+| **`--no-fill-merge --fill-blocks 589824`** | **−9.86%** |
+
+Stage 2 timed the same flags again: −9.89%. **On this card the merge costs C183
+2.7% even at the default grid.** It is worth −5.4% at C143 here and −1.0% at
+C183 on the 5070 (finding 150). At the big grid the two-launch fill beats the
+merged one by 3.5 points. That fits C194's T128 result: the merged walk runs
+128-thread blocks, and at the same thread count those lose about 3 points to 32.
+So the rule a small-L2 card wants at C183 is no merge plus about one entry per
+thread. At C194, which has no merge, it is just the grid.
+
+Stage 2 had combined `F589824` and `M0F589824` into `--fill-blocks 589824
+--no-fill-merge --fill-blocks 589824`. `tune.sh` took each arm's first flag as
+its knob. It now treats any two arms that share a flag as one knob, keeping the
+larger gain, so this run would have recommended `M0F589824` without a stage 2.
+
+### The 5070 on C194 at the same grids: it loses
+
+2026-11-03 09:52, installed `2c0b13b8`, `work/tune5070.c194.big`. The CPU was
+busy (ECM and msieve, load 22 on 16 threads) and the spread was 5.54%. Windows
+GPU use was dwm and a browser, 0.3-1.1% (pid 8660 in the log is `vmwp`, which is
+bench itself). Default 145.040 ms/q:
+
+| arm | wall | rounds faster | sieve, both sides | TD + classify, wall |
+|---|---:|---:|---:|---:|
+| default | — | — | 112.75 | 101.64 |
+| 18432 | +1.13% | 1 of 6 | 111.68 | 101.31 |
+| 147456 | +1.65% | 2 of 6 | 113.23 | 105.14 |
+| 589824 | **+4.49%** | 0 of 6 | 104.71 | 111.76 |
+| 36864 x 128 | +0.35% | 2 of 6 | 112.01 | 102.59 |
+
+(Stage columns are means per q; they overlap under `--q-pipeline`.)
+
+At 589824, the sieve is 8 ms faster even here, and fill and apply both drop
+(48.2 and 52.7 ms against 50.2 and 58.7). But trial division, which runs beside
+the sieve, is 10 ms slower. A likely reason is finding 134's dispatch order: a
+launch waits behind another launch's undispatched blocks, and this grid queues
+589,824 of them. On the 3060 fill is two thirds of wall, so the trade pays. On
+the 5070 it doesn't. **A grid sized from the entry count cannot be the default
+on every card.** One rule that fits both cards so far is open-line footprint
+against L2. That would put most Turing and Ampere cards (2-6 MB of L2) on the big
+grid and Ada and Blackwell (24 MB and up) on 4608. Two cards don't establish it.
+
+### The RTX 4070 SUPER (sm_89, 48 MB of L2): C194 gains, C183 keeps the defaults, and C143 wants a higher warp cut
+
+2026-11-03 15:21-15:56, Kyle, rented, `0f8ae275` clean (bench `1eb307f0`),
+driver 13.3, 6 rounds, load about 1. Banner: 56 SMs, 48 MB of L2. Evidence:
+`work/tune4070s/report.txt`.
+
+| job, default ms/q (spread) | arm | wall | rounds faster |
+|---|---|---:|---:|
+| C194, 217.775 (0.37%) | `--fill-blocks` 18432 | −0.77% | 6 of 6 |
+| | 147456 | −3.56%, adopted | 6 of 6 |
+| | **589824** | **−4.17%, adopted** | 6 of 6 |
+| C183, 42.980 (0.21%) | `--no-fill-merge` | +3.34% | 0 of 6 |
+| | `--fill-blocks` 147456 | +0.12% | 0 of 6, 1 tied |
+| | 589824 (merged) | +2.08% | 0 of 6 |
+| | `--no-fill-merge --fill-blocks 589824` | +2.56% | 0 of 6 |
+| C143, 5.290 (0.00%) | `--ss-warp-cut` 128 / 384 / **512** / 1024 | +5.29 / −1.51 / **−1.70** / −0.95% | 0 / 6 / 6 / 6 of 6 |
+| | `--ss-block-cut` 40 / 48 / 64 | +0.09 / +0.95 / +1.70% | 0 of 6 |
+| | `--fill-blocks` 1152 / 2304 / 9216 / 18432 / 36864 | 0.00 / −0.19 / +0.66 / +0.95 / +1.51% | 0 / 5 / 0 / 0 / 0 of 6 |
+| | `--fill-gate-shift` 1 / 2 / 4 | +0.76 / +0.28 / +1.32% | 0 of 6 |
+| | `--no-fill-merge` | +3.50% | 0 of 6 |
+
+C194 recommends `--fill-blocks 589824`, C143 `--ss-warp-cut 512` (W384 and W512
+are one knob; W1024's 0.95% is under the 1% bar). C183 keeps the defaults.
+
+The same arms on the three cards:
+
+| arm | 3060, 2 MB | 4070S, 48 MB | 5070, 48 MB |
+|---|---:|---:|---:|
+| C194, `--fill-blocks 589824` | −19.02% | −4.17% | +5.83% quiet, +4.49% at load 22 |
+| C183, `--no-fill-merge` | −2.67% | +3.34% | about +1.0% (finding 150) |
+| C183, merged 589824 | −6.34% | +2.08% | not timed |
+| C183, `--no-fill-merge` + 589824 | −9.86% | +2.56% | not timed |
+| C143, `--no-fill-merge` | +5.71% | +3.50% | about +2.4% (finding 150) |
+
+**The footprint rule fails at C194.** Its 4 MB of open lines fit in 48 MB of L2
+twelve times over, and the big grid still wins every round. At C183 the rule
+still fits: the 4070S keeps the merge and the default grid. With the merge off,
+the big grid is worth 0.75% here against `--no-fill-merge` alone, and 7.4% on the
+3060. So most of the 3060's gain at both jobs follows its 2 MB of L2. Part of
+C194's gain does not.
+
+**The two 48 MB cards disagree at C194, and the cause is the card, not the
+load.** The 4070S gains 4.17%. The 5070 lost 4.49% under load 22 (spread 5.54%),
+so it was rerun on a quiet box. The rerun was at 2026-11-03 11:55, with the same
+installed `2c0b13b8` and the same arms. Load was 3 (two ECM threads), and
+Windows GPU use was dwm at about 1% and Firefox at 0-4.4%. Spread 2.24%,
+`work/tune5070.c194.quiet`. Default 139.925 ms/q. It loses by more, and in every
+round:
+
+| arm | wall | rounds faster | sieve | fill | apply | TD wall | TD on device |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| default | — | — | 115.79 | 50.54 | 60.91 | 102.66 | 95.63 |
+| 18432 | +1.30% | 0 of 6 | 115.19 | 51.54 | 59.29 | 105.42 | 99.33 |
+| 147456 | +3.01% | 0 of 6 | 117.25 | 53.83 | 58.99 | 107.85 | 100.46 |
+| 589824 | **+5.83%** | 0 of 6 | 106.91 | 48.99 | 53.59 | 115.94 | 99.44 |
+| 36864 x 128 | +1.19% | 0 of 6 | 114.90 | 51.80 | 58.82 | 104.98 | 98.13 |
+
+Stage columns are means per q from `work/tune4070s/stages.sh`. They overlap
+under `--q-pipeline`, and each includes the time it shares the card with the
+other q.
+
+At 589824, the sieve is 8.9 ms faster, mostly in apply (−7.3 ms, against −1.5 in
+fill). Trial division beside it is 13.3 ms slower, and 3.8 ms of that is in its
+device-timed kernels. The loaded run made the same trade (sieve −8.0, TD +10.1),
+but there TD's device time fell 1.2 ms. So neither run separates TD waiting
+from TD working. Finding 134's dispatch order is still the likely reason, but it
+is not measured. On the 4070S, trial division does not pay (below).
+
+**C143's warp cut is the first tier cut to differ by card.** Moving moduli 256
+to 512 from a thread per entry to a warp per entry wins every round on the
+4070S. On the 3060, 384 and 512 cost +0.22% and +0.35% here. On the 5070 they
+were not adopted at C135 or C148 (finding 146). That is one job on one card. C147
+on the same card would show whether it holds beyond C143.
+
+The 4070S is 1.22x behind the 5070 at C143 (same job line), and about 1.5x at
+C194. The multi-slab job is where the 5070's lead is largest.
+
+### The 4070 SUPER's warp cut: finding 145's 256 costs Ada 2.0-6.7%. The best is 1024, and 768 at C143, and it adds to the big fill grid at C194
+
+There were two rentals' worth of runs on 2026-11-03 (rental clock): 16:51-17:22
+and 19:19-19:42. Both used the same rental and build, 6 rounds, spread
+0.09-0.33%. The stage means for every 4070S run are in
+`work/tune4070s/report.txt`. Where an arm ran twice, both results are given
+(a / b).
+
+| job (region), default ms/q | 128 | 384 | 512 | 768 | 1024 | 2048 | 4096 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C143 (13), 5.290 | +5.29% | −1.51 / −1.42% | −1.70 / −1.70% | **−1.98%** | −0.95% | — | — |
+| C147 (14), 9.190 | +4.68% | −1.63% | −2.56% | — | **−2.94 / −2.83%** | −1.85% | +1.90% |
+| C183 (14), 43.090 | — | −1.68% | −2.75% | — | **−3.52 / −3.46%** | −2.23% | +0.84% |
+| C194 (14), 217.995 | — | −3.10% | −4.92% | — | **−6.64 / −6.71%** | −6.65% | −5.29% |
+
+All gains and all losses held in 6 of 6 rounds, and repeats agree within 0.11
+points. **The curve turns at 1024 on the three region-14 jobs.** At C194 it is
+flat from 1024 to 2048. At C143, with region 13, it turns at 768.
+`--ss-warp-cut 1024 --fill-blocks 589824` at C194 is **−10.85%** (6 of 6),
+which is the sum of −6.71 and −4.17, so the two knobs add. Its fill is 74.19 ms
+and its apply 83.12 ms, against 92.78 and 86.23 at 1024 alone.
+
+C147's full grid
+otherwise keeps the defaults: the block cuts lose (+0.05 to +0.76%), the fill
+grid ties or loses, the gate shift loses, and the merge is worth 5.0%.
+
+**The gain is in apply,** where the small sieve runs. Means per q at 1024 against
+the default (512 at C143):
+
+| job | apply | fill | TD wall |
+|---|---:|---:|---:|
+| C143 | 2.353 → 2.255 (−4.2%) | 3.777 → 3.774 | 4.05 → 3.96 |
+| C147 | 4.656 → 4.169 (−10.5%) | 6.220 → 6.088 | 7.16 → 6.90 |
+| C183 | 18.57 → 16.98 (−8.5%) | 26.53 → 26.69 | 32.91 → 31.69 |
+| C194 | 102.00 → 86.30 (−15.4%) | 91.81 → 92.90 | 167.90 → 156.70 |
+
+This reverses finding 145 on this card. That finding lowered the warp cut from
+1024 to 256 on the 5070, where 2048 and 4096 lost 0.9-8.1% at four jobs. On the
+3060, 1024 loses 0.33-1.65% (finding 149's first table). So Ada wants the
+opposite of Ampere and Blackwell, and by more as the job grows. Finding 145
+found 256 best on the 5070 at both region 13 (C135, C143) and region 14 (C148,
+I16). On the 4070S, the one region-13 job turns lower. At a cut of m, a
+thread-tier entry walks about region/m positions, so a doubled region at the
+same cut gives each thread twice the walk, which would explain it. But C143 is
+the only region-13 job, and it also differs in `--logI`, `--J` and the q side,
+so the region is a guess, not a finding (noted 2026-11-04, on a GPT review).
+C143 at `--region 14`, or C147 at `--region 13`, would separate them.
+
+One lead, not tested, comes from Kyle's question about integer rate. The
+thread tier walks one modulus per thread, a loop of adds, compares and
+shared-memory updates. Blackwell's SMs do 32-bit adds at twice Ada's rate per
+clock (NVIDIA's claim; IMAD did not double). If that holds, a thread-per-entry
+walk costs Ada relatively more, and moving moduli into the warp tier pays
+there. The 3060 has Ada's rate per SM, and it does not gain.
+
+**Tested on the 3060 with fill out of the way (2026-11-04, `tune.3060.c194.w`
+and `.c183.w`, bench `4583fbc7`, 6 rounds, spread 0.14-0.19%, load 0.1-1.1):
+the warp cut still loses, and apply is where it loses.** An earlier objection
+was that the 3060's slow fill might hide apply. With the big grid, fill is half
+its default size, and:
+
+| job, arm | wall vs default | apply ms |
+|---|---:|---:|
+| C194 `--fill-blocks 589824` | −18.90% | 136.02 |
+| + `--ss-warp-cut 512` | −18.83% | 136.60 |
+| + `--ss-warp-cut 1024` | −18.55% | 138.25 |
+| C183 `--no-fill-merge --fill-blocks 589824` | −9.86% | 35.36 |
+| + `--ss-warp-cut 512` | −9.79% | 35.49 |
+| + `--ss-warp-cut 1024` | −9.46% | 35.93 |
+
+At 1024, apply rises 1.6% at both jobs; on the 4070S it fell 15.4% at C194.
+Ampere has Ada's integer rate per SM, so the integer rate does not explain why
+Ada wants the higher cut, and the cause is open. An ncu pipe breakdown of
+apply at 256 and 1024 on an Ada card is still the way to find it. The repeats
+agree with the earlier 3060 runs: C194 589824 −18.90% (−19.02% before), C183
+`--no-fill-merge` 589824 −9.86% (−9.86%).
+
+**The 4070S's fill grid at C194, by stage:** at 589824, fill falls from 91.68
+to 73.26 ms (−20%), apply is level (101.84 to 99.54), and trial division's wall
+does not move (167.53 to 167.78). The 5070 at the same grid gains 1.5 ms in fill
+and loses 13.3 ms in trial division. At the default grid, the 4070S's stages
+against the quiet 5070 run are: fill 1.81x, apply 1.67x, TD on device 1.57x,
+wall 1.57x. No stage stands out, so trial division shows no separate
+integer-rate gap. Fill is the stage furthest behind, and it is the one the big
+grid recovers.
+
+**Clocks (run3, sampled every 30 s):** under load, the SM ran at 2565-2745 MHz,
+mostly 2700-2745. The 4070S's rated boost is 2475. Memory ran at 10251 of 10501
+MHz, power at 184-216 W of the stock 220 W limit, and the card at 61-71 °C. The
+card is not throttled. With 56 SMs, it has about 9% more SM cycles per second
+than the 5070 (48 SMs at 2887-2925 MHz).
+
+So clocks do not explain the 1.57x gap at C194. With both knobs set it closes
+to 1.40x: at C194 that run's wall is 191.61 ms against the quiet 5070's 137.14
+(means). Fill is 1.47x and apply 1.42x. The bandwidth ratio is 672 / 492 GB/s =
+1.37x at the clock seen. **That the rest is close to the bandwidth ratio does
+not show it is bandwidth** (corrected 2026-11-04, on a GPT review). No DRAM
+throughput was read on either card, and apply, which reads buckets from DRAM
+but sieves in shared memory, is nearly as far behind as fill. An ncu memory
+throughput read of fill and apply on both cards would test it. C143 runs 1.20x
+behind.
+
+At C183, the merged 589824 cuts fill from 26.49 to 18.61 ms, but wall rises 2.1%
+and TD's wall rises 3.4 ms. Under `--q-pipeline` the stage times include
+sharing the card, so the two may just have traded the card's time.
+
+### Next
+
+1. A warp-cut default per arch, Kyle's call. The warp cut is host-only
+   (finding 146), so the resolver can pick it from the device's compute
+   capability. sm_86 keeps 256: the 3060 loses at 1024 with or without the
+   big grid. For sm_89 the 4070S supports 1024, and 768 at C143. A single
+   1024 still beats 256 on all four jobs (−0.95% at C143). Other Ada cards have
+   the same SM, which is what apply exercises, but this is one card, and the
+   fill grid showed that L2 and bandwidth can flip a result. A second Ada card
+   (a 4060 Ti or a 4090) on the warp-cut arms should agree before a default.
+2. Another small-L2 card (an RTX 3070 or 3080 at 4-5 MB, or a Turing card) on
+   C183 and C194 at 4608, 147456 and 589824, with C183 also run with
+   `--no-fill-merge`.
+3. At C194 the big grid now wins on sm_86 and sm_89 and loses on sm_120, with
+   one card of each. An opt-in `--fill-blocks` mode sized from each side's
+   entry count would let every report time one entry per thread directly. It
+   needs Kyle's go-ahead. Defaults per arch still wait for several reports that
+   agree.
+
+## Finding 150 — finding 148's three, landed: `--fill-merge` on one-slab plans, `--fill-skip57` on plans of several slabs per q, and `tune.sh`'s larger grid. Against the installed `0c7dda1f`, wall is −0.6 to −3.6% across eight jobs, relations byte-identical. Built and gated as fat `2c0b13b8` (`work/fillmerge/`), after Kyle's code review; installed 2026-11-02 17:02, Kyle's call
+
+**Date:** 2026-11-02. Kyle's call after finding 148: by quantity, the small jobs
+are what matters most to the standalone client.
+
+### The change (the tree, uncommitted)
+
+- **`k_fill_merged`** (`bench_kernels.cu`): the row tier and the walk as one
+  launch, each block one or the other, evenly interleaved by plain integer
+  division. The bodies of `k_fill_atomic` and `k_fill_rows` became
+  `fill_walk_thread` and `fill_rows_warp`, which all three call, so nothing is
+  duplicated.
+- **`--fill-merge` / `--no-fill-merge`**, on wherever the row tier is, off under
+  `--fill-concurrent`, and off, with the reason printed, at several slabs per q.
+  **`--fill-merge-cut N`** (default 8) is the fill's row tier alone, never below
+  `--fill-rows`; `pside_t.nrow_fill` holds it, and `nrow` stays resieve's.
+  Blocks are 128 threads; `--fill-threads` overrides that. The walk keeps its
+  `--fill-blocks` x `--fill-threads` threads either way, so the merge on and off
+  compare one launch against two and nothing else.
+- **`--fill-skip57` / `--no-fill-skip57`**, on at several slabs per q, needing
+  `--sieve-skip 2`. `pos_gcd_57` in both fill kernels, by a `skip57` argument of
+  their own.
+- **Every run log** gains `# fill-merge` and `# fill-skip57` lines, written
+  once the plan is known, on or off. `# fill-merge` gives each side's launches
+  and grid, from the same predicate and grid helper the launch uses.
+- **`tune.sh`'s grid:** `--fill-blocks 36864`, `--fill-gate-shift` 1, 2 and 4,
+  and `--no-fill-merge`, for 17 arms. It leaves out arms bench would refuse on
+  the job line, and does not time `--no-fill-merge` on a plan with no merge.
+  Dry-run with the fake bench.
+- **`cofcheck.sh`** gains five identity arms, which also require that a merge
+  arm ran as one launch, and seven refusals. **`fillcheck.sh`** gains seven arms
+  with the same requirement, and every arm now states both new options, so
+  that the new defaults cannot change what they test.
+
+Output is identical at every setting, so neither flag is in the resume
+fingerprint.
+
+### The code review
+
+Kyle ran `/code-review xhigh` on `a9cf9e0e`, which had passed every gate: 14
+findings, no correctness bug, all 14 checked against the code and all hold.
+
+- **Gate holes.** cofcheck's new loop reused one output file and hid bench's exit
+  status, so a failing arm compared the previous arm's file and printed PASS;
+  the tier-cut loop had the same hole. fillcheck's reference ran `--fill-skip57`
+  on slabbed jobs, the only plans where it is the default, so most arms compared
+  it with itself. Neither gate proved `k_fill_merged` ran, and no arm took fixed
+  bands or `--fill-rows` above the cut through it.
+- **Logs that did not match the run.** `# fill-merge` was silent when off, and
+  said on where a side fell back to two launches. The geometry note and the
+  banner gave the two-launch grid.
+- **`tune.sh`.** On a job line with `--no-fill-gate`, the three gate-shift arms
+  failed every round and voided the result. `--no-fill-merge` was timed on plans
+  with no merge, where noise could adopt it.
+- **`--fill-threads`.** Its comment still said a partial warp was harmless, which
+  `--fill-merge`'s row tier made false; 16 and 48 are now in cofcheck's
+  refusals. `--fill-blocks` did not mean the same walk threads with the merge on
+  and off once `--fill-threads` was given, so an A/B changed two things.
+- **The design.** The fixed-point `rowfrac`, correct only by its rounding, is now
+  plain integer division. The skip was a bit packed into the `sieve_skip` level
+  and is now its own argument. The `one_launch` flag is a plain if/else, the
+  block default has one home, and the stride uses `bench_grid_product_u64`.
+
+### Gates (`work/fillmerge/gate.sh`, 15:38-16:24, against the installed binary)
+
+`2c0b13b8`, the same gates as `a9cf9e0e` (kept with its results as `fat.a9cf9e0e`
+and `gate.a9cf9e0e`), all passed:
+
+- **S1:** the 582 function bodies outside fill are identical on every arch. The
+  fill kernels' 60 bodies changed, and the new kernel adds 12.
+- **S2:** all 582 keep their resource usage (`rescmp.py`; the first form of this
+  check failed through its own bug, pairing each `REG:` line with the next
+  function's name). `k_fill_merged` uses 31-40 registers across the archs, up
+  from 25-27 on sm_75 to sm_89 after the review's changes, and at most 40.
+- **G:** `work/emitw/gate.sh` passed: abcheck, the c135 20,000-q reference with
+  all 1,855,599 relations rebuilding both norms, both kill -9 resumes, the
+  SIGINT, SIGTERM and stop-file stops, SNFS301, and `make check` with cofcheck's
+  new cases.
+- **F:** `fillcheck.sh`, every arm byte-identical on all five jobs (105 ok).
+
+### Timing: new against installed, 8 rounds, relations identical in every run
+
+No Windows GPU use in any round.
+
+| job | plan | wall, ms/q | paired median | range | faster in |
+|---|---|---|---:|---:|---:|
+| C135 | one slab | 2.540 → 2.530 | **−0.6%** | −1.6 to +0.4 | 6 of 8 |
+| C143 | one slab | 4.425 → 4.325 | **−2.4%** | −2.9 to −2.3 | 8 of 8 |
+| C148 | one slab | 9.590 → 9.250 | **−3.6%** | −4.2 to −1.5 | 8 of 8 |
+| C183 | one slab | 35.535 → 35.155 | **−1.0%** | −1.3 to −0.7 | 8 of 8 |
+| I16 | 4 slabs | 132.025 → 130.290 | **−1.2%** | −1.5 to −1.0 | 8 of 8 |
+| SNFS301 | 4 slabs | 148.510 → 145.825 | **−2.0%** | −2.1 to −1.5 | 8 of 8 |
+| C194 | 4 slabs | 142.325 → 140.160 | **−1.5%** | −1.7 to −1.3 | 8 of 8 |
+| C1147 | 4 slabs | 203.405 → 198.865 | **−2.2%** | −2.4 to −2.1 | 8 of 8 |
+
+These supersede `a9cf9e0e`'s timing (−1.3 to −4.2%), which had Windows GPU use
+in four rounds of eight and read C135 at −2.3%. C135 gains least: `--fill-ahead`
+has most of its fill off the chain.
+
+### What this does not establish
+
+The defaults were measured on sm_120 only, and the block size and cut were
+chosen there. On sm_86 the merge has since been timed at one job: −5.4% at C143
+(finding 149). Other archs are compiled, and their code unexercised.
+
+### Install
+
+**Installed** with Kyle's OK, 17:02 (`work/fillmerge/install.sh`, output in
+`install.txt`). `bench/bench` is `2c0b13b8`. `make all` left the binary alone,
+`make -q all` is clean, and the tree's `make check` printed "all gates passed",
+with cofcheck's new merge and skip cases. `0c7dda1f` is kept at
+`work/review/bench.installed.146r`, the new one copied to
+`work/fillmerge/bench.installed.150`.
+
+<a id="finding-151"></a>
+## Finding 151 — on native Linux a blocking wait sleeps: 0.003 of a core over 10 ms waits, at ~23 µs more per wake. Plain events spin at a full core under every schedule flag, `--blocking-sync`'s included, as finding 106 said. `--blocking-sync` already takes C143 from 1.00 to 0.69 of a core on the 3060
+
+**Date:** 2026-11-04 (rental clock 11-05 00:35). The first step of STATUS
+NOW/NEXT row 12, prompted by a GPT review that restated finding 106's plan.
+Rented RTX 3060 (sm_86), native Linux, driver 610.57.04, 24 logical CPUs,
+load 0.5, after `run4` (finding 149) left the card idle. Bench `4583fbc7`
+(commit `0f8ae275-dirty`, before finding 150; nothing since has changed how
+the host waits). Script, source and log: `work/waitbench/` (`waitbench.cu`,
+`run.sh`, `run.3060.log`).
+
+### The wait check
+
+`waitbench` launches a one-thread kernel that spins for a fixed time on
+`%globaltimer`, then waits for it, n times. It runs one process per device
+schedule flag, since the flag must be set before the context exists, and
+checks that the flag took. CPU is the process's user + system time (all
+threads) per wall second. Overhead is the wall per wait minus the kernel's
+length, so it includes the launch. Selected rows:
+
+| schedule flag | wait | CPU at 100 µs | 1 ms | 10 ms | overhead |
+|---|---|---:|---:|---:|---:|
+| any of the four | `cudaEventSynchronize`, plain event | 1.000 | 1.000 | 1.000 | 6.6-7.8 µs |
+| any of the four | `cudaEventSynchronize`, `cudaEventBlockingSync` event | 0.20-0.22 | 0.03 | 0.003 | 27.6-38.6 µs |
+| auto, spin | `cudaStreamSynchronize` | 1.000 | 1.000 | 1.000 | 5.3-5.7 µs |
+| yield | `cudaStreamSynchronize` | 1.000 (70% system) | 1.000 | 1.000 | 5.6 µs |
+| block | `cudaStreamSynchronize` | 0.197 | 0.026 | 0.003 | 28.6-32.0 µs |
+
+- **A blocking wait really sleeps on native Linux.** Over a 10 ms wait it uses
+  0.3% of a core. Each wake costs about 23 µs more than spinning.
+- **The device flag covers stream syncs but not plain events.** Under
+  `cudaDeviceScheduleBlockingSync`, `cudaStreamSynchronize` sleeps, but a plain
+  event still spins at a full core. Only the event's own flag makes
+  `cudaEventSynchronize` sleep, under any schedule flag. That is finding 106's
+  reading of NVIDIA's documentation, now measured.
+- **`auto` spins here** (one context, 24 CPUs), and **`yield` frees nothing
+  that the accounting sees:** a full core, 70% of it system time.
+
+### C143 with and without `--blocking-sync`
+
+The C143 job line, 2000 q, two rounds alternating. CPU and wall are bash
+`time` over the whole process, startup included.
+
+| arm | round | user + sys s | wall s | CPU / wall | CPU ms per q | wall clock per q |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 1 | 22.46 | 22.459 | 1.000 | 11.23 | 10.74 ms |
+| `--blocking-sync` | 1 | 15.51 | 22.497 | **0.689** | 7.75 | 10.74 ms |
+| default | 2 | 22.46 | 22.456 | 1.000 | 11.23 | 10.74 ms |
+| `--blocking-sync` | 2 | 15.64 | 22.617 | **0.692** | 7.82 | 10.82 ms |
+
+**The existing flag already frees 31% of a core at C143.** That comes from the
+stream and copy waits it does cover. Its wall cost was 0 and +0.7% in the two
+rounds. That is below the 1.0-1.2% spread `tune.sh` saw at C143 on this card,
+so two rounds don't settle it. Without the flag the process uses exactly one
+core, so the other threads' work is too small to show beside the spinning
+wait.
+
+### What this means for row 12
+
+- **Blocking events are worth building.** The remaining 0.69 of a core
+  includes the side, TD and intersection event waits, which still spin. How
+  much is real host work is not measured; making those events
+  `cudaEventBlockingSync` under `--blocking-sync` measures it directly. Keep
+  timing on events read by `cudaEventElapsedTime`. Finding 135's timed `E[14]`
+  hold is a separate effect.
+- **The cost is per wake, so small jobs pay most.** ~23 µs per wait on the
+  critical path, and C143 makes many waits per 10.7 ms q, though with two q in
+  flight some wakes may hide. Time it on C143 with enough rounds to beat its
+  spread, and on C183 or C194.
+- **Not yet run:** WSL2 (finding 107's question; `sh work/waitbench/run.sh
+  <bench dir> 5070` once the 5070 is idle), and native Windows. `waitbench.cu`
+  builds there too (`GetProcessTimes`), and native Windows is where most
+  volunteers are.
+- **Whether a saving reaches BOINC** depends on the CPU share the app's plan
+  class declares. That is a question for Greg.
+
+**Parked, 2026-11-04 (Kyle's call):** freeing part of a core is not worth wall
+time. The blocking events are not built, and `--blocking-sync` stays opt-in.
+The measurements above stand for when the question comes back.
+
+<a id="finding-152"></a>
+## Finding 152 — on a 4-core CPU without SMT, contention is a scheduling problem and priority removes it. Competing work at nice 0, twice the cores, costs C143 37%, C147 22% and C183 6.7%; the same load at nice 19 costs 1.6%, 0.8% and 0%. `--blocking-sync` is no fix
+
+**Date:** 2026-11-06, Kyle's basement box: Intel i5-2500K (4 cores, no SMT,
+3.3 GHz, PCIe gen 2), RTX 5060 Ti (sm_120), driver 617.42, native Linux. Bench
+`90114830`, built there from HEAD (`0f8ae27`) with `-march=native`. The
+installed bench here, built `-march=native` on the 9800X3D, uses AVX-512, AVX2
+and BMI2, so it cannot run on Sandy Bridge. Harness: `work/contend/contend.sh`
+and `run.sh`, 3 rotated rounds per job. Log: `work/contend/run.5060ti.log`.
+
+Kyle's aim (2026-11-04): when the CPU is busy, the sieve should work through it
+without losing time. Findings 56 and 96 measured contention on the 9800X3D
+(8 cores, 16 threads), where renicing the competitors bought almost nothing.
+A slow 4-core CPU without SMT should show the cost more plainly.
+
+### Arms
+
+Spinners are shell busy loops (pure ALU), started 2 s before each run and
+killed by PID after it. The sieve ran at nice 0.
+
+| arm | spinners | nice | runnable threads on 4 cores |
+|---|---:|---:|---:|
+| idle | 0 | — | 1 |
+| fit | 3 | 0 | 4 (the `nproc - 1` rule) |
+| busy | 4 | 0 | 5 |
+| busy19 | 4 | 19 | 5 |
+| over | 8 | 0 | 9 |
+| over19 | 8 | 19 | 9 |
+| busyB, overB | as busy, over | 0 | with `--blocking-sync` |
+
+### Result
+
+Median wall clock per q, and the change against idle. All 72 runs completed.
+Per-arm min..max and the per-run lines are in the log.
+
+| job, idle ms/q | fit | busy | busy19 | over | over19 | busyB | overB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C143, 6.970 | +2.15% | +10.47% | **+1.58%** | **+37.16%** | **+1.58%** | +10.19% | +33.72% |
+| C147, 10.690 | +1.12% | +9.26% | **+0.94%** | **+22.26%** | **+0.75%** | +6.45% | +26.94% |
+| C183, 54.190 | −0.11% | +2.23% | **+0.07%** | **+6.66%** | **−0.04%** | +2.10% | +7.10% |
+
+The sieve's CPU per wall second (bench's user + sys over wall, averaged):
+
+| job | idle | busy | busy19 | over | over19 |
+|---|---:|---:|---:|---:|---:|
+| C143 | 0.993 | 0.740 | 0.983 | 0.427 | 0.976 |
+| C147 | 0.966 | 0.729 | 0.959 | 0.431 | 0.985 |
+| C183 | 0.936 | 0.716 | 0.977 | 0.415 | 0.973 |
+
+### What it means
+
+- **Here the cost is time-slicing, and priority removes it.** At nice 0, the
+  sieve's thread gets about its fair share of the CPUs: 0.43 of a core with 9
+  runnable threads on 4 (4/9 is 0.44), and 0.72-0.74 with 5 (4/5 is 0.8).
+  While it waits its turn the GPU runs dry, so wall grows. At nice 19 the same
+  load, even twice the cores, costs 1.6% at C143 and nothing at C183, because
+  the sieve gets 0.96-0.99 of a core.
+- **Small jobs are the most exposed,** as findings 56 and 96 said: at `over`,
+  37% at C143, 22% at C147, 6.7% at C183. A short q has more host handoffs per
+  second, so each wait to be scheduled costs more of it.
+- **Keeping competitors to `nproc - 1` costs little without SMT:** 2.2% at
+  C143 and nothing at C183. On the 9800X3D at one thread per logical CPU it
+  was 3% at C183 and 6% at c147 (findings 96 and 56).
+- **This differs from the 9800X3D, and SMT is the likely reason.** There
+  (finding 56), renicing 12 sievers to 19 moved c147 from 24.72 to 24.50 ms/q.
+  At 13 runnable threads on 16 logical CPUs nothing time-slices, so priority
+  has nothing to act on, and the remaining cost would be the sibling thread on
+  the sieve's core. That is inferred, not measured: this box has no SMT to
+  compare.
+- **`--blocking-sync` is no fix.** busyB is −0.3 points against busy at C143
+  and −0.1 at C183, and −2.8 at C147 (ranges apart). overB is −3.4 at C143 but
+  +4.7 at C147 and +0.4 at C183. Its waits sleep, CPU falls (0.63-0.66 at busy,
+  0.23-0.30 at over), and system time rises (4.6-4.7 s of C143's 17-18 s at
+  busyB). But the thread still waits for the CPU when it wakes. Row 12 stays
+  parked.
+
+### For volunteers and for Kyle's box
+
+- **BOINC already runs CPU work at the lowest priority** by default, so a
+  volunteer running CPU tasks alongside should be near the nice-19 rows.
+  BOINC runs GPU tasks one step up, not at nice 0 (on Linux this should be
+  nice 10; not checked). The sieve at nice 10 against nice-19 work is not
+  measured.
+- **On a box where competing work runs at nice 0** (Kyle's ECM, msieve and
+  `krylov` all do, 2026-11-06), starting that work with `nice -n 19` should
+  remove the time-slicing part of the cost. It is zero code, and the sieve
+  cannot do it for itself: a non-root process cannot raise its own priority.
+  On the 9800X3D, finding 56 suggests most of the cost below one thread per
+  logical CPU is not time-slicing, so nice helps there only when the box is
+  oversubscribed.
+- **A code fix** for the nice-0 case would make the GPU need the host less
+  often per q: more q in flight (two are fixed now, with no option), counts
+  kept on the GPU, graphs. That is row 12's later steps, aimed at wall time
+  under load rather than at CPU. With nice available it pays only where
+  competing work runs at normal priority, and mostly on small jobs.
+
+<a id="finding-153"></a>
+## Finding 153 — the cofactor products rebuilt on even/odd accumulators, after Greg's GPU ECM: per product 95 -> 46 SASS instructions at 3 limbs and 158 -> 59 at 4, the cofactor flush −29-30% on 3-limb sides and −40-41% on 4-limb ones, wall −1.2% (c135) to −8.6% (AS276), relations byte-identical. mfb 96 stays on 3 limbs; mfb 128 is now refused
+
+**Date:** 2026-11-09. Card free (msieve had just left it), client not running,
+no Windows GPU users above 0.3%, host load ~7 from the CPU client (round 2 of
+the timing ran under a spike to 11-23). Evidence:
+[`../work/eomul/`](../work/eomul/) (`NOTES.md`, `eoprobe.cu`, `mutants.py`,
+`search.cu`, `ab.sh`, `runs-*.txt`).
+
+### Where it came from
+
+Greg Childers' rewrite of GMP-ECM's GPU code (`~/code/gmp-ecm`, branch
+`gpu-stage1-dynamic`, October 2026, GPLv3) has a one-thread-per-curve product
+whose carry chains are laid out so that ptxas issues each `mad.lo.cc` +
+`madc.hi.cc` pair as one `IMAD.WIDE.U32(.X)`. Ours wrote a row's low words as
+one chain and its high words as another, and compiled to `IMAD` + `IMAD.HI` +
+`IADD.X` per limb product: `k_cofac<3, ECM, s2>` had 5,802 IMADs and 27
+IMAD.WIDEs. The layout is reimplemented here, not copied (cuda-sieve is CC0).
+
+### The change (the tree, uncommitted)
+
+- **`mz_mul<3>` and `mz_mul<4>`** (`cofac.cuh`, "THE PRODUCT"): the CIOS
+  accumulator is two arrays, E (pairs starting at even word positions) and O
+  (odd), so every product's low and high word share a register pair. The
+  division by W flips parity: the next row's E is this row's O, its O is this
+  row's E two words down, taken as the odd chain's addends.
+- **The bound** ("THE BOUND"): with a < n every partial sum is < (a + n) W.
+  `mz_mul<4>` needs n < 2^127 so that nothing carries out of position 4.
+  `mz_mul<3>` keeps one carry word for position 4 and takes any n < 2^96, at 6
+  instructions a product (40 without it). That keeps mfb 96, I16's mfba, on
+  3 limbs.
+- **The width rule** (`bench.h`): `cf_width_bits()` / `CF_WIDTH_BITS` is 96 at 3
+  limbs and 127 at 4. It drives `cf_limbs_for_mfb`, the `--mfb`/`--mfb0` range
+  checks, `k_cof_enqueue`'s overflow test (bit 127 now counts as overflow at 4
+  limbs) and the `--cofac` narrowing test (`cf_over_width`). **mfb 128 is
+  refused** where it was accepted. No job is near it: the widest on disk is
+  C1147's mfba 111. cofcheck's boundary case moved to 128. README, RUNBOOK and
+  the STATUS limits row now say 127.
+
+### The products are exact
+
+`eoprobe.cu` compares both against the CIOS rows word for word: random odd n
+of every size from 34 bits to the width's limit, n just under the limit, n
+built from {~0, ~1, 1, 0, random} words, edge operands {0, 1, 2, n−1, n−2, x}
+in all pairings, chained runs, 75 checks, 0 failed.
+
+Random and near-limit moduli alone were not enough. `mutants.py` drops one
+carry at a time, and 2 of its 10 mutants survived them: the reduction step's
+odd-chain carry arriving at an all-ones E3 is a ~2^−32 event per row. A
+dropped carry there would lose a split, never make a wrong one (every factor
+is a gcd or an exact quotient), but it is still a wrong product. `search.cu`
+found inputs that trigger it: 147,000 hits per 3×10^8 products with structured
+words, none with random ones. Six of them are now fixed vectors, the
+structured mode runs on both widths, and **10 of 10 mutants are caught**.
+
+### Gates
+
+- **`make mulcheck`** (new, in `check`): `multest.cu` runs `mz_mul<3>` and
+  `mz_mul<4>` from `cofac_arith.cuh`, the code `k_cofac` runs, against a
+  bit-serial reference: 34 checks covering every size, near-limit and
+  structured moduli, and the search vectors, in 1.5 s. `work/eomul/mutants_tree.py`
+  applies the ten mutants to a copy of the tree's products: **10 of 10 caught**,
+  and the unmutated copy passes.
+- `cofcheck.sh` on NEW: 92 PASS, 0 FAIL, including rho and ECM at 4 limbs
+  identical to 3. After the review, 95 PASS: the new width cases below pass,
+  and the same script fails (exit 1) on BASE.
+- `abcheck.sh` BASE NEW, `SETS="cof stop"`: 7 of 7 identical (c143 both
+  queues, c183, c194, I16 both queues, c143's target stop).
+- Resources: every `k_cofac` stays within its 128 registers, and the stage-2
+  kernels' local traffic moves by 3 loads and 3 stores. Code shrinks a lot:
+  `k_cofac<3, ECM, s2>` 18,056 -> 10,984 SASS instructions, `<4, ECM, s2>`
+  27,913 -> 13,233.
+
+### Timing (`ab.sh`, three interleaved rounds, relations byte-identical in all 15 pairs)
+
+Cofactor queues in ms per q, mean of three rounds (device time). Wall per q is
+the mean of rounds 1 and 3 (load ~7); c135's is rounds 1 and 2, because
+BASE's round 3 ran at load 21.
+
+| job (width alg/rat) | rational queue | algebraic queue | flush | wall per q | wall |
+|---|---:|---:|---:|---:|---:|
+| c135 (3/3, 2LP) | 0.04 -> 0.03 | 0.06 -> 0.04 | 0.10 -> 0.07 | 2.60 -> 2.57 | −1.2% |
+| I16 (3/3, mfba 96) | 1.62 -> 1.16 | 6.35 -> 4.49 | 6.92 -> 4.90 | 129.63 -> 127.52 | −1.6% |
+| c183 (3/3) | 0.74 -> 0.52 | 3.45 -> 2.43 | 3.81 -> 2.68 | 34.77 -> 33.53 | −3.6% |
+| AS276 (4/3) | 2.58 -> 1.89 | 30.11 -> 17.30 | 31.57 -> 18.48 | 156.56 -> 143.09 | **−8.6%** |
+| SNFS-301 (4/3) | 3.72 -> 2.56 | 18.95 -> 10.95 | 19.50 -> 11.68 | 144.38 -> 135.25 | **−6.3%** |
+
+- **The flush is on the critical path.** On every job, wall per q falls by
+  about what the flush does: I16 −2.0 ms flush / −2.1 ms wall, AS276 −13.1 /
+  −13.5.
+- **The queues fall by less than the product.** 3-limb queues are 0.70x
+  against a 0.48x product, 4-limb 0.57-0.58x against 0.37x. The ladder's adds
+  and subtracts, the gcds and the primality tests are unchanged.
+- **The big gain is where Greg's jobs run.** The 3LP NFS@Home shapes at 4 limbs
+  gain 6-9% wall. Small jobs gain about 1%, because the cofactor stage is
+  ~3% of them.
+
+### The code review
+
+Kyle ran `/code-review xhigh` on the change: 14 findings, **no correctness bug**.
+The reviewer traced both chains position by position, and checked that the
+2^127 bound holds for every caller. All 14 are fixed, and none of them
+changed the code the timing measured: the SASS of every `k_cofac` and
+`k_cof_enqueue` instantiation is identical to the timed build's (47,005
+instructions). `abcheck` is 7 of 7 again, and `cofcheck` is 95 of 95.
+
+- **The gate was not in the tree.** The probe that caught the rare-carry
+  mutants lived in `work/`. The arithmetic is now `bench/cofac_arith.cuh`, a pure
+  move of 493 lines out of `cofac.cuh`, so that `multest.cu` can test those very
+  functions (above).
+- **The boundary test proved nothing.** `--mfb 128` was refused by the CLI
+  parser, and at lpb 32 by the parts rule, before the width rule ran.
+  cofcheck now reads the widest width's bits from the binary. It feeds a
+  .job file with mfba 128 at lpba 43 (the work-unit path) and requires the
+  refusal to give the width's reason. It also requires mfba 127 to run at 4
+  limbs.
+- **Messages.** The width banner now prints the bits the arithmetic takes
+  (`4 limbs (127 bits)`, `up to 127 bits`). The mfb-128 refusal said
+  "rebuild with a larger CF_LMAX", which no build has; it now says that mfb is
+  at most 127.
+- **One copy of each rule.** The top-word test is `cf_top_over<W>`, shared by
+  `k_cof_enqueue` and `cf_over_width`. `static_assert`s next to the products
+  tie `CF_WIDTH_BITS` to them.
+- **Asm constraints.** Every output in the PTX section, including finding
+  125's add/sub, is now `"=&r"`: each block writes outputs before it has read
+  all its inputs. NVVM's fresh registers made `"=r"` work; it was still the
+  wrong constraint. The dead `e0` copies are gone.
+  **Reversed 2026-11-12: back to `"=r"`.** nvcc 12.0 rejects `&` (74 errors
+  per file, "an asm operand may specify only one constraint letter": a forum
+  user's report against `ad05510`, reproduced with nvcc 12.0.140), and
+  NVIDIA's inline-PTX docs define only `=` and `+`. It also never did
+  anything. With and without `&`, the PTX of `bench_kernels.cu` and
+  `multest.cu` is identical, less `.loc` lines, on 13.5 and 12.8 for every fat
+  arch. `work/earlyclobber/aliascheck.py` matches each PTX asm block to its
+  template in `cofac_arith.cuh`. It finds no output sharing a register with
+  another operand on 12.0, 12.8 or 13.5, and its 20 mutants (one per template)
+  are all caught. The tree (`44a0a43` plus the change) builds on 12.0 with
+  gcc 12 for sm_89 with no errors or warnings. Not run: the 12.0 build on a
+  card. Evidence: `work/earlyclobber/treecheck.sh`, `treecheck.txt` (45
+  checks, 0 failed).
+- **Docs and comments** that still said 128 (RUNBOOK's width table, README,
+  STATUS's four-limb section, `--help`, `bench_main.cu`, `build_windows.bat`),
+  the PTX header's stale evidence, a broken parenthesis in RUNBOOK, and this
+  finding's own heading, which disagreed with its table.
+- **Left as it was:** `k_cof_enqueue`'s overflow tests, the old limbs-above-L
+  one and the new bit-127 one, are assertions on a chain that `cof_classify`
+  makes unreachable. No gate triggers either, and none can without a test
+  hook.
+
+### Not done, and next
+
+- **Installed 2026-11-10 01:28, Kyle's call**: see "Install" below.
+- **`x_dbl` forms `ad*s1` only to make X' = ad·s1·s2, and `ad*s2` again for
+  Z'.** X' = (ad·s2)·s1 reuses the second, so one product per ladder bit goes
+  (13 -> 12), bit-identical. Left for its own step so that this finding
+  measures the product alone.
+- **Wrong, see finding 154:** round 0 runs sigmas 1006..1013, not 6..13,
+  so this does not keep the same curves. As first written:
+  **The small-constant ladder:** round 0's sigmas 6..13 all have Suyama
+  constants (an : ad) and (u^3 : v^3) below 2^32. A single ladder over the
+  product of the prime powers, with one-row products by those constants, would
+  be about 8 full + 4 one-row products per bit against 13. The same curves.
+- **A full-range `mz_mul<4>`** is about 75 instructions, against 59. Not
+  worth it for an mfb no job uses.
+
+### Install
+
+The fat build of exactly the tree's source, `e3cae1b4` (`891c41ba-dirty`; six
+SASS targets plus compute_80 PTX; `work/eomul/build.sh fat`), gated against
+the installed `2c0b13b8` by `work/eomul/gate.sh` once the card was free
+(00:55-01:22, `gate.txt`). Host load was ~22 (msieve on the CPU), and none
+of these gates is timed.
+
+- **SASS, every arch:** 600 of 654 function bodies identical. The 54 that
+  differ are all `k_cofac` and `k_cof_enqueue`.
+- **Resources:** all 594 functions outside them identical. Inside them, at
+  most 128 registers everywhere; the stage-2 kernels' stack is +32 B on
+  sm_120 and +16 B at 4 limbs on sm_75 and sm_90.
+- **The timed code:** fat's sm_120 cofactor SASS is identical to the build
+  timed above (47,005 instructions).
+- **`work/emitw/gate.sh`**, installed against fat:
+  - `abcheck`: 36 of 36 identical, all four sets.
+  - c135 20,000 q: identical to finding 138's reference (1,855,599
+    relations), and all of them reconstruct both norms.
+  - kill -9 at 20 s and at 45 s, then resume: both identical to the
+    reference.
+  - SIGINT, SIGTERM and a stop file: each drained and resumed to the
+    reference.
+  - SNFS-301 over 10 q: identical (669 relations).
+  - `make check` in fat: all gates passed, `mulcheck` included.
+
+`work/eomul/install.sh` did the install the way finding 150's was, with the
+CUDA client off: fat's objects copied, the binary swapped by `mv`, then
+`make all` and `make -q all` clean. `make check` in the tree printed "all gates
+passed" (`tree.check.txt`), with `multest` at 0 of 34 failed. `bench/bench` is
+`e3cae1b4`, copied to `work/eomul/bench.installed.153`; the previous
+`2c0b13b8` is `work/fillmerge/bench.installed.150`.
+
+Two changes to the procedure. The wait was for an empty card, not for no
+msieve process: the msieve then running was CPU-only. And
+`work/emitw/gate.sh` now blocks only on the CUDA client, not on the CPU
+sieving client that shares its name.
+
+<a id="finding-154"></a>
+## Finding 154 — `x_dbl`'s redundant product removed: 13 -> 12 products per ECM ladder bit, cofactor flush −3.7 to −4.7% on the four ECM-heavy jobs, relations byte-identical. Wall is about −0.2 to −0.6% by the flush savings, below this run's noise. Finding 153's small-constant ladder cannot keep the same curves, and Greg's ladder needs a curve family with a third of Suyama's torsion
+
+**Installed 2026-11-10 09:41, Kyle's call**: fat `5512830e`. See "Install" below.
+
+### The change
+
+`x_dbl` (`cofac.cuh`) formed ad·s1 only to build X' = (ad·s1)·s2, then formed
+ad·s2 again for Z'. X' is now (ad·s2)·s1, which reuses the second, so a
+doubling costs 6 products and a ladder bit 12 (x_add's 6 plus 6). That is what
+the comment above the curve setup always said it cost. `mz_mul` returns the
+canonical a·b/R mod n in [0, n) (`multest` checks exactly that against a
+bit-serial reference), so (ad·s1/R)·s2/R and (ad·s2/R)·s1/R are the same
+residue in the same bits. Every later value is unchanged, so this is identical
+by construction, not only "same gcds".
+
+SASS (sm_120, `work/xdbl/{base,new}`, base = `git archive` of `ad05510`): only
+the four ECM `k_cofac` kernels change. Every other function has the same
+instruction count and byte length. `k_cofac<3,ECM>` goes from 5,424 to 5,320
+instructions, `<3,ECM,s2>` from 11,360 to 11,072, `<4,ECM>` from 6,264 to
+6,088 and `<4,ECM,s2>` from 13,664 to 13,320. Registers: `<3,ECM>` 104 -> 94,
+`<4,ECM>` 128 -> 124, both stage-2 kernels 128 -> 128. Stage-2 stack is 16 B
+smaller at both widths (320 -> 304, 384 -> 368).
+
+### Gates
+
+On the card once Kyle's msieve-s sopt gate left it (`work/xdbl/after_card.sh`,
+06:56-07:19, no Windows 3D users):
+
+- `multest`: 0 of 34 failed.
+- `cofcheck.sh` on NEW: 95 PASS, 0 FAIL, golden test passed.
+- `abcheck.sh` BASE NEW, `SETS="cof stop"`: 7 of 7 identical. c143 and
+  c143.single (155,105 relations), c183 (9,041), c194 (2,218), nfs = I16
+  (2,840) and nfs.single (698), and the c143.target stop (172,906). The two
+  I16 cases ran separately (`runs-abcheck-nfs.txt`). An out-of-tree copy
+  needs `NFS_JOB`/`NFS_FB1` set, because `work/` is not tracked.
+- The timed A/B below: 30 runs, 0 failed, every relation file byte-identical
+  to BASE's.
+
+### Timing
+
+`work/xdbl/ab.sh 3` (finding 153's script and commands), interleaved,
+host load ~18 on 16 threads from Kyle's CPU sievers and GMP-ECM. 3-round
+means, ms/q:
+
+| job | flush | algebraic queue | wall per q |
+|---|---:|---:|---:|
+| c135 | 0.08 -> 0.08 | 0.04 -> 0.04 | 3.64 -> 3.65 |
+| I16 | 4.99 -> 4.76 (−4.7%) | 4.51 -> 4.30 | 130.86 -> 130.23 |
+| c183 | 2.69 -> 2.58 (−4.3%) | 2.43 -> 2.31 | 34.88 -> 34.50 |
+| AS276 | 18.80 -> 17.91 (−4.7%) | 17.49 -> 16.71 | 151.06 -> 147.88 |
+| SNFS-301 | 11.72 -> 11.29 (−3.7%) | 11.01 -> 10.61 | 139.19 -> 141.08 |
+
+The flush times are steady to ~0.3 ms across rounds. Wall per q is not: AS276
+base alone ran 145.7 to 153.8, and SNFS-301 new's round 2 was 146.3 against
+137.9 and 139.0. So the wall column is noise at this load. The flush savings
+put the real wall effect at about −0.6% on AS276, −0.3% on SNFS-301 and c183,
+−0.2% on I16, and nil on c135.
+
+### The small-constant ladder (finding 153's next step) does not work as written
+
+- **Round 0 is not sigmas 6..13.** `cf_run_rounds` launches `k_cofac` with
+  c0 = r + 1 and `mz_split` uses sigma = c0·1000 + cv + 6, so round 0 runs
+  1006..1013 at the default 8 curves. Their Suyama constants (an : ad) are
+  82 and 76 bits, and still 64 or more after dividing out their gcd. Only
+  small sigmas fit in 32 bits: 6..13, and 15 once the gcd is divided out.
+  No caller passes c0 = 0. So no small-constant ladder keeps the same
+  curves.
+- **Greg's 8 + 1 is a different curve family.** His
+  `gpu_stage1_kernel.cuh` ladder is GMP-ECM's `-param 3`: A = 4d/2^32 − 2
+  with x0 = 2, one ladder over all of s. A one-row Montgomery multiply by d is
+  then exactly a24·K, and the difference point (2 : 1) costs one add instead
+  of two products. GMP-ECM's own `EXTRA_SMOOTHNESS_32BITS_D` (`ecm.c`) puts
+  param 3's expected torsion at 1/(3·3^(1/128)) ≈ 0.33 of Suyama's.
+  - Smoothness at our sizes: for a 30-bit factor and B1 ≈ 300 that moves
+    Dickman's u from about 3.10 to 3.29, so ρ ≈ 0.039 against 0.026. That is
+    ~1.5x the curves, against ~0.72x the products per curve. A net loss of
+    about 8% by this estimate. It changes the relations, so trying it means
+    measuring yield, not identity. Not pursued.
+  - GMP-ECM's param 2 keeps Suyama's torsion with x0 = 2, but its d(k) is a
+    large rational needing a modular inverse per record, and this file has
+    none.
+- **A single ladder over all of s, keeping Suyama**, would not even be
+  identical. Today's per-prime-power ladders use the current point as the
+  difference. When the point after 2^e is the 2-torsion point (0 : 1) mod p,
+  every later x_add gives Z ≡ 0 mod p and p is found, though [s]P ≠ O. That
+  is an accidental extra hit at a rate of roughly 2/B1 of the normal ones,
+  which a single ladder would lose.
+
+### What is still identity-preserving
+
+Greg's `gm_sqr_solo` is a dedicated squaring: the off-diagonal products once,
+doubled, plus the diagonal, then a separate Montgomery reduction. 4 of our 12
+products per bit are squares (s1 and s2 in x_dbl, s² and t² in x_add). At 3
+limbs that is ~6 word products for a² instead of 9, with the reduction
+unchanged, so perhaps 10-15% per square. That would be a few percent off the
+flush and ~0.3% of AS276 wall. Like finding 153 it would be new carry-chain
+code, needing mutants.
+
+**Probed the same day, on the CPU only, and refuted (`work/sqr/`).** `sqr.cuh`
+holds a 3- and a 4-limb square in PTX: the cross products once, doubled, plus
+the diagonal, then L reduction rows. Each row's top carry goes into a word that
+the next row absorbs, instead of rippling. `sqmodel.cpp` runs the same chains
+line for line on the host, with PTX carry semantics, against a 128-bit
+reference: 0 mismatches at both widths, and 47 of 47 live single-carry
+mutants caught. The algorithm is right, but the code ptxas makes from it is
+not better. Per square on sm_120 (CUDA 13.4), excluding the probe kernels'
+loads and stores:
+
+| | `mz_mul(a, a)` | square |
+|---|---|---|
+| 3 limbs | 46 instructions, 21 IMAD-type | 50 instructions, 20 IMAD-type, 8 MOV |
+| 4 limbs | 58 instructions, 37 IMAD-type | 77 instructions, 32 IMAD-type, 17 MOV |
+
+The even and odd reduction chains share words, so IMAD.WIDE's aligned
+64-bit addend pairs conflict. ptxas pays for that in MOVs and in products split
+into IMAD + IMAD.HI, which is exactly what `mz_mul`'s even/odd CIOS layout
+avoids. At 3 limbs, where most cofactors are, even an ideal square saves only
+3 of 21 multiplies, against about 5 ALU instructions of doubling. Not taken
+to the card. The two mutants that survived are carries that can never fire, and are
+not counted. One is the 4-limb doubling's carry out of word 6: n < 2^127 keeps
+the cross products below 2^223, so the probe drops that instruction. The other
+is row 0's pending word, which is always 0.
+
+### Install
+
+The fat build of exactly the tree's source, `5512830e` (`ad05510f-dirty`: six
+SASS targets plus compute_80 PTX; `work/xdbl/build.sh fat`). Gated against
+the installed `e3cae1b4` by `work/xdbl/gate.sh` once the card was free
+(09:18-09:41, `gate.txt`):
+
+- **SASS, every arch:** 630 of 654 function bodies identical. The 24 that
+  differ are the four ECM `k_cofac` kernels on each of the six archs;
+  `k_cof_enqueue`, which finding 153 changed, did not change this time.
+- **Resources:** all 618 functions outside `k_cofac` identical. Inside it,
+  registers fell or held at 128 on every arch (for example 104 -> 94 at sm_120
+  `<3,ECM>`, 122 -> 114 at sm_90 `<3,ECM,s2>`).
+- **The timed code:** fat's sm_120 cofactor SASS is identical to the build
+  timed above (46,093 instructions).
+- **`work/emitw/gate.sh`**, installed against fat:
+  - `abcheck`: 36 of 36 identical, all four sets.
+  - c135 20,000 q: identical to finding 138's reference (1,855,599
+    relations), and all of them rebuild both norms exactly.
+  - kill -9 at 20 s and at 45 s, then resume: both identical to the
+    reference.
+  - SIGINT, SIGTERM and a stop file: each drained and resumed to the
+    reference.
+  - SNFS-301 over 10 q: identical (669 relations).
+  - `make check` in fat: all gates passed.
+
+`work/xdbl/install.sh` then installed it the way finding 153's was, with the
+CUDA client off: fat's objects copied, the binary swapped by `mv`, then
+`make all` and `make -q all` clean. `make check` in the tree printed "all
+gates passed" (`tree.check.txt`), with `multest` at 0 of 34 failed.
+`bench/bench` is `5512830e`, copied to `work/xdbl/bench.installed.154`; the
+previous `e3cae1b4` is `work/eomul/bench.installed.153`.
+
+## Finding 155 — the transform's inverse in 2-bit windows, with `pl_redc`'s high word by `__umulhi` on the device: the inverse loop goes from 23 SASS instructions per exponent bit to 29 per two bits, and the transform + plattice stage is −8.3 to −10.5% (c143 −6.4%). Per-q wall is −1.0% at c135 (all 4 rounds) and −1.3% at C148 (2 of 4 rounds), noise elsewhere. Whole-process time by `/usr/bin/time` first came out +0.5 to +4.6% the other way. That was the host's wall-clock steps: rerun on the fixed clock, process time follows the per-q wall (C148 −2.2%, c135 −1.4%, −0.5 to +0.1% elsewhere; per-q wall −2.4% and −1.5%, every round), and the time outside the band is the same in both builds to 0.03 s. Relations byte-identical. Installed 2026-11-11 (fat `2c590187`)
+
+STATUS row 47. The lead came from an outside review (Fable, relayed by Kyle
+2026-11-10); Kyle gave the go-ahead the same day. Kyle's `/code-review` of the
+change (2026-11-11) found no fault in the arithmetic. It did find weak spots in
+the evidence and errors in this write-up, corrected below (see "The review").
+**Installed 2026-11-11 09:54, Kyle's call**: fat `2c590187`. See "Install"
+below. Work, scripts and logs are in `work/twin/` (`NOTES.md`).
+
+### The change
+
+`pl_transform_fast_try` (`plattice.cuh`) computes d^(q-2) mod q by Montgomery
+exponentiation, then checks itself: `REDC(REDC(d*acc)) == 1`. Before, it was
+left-to-right square-and-multiply, with the multiply done on every bit and then
+selected: 2(nb-1) montmuls for q-2 of nb bits. Now it uses fixed 2-bit windows
+over {d, d^2, d^3}:
+
+- 2 montmuls of setup.
+- Two squares and one multiply per window. Window 00's multiply is computed
+  and dropped, so lanes stay converged.
+- The top window takes 1 or 2 bits, so the rest align to bit 0.
+
+That is 2 + 3(nb-2)/2 montmuls for even nb and 2 + 3(nb-1)/2 for odd: 44
+against 58 at nb = 30 (−24%), 47 against 60 at nb = 31 (−22%), 44 against 56
+at nb = 29 (−21%).
+
+Every montmul is a ring operation in Z/qZ for odd q, any addition chain to q−2
+reaches the same residue, and `pl_redc` returns [0, q) for T < q·2^32. So acc,
+the self-check and rt are the same bits for every input, prime q or not.
+
+Two codegen problems ate most of the first build's gain (43 instructions per
+2 bits against 46):
+
+- **The table lookup.** nvcc made the nested `?:` a divergent branch
+  (BSSY/BSYNC; every lane has its own q). It is now two plain selects, in one
+  helper, `pl_sel3`, for both uses.
+- **The montmul's compare.** `pl_redc`'s `(uint32_t)(((uint64_t)m*q)>>32)` led
+  nvcc to compare h and u as a 64-bit pair, 9 instructions a montmul where 6
+  do. It is now `PL_MULHI32(m, q)`, which is `__umulhi` on the device and the
+  64-bit shift on the host, defined beside `PL_CLZ32`.
+
+Probe SASS, instructions per exponent bit: base 20.75, `__umulhi` alone 16.5,
+windows alone 17, both 13.4.
+
+The same function runs on the host each special-q: the small-sieve tables
+(`pipe_side_prepare_q`, `td_fill_small`). So host prep changed too, and got
+faster (Timing).
+
+### Gates
+
+- **CPU, `work/twin/eqv/`.** The base header (HEAD eaba635) and the tree's,
+  compiled side by side, comparing `pl_transform_fast_try`'s (taken, rt) over
+  92,130,870 inputs:
+  - exhaustive over odd q < 600, every root and every d;
+  - 20M random odd moduli of every bit length, with coefficients inside, at
+    and past the 2^32 guard;
+  - the largest odd moduli.
+
+  **0 mismatches**, 25,950,727 taken by the fast path (`runs-eqv.final.txt`,
+  on the final header). 9 of 9 mutants were caught (`eqv/mutants.py`).
+- **fbtest.** Base and new are identical. The fast path's counts must not fall,
+  because a wrong inverse would fail the self-check and drop to the general
+  path silently: 43,487,736 of 45,765,270 taken in both.
+- **Device against host, `work/twin/devcheck.cu`.** 92,130,870 cases, 0
+  mismatches, 25,950,727 taken. These are exactly eqv's inputs. Both programs'
+  input streams hash to `2df0eb6a42565e86` (`eqv/ordprobe/`), so device ==
+  host == base holds on one input set. The first eqv run drew its coefficients
+  as function arguments, in unspecified order, so it saw other inputs (25,950,269
+  taken); the review caught that.
+- **SASS (sm_120 builds).** 107 of 109 function bodies are identical; the 2
+  that differ are `k_transform<0>` and `<1>`. The inverse loop goes from 23
+  instructions per bit to 29 per 2-bit window. The function is the same size
+  (1,029 -> 1,030 non-NOP at `<0>`), since the setup grew as the loop shrank.
+- **Resources.** sm_120: identical in the 107 functions outside `k_transform`;
+  `k_transform` is REG 26. The fat build (`gate.sh`, `CPU_ONLY=1`,
+  `gate.cpu.txt`) shows 642 of 654 bodies identical, the 12 that differ all
+  `k_transform`, and one register change: **sm_90 `k_transform<1>` REG 30 ->
+  34**. At 256 threads a block that is 40 registers allocated, so 6 blocks and
+  1,536 threads per SM instead of 2,048, on a latency-bound montmul chain. It
+  is untimed: there is no Hopper card here.
+- **On the card** (`work/twin/after_card.sh`, once the msieve-s sopt A/B had
+  left it, 11:27-11:54):
+  - `cofcheck.sh` on new: golden test passed.
+  - `abcheck.sh` base new, all four sets: 36 of 36 identical.
+  - The timed A/B below: 40 runs, 0 failed, every relation file
+    byte-identical.
+
+### Timing
+
+`work/twin/ab.sh 4`, interleaved, sm_120 builds (base `80c100ba`, new
+`bc44abd9`).
+
+Run conditions:
+- Host load was ~15 in round 1, fell from 13 to 2.7 through round 2, and was
+  2.2-2.6 in rounds 3-4.
+- No Windows 3D users before the timing; after it, two, at 1% and 2%.
+
+Means of all four rounds, ms/q:
+
+| job | transform + plattice | per round | wall per q | per round | host per-q |
+|---|---:|---|---:|---|---:|
+| C148 | 2.965 -> 2.720 (−8.3%) | −8 −9 −11 −6 | 9.35 -> 9.23 (−1.3%) | −2.8 −2.4 −0.3 +0.3 | 0.414 -> 0.409 |
+| c135 | 0.368 -> 0.336 (−8.7%) | −8 −10 −9 −7 | 2.58 -> 2.56 (−1.0%) | −1.1 −0.8 −0.8 −1.2 | 0.245 -> 0.230 |
+| c143 | 0.603 -> 0.565 (−6.4%) | −12 −3 −7 −4 | 4.35 -> 4.33 (−0.3%) | −0.5 +0.7 −0.5 −0.9 | 0.244 -> 0.229 |
+| I16 | 4.440 -> 4.053 (−8.7%) | −9 −10 −7 −9 | 128.84 -> 129.63 (+0.6%) | −0.1 −1.4 +3.3 +0.7 | 1.253 -> 1.143 |
+| c183 | 5.474 -> 4.897 (−10.5%) | −5 +5 −23 −22 | 34.59 -> 34.49 (−0.3%) | +0.3 −0.1 +0.2 −1.4 | 0.721 -> 0.664 |
+
+The stage times include sharing the card with the other q in flight, so they
+are not kernel times. The stage includes plattice, so the inverse itself fell
+by more than the column shows. "Host per-q" is the host's sieve-table and
+staging time, which runs the same new loop: −1 to −9%.
+
+Per-q wall:
+- **c135:** the one job where every round agrees.
+- **C148:** −1.3% over four rounds, but only rounds 1-2 show it; rounds 3-4
+  are ±0.3%. `k_transform` was 12.1% of kernel time there (finding 147), and
+  the stage fell 0.25 ms of a 9.3 ms q.
+- **I16 and c183:** the saving is below the run-to-run spread. At I16 the
+  transform is 2.4% of kernel time (finding 147), and its +0.6% is one +3.3%
+  round.
+
+**Whole-process time went the other way.** By `/usr/bin/time`, means of four,
+in seconds:
+
+| job | base | new |
+|---|---:|---:|
+| C148 | 20.31 | 20.85 (+2.6%) |
+| c135 | 16.85 | 17.32 (+2.8%) |
+| c143 | 10.13 | 10.22 (+0.9%) |
+| I16 | 49.08 | 49.30 (+0.5%) |
+| c183 | 22.88 | 23.92 (+4.6%) |
+
+Split into the per-q loop (q × wall per q) and the rest, the loop is faster
+for new on four jobs, and 0.6% slower on I16 (its one +3.3% round). The rest
+is startup and teardown: factor bases, card setup, the final flush. On C148,
+c135 and c183 it falls into two levels about 2.2-2.8 s apart, in both builds.
+c143 and I16 do not show the split.
+
+**The split has the size of the wall clock's steps.** `/usr/bin/time` takes elapsed
+time from the wall clock (CLOCK_REALTIME). On this host the wall clock is
+stepped back by about 2.48 s every ~32 s: `work/twin/mtime/clock.txt`
+recorded 9 steps in 300 s, at load ~18 on 2026-11-11. So a run comes out
+~2.5 s short whenever a step lands inside it, and a 10-50 s process time
+carries that quantum.
+
+The per-q figures read CLOCK_MONOTONIC_RAW (finding 134) and do not see the
+steps. The same steps also explain the two fat builds whose `make -q all`
+found an object 1.4-1.6 s newer than the link made from it.
+
+So the process-time column is evidence neither way. Nothing in the change runs
+outside the per-q loop, and a rerun would have to time the whole process on
+RAW. Checking against the Windows host clock reproduced finding 134 with
+Python's CLOCK_MONOTONIC: 8.4% fast over 120 s. That is why bench reads RAW.
+
+The cause was found the same day: the Windows clock was 4.07 s fast with its
+time service stopped. WSL's host sync slewed the guest towards it at +8.3%
+while `systemd-timesyncd` stepped it back to NTP. Kyle fixed it at ~07:52, by
+syncing Windows and disabling timesyncd. After that: 0 steps in 300 s, and
+CLOCK_MONOTONIC equal to RAW (STATUS, Performance accounting). A process-time
+A/B from here on reads true.
+
+### Process time, rechecked on the fixed clock (2026-11-11, after the install)
+
+The same two sm_120 binaries (`80c100ba`, `bc44abd9`), the same `ab.sh`, four
+interleaved rounds, into `work/twin/runs2/` (`runs-ab2.txt`). Host load was
+1.0-3.0 throughout. At the start, three Windows 3D users were at 0.3-2.7%; at
+the end, none was above 0.2%. All 40 runs passed, and every new relation file
+was byte-identical to base's.
+
+Means of four, with the per-round change, new against base:
+
+| job | process time, s | per round, % | wall per q, ms | per round, % |
+|---|---:|---|---:|---|
+| C148 | 20.80 -> 20.34 (−2.2%) | −1.5 −2.1 −2.0 −3.2 | 9.317 -> 9.092 (−2.4%) | −1.3 −2.5 −2.3 −3.7 |
+| c135 | 16.80 -> 16.56 (−1.4%) | −2.7 −2.2 −0.4 −0.4 | 2.510 -> 2.473 (−1.5%) | −2.7 −2.0 −0.4 −0.8 |
+| c143 | 9.36 -> 9.37 (+0.1%) | +2.9 −0.4 −0.8 −1.3 | 4.290 -> 4.290 (0.0%) | +2.8 −0.2 −0.9 −1.7 |
+| I16 | 48.83 -> 48.64 (−0.4%) | −0.7 −0.0 −0.3 −0.4 | 126.36 -> 126.03 (−0.3%) | −0.3 +0.1 −0.4 −0.4 |
+| c183 | 22.02 -> 21.91 (−0.5%) | −0.2 −0.4 −0.8 −0.6 | 33.27 -> 33.13 (−0.4%) | +0.3 −0.5 −0.9 −0.6 |
+
+Process time now moves with the per-q wall, round by round. The time outside
+the band (process time minus q × wall per q; `work/twin/remainder.py`) has a
+median that is equal in both builds to within 0.03 s on every job: C148 2.15,
+c135 0.60-0.61, c143 0.78, I16 7.17-7.20, c183 2.03 s. Across rounds it varies
+by at most 0.4 s. Before the fix, it varied by up to 3.3 s within a job
+(C148 1.16-4.43 s, c135 −0.49 to +2.00 s). So the earlier +0.5 to +4.6% was the clock, and nothing in
+the change costs time outside the band.
+
+Per-q wall reads a little better than the first A/B: C148 −2.4% and c135
+−1.5%, each in every round, at load ~2 where the first ran at up to 15. c143's
+one +2.8% round is round 1, and I16 and c183 stay within ±1%. The transform +
+plattice stage fell 8-10% again (c183 −21%, where it was −10.5%). Stage times
+include sharing the card with the other q in flight, though, so they move
+with load and are not kernel times; the wall column is the measure.
+
+### The review (Kyle's `/code-review`, 2026-11-11)
+
+It found no correctness fault. It found these weak spots, now fixed:
+
+- **No standing device check.** `__umulhi` is device-only, and a device-only
+  fault is silent in a run: the self-check fails, entries fall through,
+  relations stay identical. The only device test was `devcheck.cu`, which is
+  in the gitignored `work/`.
+  - Now `bench/xftest.cu`, run by `make xfcheck` inside `make check`, like
+    finding 153's `multest`. It checks `PL_MULHI32` and `pl_redc` on
+    structured words, and `pl_transform_fast_try` exhaustively over odd
+    q < 256 plus 4M random and edge moduli, device against host.
+  - `work/twin/xfmutants.py` holds 7 device-only mutants that it must catch:
+    signed `__mulhi`, `__clz` off by +1 or −2, and others. Both ran on the card
+    before the install, and both passed: see "Install".
+- **devcheck and eqv saw different inputs.** Fixed as above.
+- **Stale comments.**
+  - The header said host and device run "bit-identical code"; now it says the
+    same source, with the two per-platform primitives named.
+  - The fast-path block still described a bit at a time.
+  - `verify_cpu.c` said it ran "the device's own transform".
+- **Two copies of the codegen-sensitive select.** Now one, `pl_sel3`.
+- **This write-up.** The heading's numbers did not match its table; the run
+  conditions were misstated; "~24%" holds for even nb only. It left out the
+  sm_90 register change, the host-side change and the process-time result.
+  All are corrected above; the process-time result matches the wall clock's
+  steps.
+
+The review fixes change no instruction of the sieve: see `work/twin/NOTES.md`
+for the SASS of the rebuilt `new2` against the timed `new`.
+
+### Install
+
+The fat build of exactly the tree's source, `2c590187` (`eaba635f-dirty`;
+`work/twin/build.sh fat`). Kyle called it 2026-11-11, and the card was free
+from 09:34 (`work/twin/card_run.txt`).
+
+- **Card checks first** (`work/twin/review_card.sh`):
+  - `xftest` (the final tree, sm_120): `PL_MULHI32` and `pl_redc` each 0 of
+    1,048,576 differ; `pl_transform_fast_try` 0 of 9,723,390 differ, with the
+    fast path taken on 2,468,879 and refused on the rest. 0 of 4 checks
+    failed.
+  - `xfmutants.py`: the control passed, and all 7 device-only mutants were
+    caught. The `PL_MULHI32` check caught the three mulhi mutants; the
+    transform check caught `__clz` +1, `__clz` −2 and sel3 w3 -> d2; the
+    `pl_redc` check caught the missing final add of q.
+- **Gated** against the installed `5512830e` by `work/twin/gate.sh`
+  (09:36-09:51, `gate.txt`, `gate/gate.gate.txt`):
+  - **SASS, every arch:** 642 of 654 function bodies identical. The 12 that
+    differ are the two `k_transform` instantiations on each of the six
+    archs.
+  - **Resources:** all 642 functions outside `k_transform` identical. Inside
+    it, only sm_90 `k_transform<1>` changed (REG 30 -> 34).
+  - **The timed code:** fat's sm_120 `k_transform` SASS is identical to the
+    build timed above (1,845 instructions).
+  - **`work/emitw/gate.sh`**, installed against fat:
+    - `abcheck`: 36 of 36 identical.
+    - c135 20,000 q: identical to finding 138's reference (1,855,599
+      relations), and all of them rebuild both norms exactly.
+    - kill -9 at 20 s and at 45 s, then resume: both identical to the
+      reference.
+    - SIGINT, SIGTERM and a stop file: each drained and resumed to the
+      reference.
+    - SNFS-301 over 10 q: identical (669 relations).
+    - `make check` in fat: all gates passed.
+
+`work/twin/install.sh` then installed it the way finding 154's was, with the
+CUDA client off. Fat's objects were copied, the binary swapped by `mv`, then
+`make all` ran and `make -q all` came back clean. `make check` in the tree
+printed "all gates passed" (`tree.check.txt`): `multest` 0 of 34 failed,
+`xftest` 0 of 4. `bench/bench` is `2c590187`, copied to
+`work/twin/bench.installed.155`; the previous `5512830e` is
+`work/xdbl/bench.installed.154`.
+
+## Finding 156 — row j = 0 can list a composite as a large prime. A bucketed prime whose transformed root is projective hits only row 0, `k_transform` gives it an empty walk, so trial division at (±1, 0) never sees it, and `mz_split`'s "prime by size" rule then writes the product of two such primes as one prime. 3 relations in 38.2M unique at c135 (q 1.5M-9.3M), each written twice; CADO's `dup2` aborts on the first. Fixed in the tree 2026-11-11 by dropping row 0 in `k_intersect_compact` and refusing J above the bucket threshold for relation-producing runs (Kyle's go-ahead); fat `bench/bench` `c23282d5` installed 2026-11-11 21:42, Kyle's call
+
+STATUS row 48. Found 2026-11-11 by the shorter-J test (finding 157), when
+CADO's `dup2` stopped on J=4096's unit 3:
+
+```
+Renumber table is corrupt: cannot find p=0xef28ae1, r=0x7799a80 on side 1 ;
+NOTE that this p is not prime, which is very unexpected. See bug #30048
+```
+
+Work and scripts are in `work/shortj/`. `primecheck.c` runs Miller-Rabin on
+every factor of every relation line (exit 1 if any is composite).
+
+### The relations
+
+`primecheck` over all 53.3M raw J=4096 lines (78 units, q 1.5M-9.3M) found
+three, each on two identical lines:
+
+| q | (a,b) | side | listed "prime" | really |
+|---|---|---|---|---|
+| 1,866,083 | (43551, 2) | 1 | 250,776,289 | 13,001 × 19,289 |
+| 3,701,267 | (−109669, 3) | 0 | 293,873,533 | 12,781 × 22,993 |
+| 8,087,413 | (−250744, 5) | 1 | 520,452,497 | 9,341 × 55,717 |
+
+J=3072 has the same three. J=2048, which went on to q 14.3M, has two more:
+(−109669, 3) again, from a second special-q, and (484415, 11) at side 1,
+218,620,477. Every factor in every product is between 8,192 and the side's
+lim. The gate's c135 reference (`work/ckpt30/gate/census.new.rel`, 1.86M
+relations) has none.
+
+Each one is the point (i, j) = (−1, 0) of its q-lattice: run through
+`qlat_build`'s reduction, (a, b) is ±(a0, a1), the shorter reduced vector. The
+second copy is (1, 0), which gives the same relation with the opposite sign.
+
+### How it happens
+
+1. At (1, 0) the point is (a, b) = (a0, a1). A factor-base prime p divides
+   that norm exactly when a0 ≡ r·a1 (mod p). That is the transform's D ≡ 0,
+   so its row divisor g is p: hits are confined to rows j ≡ 0 (mod p), and
+   for p > J that means row 0 only.
+2. Small-tier trial division handles this: `td_fill_small` keeps g, and
+   the trial-division kernel's row test (`td.cuh:1019`, `if (jglobal % g)
+   continue`, and its twin at `td.cuh:1236`) passes j = 0 because
+   0 % g == 0.
+3. Bucketed primes (p ≥ bkthresh = I, 8,192 here) do not. `k_transform`
+   emits an empty walk for g > 1 (its comment from `bench_kernels.cu:86`,
+   the branch at line 127; line numbers as of the fix). Its comment argues the loss is "exactly zero" because g > 1 "needs
+   q | (rows), and every bucketed q exceeds J". But q divides j = 0. The
+   counter has the same gap: it adds (J / g) × (I / m), which is 0 for
+   g > J. Rows j ≡ 0 (mod g) in [0, J) number (J − 1) / g + 1, one more.
+4. So the sieve never adds those primes' logs at (±1, 0), and the resieve
+   never offers them to trial division. Row 0's reduced-basis norm is small
+   enough that the point survives the threshold anyway.
+5. The primes stay in the cofactor, and two routes write a product of two
+   of them as one large prime:
+   - **No ECM at all.** If the cofactor is that product alone, at most lpb
+     bits, `cof_classify` accepts it (`prp.cuh:199`, CADO's case (a)) and
+     `mz_split` writes it at once. Two of the three went this way: q 3,701,267
+     on side 0 (293,873,533 alone, 29 bits) and q 8,087,413 on side 1
+     (520,452,497 alone).
+   - **After an ECM split.** `mz_split` (`cofac.cuh:771`) treats any piece
+     below lim² as "PRIME by construction -- trial division removed every
+     factor below lim". At q 1,866,083 the side-1 cofactor was
+     250,776,289 × 850,197,193 (58 bits), and ECM split it into those two.
+
+   If each piece holds one prime the relation is correct, only found the hard
+   way. The missed primes also cost yield: they stay in the cofactor's bit
+   count, so the point can fail mfb or the gap test it would otherwise
+   pass.
+
+Row 0 holds one primitive point per q, so it gives at most one relation per
+special-q. J=4096 had 12 in about 530K q: 12 pairs of identical lines in
+53.3M. Three of the 12 have a composite.
+
+### What it breaks, and what does not catch it
+
+- CADO's `dup2` aborts on the first one (above).
+- msieve: not checked. Its behaviour with a composite listed as a prime is
+  unknown here.
+- NFS@Home runs this binary. The rate at NFS@Home's larger jobs and q is not
+  measured.
+- `abcheck` compares a base build with a new one, so a fault both share
+  passes.
+- `--check-relations` does test every listed factor for primality: it
+  reports these as "carried a COMPOSITE factor" and exits 1. But the gates
+  ran it only on files that held none. The gate's c135 reference has two
+  row-0 relations, both with prime factors.
+
+### The fix (2026-11-11, Kyle's go-ahead; not installed)
+
+Of the options (drop row 0, or give (1, 0) a full trial division), dropping
+the row is the simpler one and costs at most one relation per q.
+
+- **`bench_kernels.cu`.** `k_intersect_compact` rejects j = 0 before the gcd
+  test. That one line is the functional change. `k_emit_ranked` reads the
+  two-sided bitmap this kernel writes, so it follows. The comments that
+  carried the wrong argument are corrected: `k_transform`'s "exactly zero",
+  the primitivity block and `bgcd`'s j = 0 note.
+- **`cofac.cuh`.** `mz_split`'s comment names its precondition: trial
+  division must have seen every factor-base prime.
+- **`cofcheck.sh`.** A new case runs c135 at q = 1866083 with the factor base
+  generated in-process and the allowances pinned (58.2/54.81). It requires
+  365 relations, no (43551, 2), no repeated line, and `--check-relations`
+  passing. The binary before the fix writes 367, including (43551, 2) twice
+  with a composite, and fails the check.
+- **`oracle/`.** `c135.job` added, with its manifest and README entries.
+
+A code review of that change (2026-11-11) found the drop complete only for
+J ≤ bkthresh, and two readers of the survivor count that lost the row-0
+points silently. The second pass, also with Kyle's go-ahead:
+
+- **J above the bucket threshold is refused** for any run that writes
+  relations or candidates (`bench_main.cu`, beside the bkthresh ≥ I guard).
+  With J > bkthresh, a bucketed prime with g = p also hits rows p, 2p, ...,
+  where trial division never sees it, which is the same fault away from row
+  0. A sieve-only run may still go on. No production shape is affected: I16
+  sieves J = 32768 = I/2 and c135 J = 4096 = I/2, and abcheck's J > I cases
+  are all single-side sieve runs. The build before this accepts
+  `--cofactor --logI 13 --J 16384` at q 1866083 and writes 521 relations
+  (none composite at that one q).
+- **The dropped points are counted.** `k_intersect_compact` now drops row 0
+  after the gcd and q | b tests and adds the points to a counter (`nrow0`,
+  the second word of the pipeline's `d_n`, read back in the same 8-byte
+  copy). Two readers needed it:
+  - the `--other-bits` print's "CADO-comparable" figure, which must equal
+    `dumpcmp --and`'s primitive count. At c135 q = 8087413 (ρ 4802299) both
+    are 6,564; the first pass printed 6,562;
+  - the pipeline's "no survivors at this q" rule, now
+    `!hn && (nslab_skipped_q || !hrow0)`. A q whose only two-sided survivors
+    are (±1, 0) is an empty q, not a fault. The first pass made it fatal.
+    `--verbose-q` reports the dropped points.
+- **`cofcheck.sh`.**
+  - The row-0 case pins the cofactoriser, so a change of default cannot
+    move 365: ECM on both sides, 4 rounds of 8 curves, B1/B2 100/3000 on
+    side 0 and 140/4200 on side 1.
+  - New case: J = 1 at q = 8087413, first root, where (±1, 0) are the only
+    survivors. It requires exit 0, the two points reported dropped, and no
+    relation. HEAD writes the composite relation twice; the first pass exits
+    255 on "no survivors at this q".
+  - New case: `--cofactor --J 16384` at logI 13 must be refused by the J
+    guard, not by another check.
+- **`work/row0/sasscheck.sh`** accepts the kernel's renamed symbol (its
+  signature gained the counter), provided every arch loses as many
+  `k_intersect_compact` bodies as it gains.
+
+Evidence for the first pass (`work/row0/`, NOTES.md):
+
+- **SASS, sm_120, same toolkit.** Only `k_intersect_compact<1,false/true>`
+  differs, 107 of 109 bodies identical, resources identical. Fat, all six
+  archs: 642 of 654 identical, and the 12 that differ are all that kernel.
+- **abcheck, base against new.** 34 of 36 cases identical. c143.i13 and
+  c143.i14's candidate files differ by exactly their row-0 lines, 2 each.
+  `row0cmp.py` checks that: new must be base with only lines deleted, each
+  one (±1, 0) of a special-q in the band, and none left.
+- **c135, 20,000 q.** New is finding 138's reference less its 2 row-0 lines,
+  (37807, 3) twice, and `--check-relations` passes. SNFS301 at 10 q is
+  identical, with no row-0 line.
+- **`make check`.** All gates pass, including the cofcheck case above.
+
+**The toolkit.** The installed `2c590187` was built with CUDA 13.4. apt's
+dist-upgrade on 2026-11-11 installed 13.5 and removed 13.4 (12:05), so any
+build now differs from the installed binary in every kernel. The source
+change is isolated against a 13.5 build of HEAD (above). Installing would
+also move the compiler, so a same-source A/B of installed 13.4 against HEAD
+built with 13.5 prices that.
+
+- **Setup.** `work/twin/ab.sh` ran 4 rounds, interleaved, on the fixed clock
+  (`work/row0/abtk.txt`). Host load was 2.1-2.7.
+- **Relations.** All 40 runs passed, and every relation file is
+  byte-identical between the two compilers.
+- **Speed.** Per-q wall moves by −1.9 to +1.6% per round, with the sign
+  changing within every job. The mean over rounds is:
+  - C148 +0.4%, c135 −0.6%, c143 +0.1%, c183 +0.1%;
+  - I16 +0.4%, the only job leaning one way (3 of 4 rounds slower).
+
+  That is noise, with at most a few tenths of a percent at I16.
+
+**The install gate passed (2026-11-11 17:15-17:29, `work/row0/gate.txt`).**
+It ran fat (`d4fdfe5a`, 13.5) against the installed `2c590187`:
+
+- **S0-S3.**
+  - S0 records the toolkits.
+  - S1/S2 against fatbase: only `k_intersect_compact`, 12 bodies.
+  - S3: fat's sm_120 kernel is the one `card.sh` tested.
+- **G.** This is `work/emitw/gate.sh`, adjusted for row 0.
+  - abcheck: 34 of 36 identical, and the 2 that differ are explained by
+    row 0.
+  - c135 20,000 q: identical to the row-0 reference (1,855,597 relations),
+    and `--check-relations` passes.
+  - kill -9 at 20 s and 45 s: both resume to the reference.
+  - SIGINT, SIGTERM and stop file: each drains and resumes to the
+    reference.
+  - SNFS301: identical.
+  - `make check` in fat: all gates passed.
+  - 0 failed.
+
+**The second pass's gates passed (2026-11-11 20:14-20:41,
+`work/row0/chain2.sh`).** The first pass's install gate is superseded.
+
+- **SASS.** Against HEAD on the same toolkit, only `k_intersect_compact`
+  differs: 24 of 666 bodies on six archs, its two instantiations under the
+  old and new mangled names. Resources are identical outside it; it goes from
+  36 to 38 and 38 to 40 registers on sm_120.
+- **card.sh, HEAD against the tree, sm_120 (`card2.txt`).**
+  - The row-0 case: HEAD writes 367 relations with the composite; the tree
+    writes 365, clean.
+  - cofcheck, with its three row-0 cases, passed.
+  - abcheck: 34 of 36 identical. c143.i13 and c143.i14's candidates differ
+    by their 2 row-0 lines each, as in the first pass.
+  - c135 20,000 q: the reference less its 2 row-0 lines, 1,855,597
+    relations. SNFS301: identical. make check: all gates passed.
+- **Install gate, fat `c23282d5` (13.5) against the installed `2c590187`
+  (13.4) (`gate.txt`).**
+  - abcheck: 34 of 36 identical, the other 2 explained by row 0.
+  - c135: identical to the first pass's output (1,855,597), and
+    `--check-relations` passes.
+  - kill -9 at 20 s and 45 s, SIGINT, SIGTERM and stop file: each resumes
+    to that output.
+  - SNFS301: identical. `make check` in fat: all gates passed, including the
+    two new cofcheck cases.
+  - 0 failed.
+
+Relations are unchanged from the first pass on every band gated; the second
+pass changes counts, refusals and the one fatal rule.
+
+**Installed 2026-11-11 21:42, Kyle's call**: `work/row0/install.sh` (CUDA
+client down, card empty) installed fat `c23282d5` the way finding 155's was
+installed. `make -q all` is clean after the relink, and `make check` in the
+tree passed (`work/row0/install.txt`, `tree.check.txt`). `2c590187` is kept as
+`work/twin/bench.installed.155`, `c23282d5` as `work/row0/bench.installed.156`.
+
+For the shorter-J test the flagged lines were repaired on the way into
+CADO's filter: each composite is written as its two primes, which is the
+true factorisation (`filter.py`).
+
+## Finding 157 — a shorter J loses at c135 when priced as time to a filterable matrix. Sieving each J until CADO's purge reaches the cado-gpu run's target (excess ≥ 3% of the columns after singleton removal), J=3072 takes +5.9% process time (+4.9% q-loop) and J=2048 +12.7% (+9.7%). They need about the same relations (+0.3%, +1.7%), but less of the sieve area per q means going to q 12.4M and 15.8M instead of 10.2M. J=4096 stays
+
+STATUS row 49, the question STATUS raises under "The final metric": "a shorter
+J ... needs more special-q for the same relations, at higher q where yield is
+lower and duplicates more common". Kyle gave the go-ahead 2026-11-11. Work,
+scripts and logs are in `work/shortj/`. This prices c135 only. NFS@Home's work
+units are sized on GGNFS yield, so this bears on Kyle's own jobs.
+
+### Method
+
+`run.py` sieved c135 the way the cado-gpu run did (`work/c135/c135.job`:
+I=13, lim 9M/12M, lpb 29/30, mfb 55/58, lambda 1.89/1.94). It used side-1
+special-q from q = 1.5M in work units of 100K, one `bench/bench` (`2c590187`)
+process per unit.
+
+- **Interleaving.** Each round ran the next unit of every J still going, in
+  an order rotated each round. Host drift therefore lands on all three Js.
+- **Stopping and timing.** A J stopped at a target count of unique (a, b).
+  Process time was measured on CLOCK_MONOTONIC_RAW. bench's own wall per q
+  gives the q-loop time.
+- **Watchdog.** bench ran with `--watchdog 20 --watchdog-kill 90` and a 300 s
+  outer timeout, retrying a frozen unit. There were no stalls. The first
+  attempt had frozen for 69 min on one unit (STATUS 12d), after a driver
+  update without a reboot; it was rerun from scratch after Kyle rebooted.
+- **Card sharing.** The card was shared once, for 3 min between two units.
+  run.py waits while anything else is on the card.
+
+The first target, 38M unique, was too few. J=4096's 38.2M leaves excess
+−338,212 (−3.9% of the columns) after singleton removal. run.py then resumed
+each J to 46M, rebuilding its seen set from its relation files to the
+recorded count. That took 105, 125 and 161 units for J = 4096, 3072, 2048,
+to q 12.0M, 14.0M and 17.6M; every result below is at the lower count L that
+purge needs.
+
+`filter.py` does the pricing:
+
+1. Each J's first-seen relations, in sieving order, are renumbered by CADO's
+   `dup2` with the cado-gpu run's renumber table. dup2 must find 0
+   duplicates and keep every line.
+   - The composite "primes" of finding 156 are repaired first: 6, 8 and 12
+     lines for J = 4096, 3072, 2048.
+2. CADO's `purge` runs with the cado-gpu run's flags and free relations
+   (`-keep 170 -required_excess 0.03`) on the first L relations.
+3. L is bisected to 25,000 relations. The verdict is excess ≥ 0.03 ×
+   ncols after singleton removal, which matched purge's own exit status at
+   all 39 probes.
+4. Time to L is the J's cumulative time to the unit where its unique count
+   reaches L, interpolated linearly inside that unit.
+
+### Result
+
+| J | units to L | unique needed (L) | q reached | process time | q-loop time |
+|---|---|---|---|---|---|
+| 4096 | 88 | 41.04M | 10.23M | 1514.2 s | 1432.5 s |
+| 3072 | 110 | 41.17M (+0.3%) | 12.43M | 1604.1 s (+5.9%) | 1502.3 s (+4.9%) |
+| 2048 | 143 | 41.72M (+1.7%) | 15.77M | 1706.0 s (+12.7%) | 1571.7 s (+9.7%) |
+
+"Units to L" counts the unit in which L is reached; the times are
+interpolated inside it.
+
+How the result comes about:
+
+- **At equal q, a shorter J is slightly more efficient.** Over units 0-77,
+  J=3072 gets 0.874 of J=4096's raw relations in 0.849 of its process time,
+  and J=2048 gets 0.708 in 0.689.
+- **But it has to reach higher q, where yield is lower.** That more than
+  cancels the gain.
+- **Duplicates do not decide it.** The cross-unit duplicate rate at 46M
+  unique falls slightly with J: 31.3%, 30.8%, 29.9%.
+- **Per-unit startup.** Outside the q loop each unit costs 0.94 s at every J.
+  The shorter Js run more units, which is the gap between the process and
+  q-loop columns.
+- **The watchdog's exit wait.** About 0.25 s of that 0.94 s is the
+  watchdog's exit. `wd_stop` (`watchdog.c:410-430`) clears the run flag,
+  then joins a thread that is partway through a 500 ms `nanosleep`
+  (`WD_POLL_MS`). So every process run with `--watchdog` ends 0-500 ms
+  late, and process times fall on a 0.5 s grid from start: 380 of 391
+  units end at x.19-x.20 or x.69-x.70 s.
+  - It costs J=2048's 55 extra units about 14 s, 0.8% of its total. The
+    q-loop column excludes it, and the verdict does not change.
+  - For a client work unit it is noise. A condition-variable wait in place
+    of the sleep would remove it (not done).
+- **Noise.** Apart from that quantum, unit times are stable: consecutive
+  units differ by 0.5 s (median) and at most 2.0 s. The differences are
+  well outside run noise, though each J was sieved once.
+
+### Side observations
+
+- **bench needs more unique relations than las did.** The cado-gpu run's
+  purge passed with 37.14M unique relations from las-glas (q 1.5M-12.9M), at
+  excess +402,221, 4.3% of the columns. bench at J=4096 needs 41.04M, 10.5%
+  more. That is a lower bound: bench's 41.04M is the bisected minimum for the
+  3% target, while las's 37.14M is a whole run that ended past it, so las
+  needed fewer. Bisecting las's set the same way would measure the gap. bench
+  also yields about 29% more raw relations
+  per q than las-glas at the same q:
+  - q 1.5M-1.6M: 1,015,642 against 789,185;
+  - q 9.2M-9.3M: 531,386 against 408,779.
+
+  At equal row counts bench's set has more distinct ideals: 45.49M columns
+  against 43.13M at the start of purge. So the extra relations evidently
+  carry more large primes, and the raw yield ratio overstates bench's lead.
+  This rests on one CADO run. Comparing ideals per relation in the two sets
+  would confirm it.
+- **The log scale depends on J.** bench takes its log scale and threshold
+  bound from the first q's maximum norm, which depends on J. When J=3072 and
+  J=4096 round to the same scale (units 0 and 3: 1.625, bound 95), J=3072's
+  relations are an exact subset of J=4096's. When they don't (unit 4: 1.575/92
+  against 1.600/94), J=3072 keeps relations J=4096's threshold drops: 1,675
+  in that unit. Over the shared 78 units, J=3072 found 49,327 relations
+  (0.11%) and J=2048 63,160 (0.17%) that J=4096 did not. That favours the
+  shorter Js slightly, and they still lose.
+
+## Finding 158 — a restricted fill grid really shares SMs with apply, but the extra fill still costs 17–20 ms/q at I16, against 27–29 at 4608 blocks. The proposed 8–12 ms/q is not reached at normal apply allocation; forcing two apply blocks loses on total wall time
+
+**Date:** 2026-11-13. RTX 5070, sm_120 private snapshot of `2a7618a4`.
+STATUS row 50's test; production code and `bench/bench` are unchanged.
+Scripts, source, full logs, relation files, nsys traces and sampled block
+residency: `work/coresid-20261113/`; detailed method and results in `NOTES.md`.
+
+### Test and controls
+
+I16 NFS job, logI 16, J 32768, q from 297000000, 60 q per timed run,
+pipeline and cofactorisation. The real fill stays 4608 x 32. An extra side-1
+fill writes private scratch, either serially before apply or on a nonblocking
+stream at greatest priority (-5). It joins after that same apply, earlier than
+finding 148's next-fill join, protecting inputs and bounding the test to the
+pair. The baseline allocates the same scratch before the q loop.
+
+The primary extra kernel wraps today's production walk, including the 5/7
+skip and a private continuation output. Finding 148's old `k_fill_lab` is a
+separate control. Resource usage: production copy 40 registers/thread, lab 37
+(allocated as 40), both 1 KiB fixed shared memory/block.
+
+**The old two-block control needed correction.** `PIPE_APPLY_SMEM=45056`
+plus the 1 KiB/block reserve leaves only 10 KiB after two apply blocks,
+insufficient for 12 or 16 fill blocks' reserves. This test uses 36864 B,
+which limits apply to two blocks and leaves room. Normal apply uses 32976 B.
+
+Four interleaved rounds were run. Round 4 is excluded: GPU memory rose about
+260 MiB mid-round, baseline slowed 6%, and the user confirmed watching YouTube.
+Two reversed confirmation rounds followed after YouTube closed. All raw data,
+including the affected round, are retained.
+
+### Result
+
+Main rounds 1–3, median paired extra COMPLETE wall cost in ms/q:
+
+| apply allocation | extra fill blocks | serial | overlapped |
+|---|---:|---:|---:|
+| normal | 4608 | 29.80 | 29.40 |
+| normal | 576 | 46.66 | 19.92 |
+| normal | 768 | 38.72 | 20.36 |
+| two-block control | 4608 | 31.15 | 29.94 |
+| two-block control | 576 | 45.23 | 14.56 |
+| two-block control | 768 | 38.31 | 14.64 |
+
+The two-block baseline is already 143.43 ms/q against normal's 129.10, so
+its smaller incremental cost still gives worse total time. Shaping fill has
+a substantial isolated cost at current I16 scale; finding 52's small-job
+flatness does not carry over.
+
+Quiet-card confirmation, two reversed rounds, normal apply allocation:
+
+| arm | total ms/q | extra ms/q |
+|---|---:|---:|
+| baseline | 129.020 | — |
+| production-copy overlap, 4608 | 155.560 | 26.540 |
+| production-copy overlap, 576 | 146.425 | 17.405 |
+| production-copy overlap, 768 | 147.080 | 18.060 |
+| old lab overlap, 4608 | 156.535 | 27.515 |
+| old lab overlap, 576 | 148.135 | 19.115 |
+| production copy, default priority, 576 | 168.890 | 39.870 |
+| production copy, default priority, 768 | 166.730 | 37.710 |
+
+The 576/768 high-priority production-copy runs repeat within 0.11/0.02 ms/q.
+Their improvement over 4608 is about 9 ms/q. Default priority gives back most
+of it. The old scratch kernel confirms the direction.
+
+### Same-SM residency, measured
+
+Separate diagnostic kernels record thread-0 start/end globaltimer and SM ID
+for every extra-fill block and every 32nd side-1 apply block. Positive overlap
+on the same SM occurred for 504/16384 sampled apply blocks at 4608 (3.1%),
+5778/16384 at 576 (35.3%), and 5388/16384 at 768 (32.9%), on all 48 SMs.
+These are sampled-block fractions, not elapsed-time fractions. Instrumented
+kernels retain 40 registers, zero stack and the same shared-memory allocation;
+their wall times are not used as performance measurements.
+
+Thus the proposal's absolute claim that the previous shape never shares an
+SM is false, but confining the fill makes sharing much more substantial.
+nsys separately shows why the win is limited: at 4608, extra fill is fully
+overlapped yet apply takes 16.02 ms per side-1 launch. At 576, the pair takes
+14.42 ms: fill 14.41 and apply 13.42, against serial-576's 13.47 and 8.06 ms.
+Baseline side-1 apply was 8.74 ms in its trace. Both the grid's isolated cost
+and the apply slowdown matter.
+
+### Validation and next
+
+96 successful runs, 91 byte-identical relation comparisons against fresh
+installed-binary references, zero scratch overflows and exact expected launch
+counts. Timings use CLOCK_MONOTONIC_RAW. No production overlap implementation
+was built or installed.
+
+The restricted-grid idea stays open, with a smaller measured upside than the
+proposal. This duplicate-work probe does not establish a 10–20% production
+wall gain. The no-extra-bucket side-1 resieve pairing remains a reasonable next
+experiment; its own slowdown and buffer dependencies still need measuring.
+
+### Review, same day: where the fill's blocks sat
+
+A reviewer's read of the block sampler's records, nothing run on the card:
+`work/coresid-20261113/review/` (`blocks2.py`, `blocks2.txt`). These are the
+instrumented build's 15 paired launches per arm, so they compare launches
+within that build and are not wall times.
+
+**The 576 and 768 arms did not place the fill 12 or 16 per SM on every SM.**
+The harness releases the extra fill on an event recorded after the real fill,
+and the probe stream runs a cursor memset before it; the apply is next on the
+sieve stream. The apply's first block starts 0-60 us ahead of the fill's, so
+the apply holds all 48 SMs (three blocks, every warp) and the fill enters as
+apply blocks end, one freed slot at a time: 16 blocks on an SM (one apply
+block's 16 warps), then 22-23 (the 24-block limit, which leaves that SM one
+apply block). The fill runs out of blocks before it reaches every SM. Launched
+alone (the first launch of each run) the same grids do sit 12 and 16 per SM on
+all 48.
+
+| arm | SMs holding 16 fill blocks at mid-fill | launches | pair span, ms |
+|---|---|---:|---:|
+| 4608 | none: 24 on all 48 | 15 | 15.4-17.6, median 16.35 |
+| 768 | 35-46 | 3 | 11.79-11.91 |
+| 768 | 8-15 | 5 | 12.80-13.11 |
+| 768 | at most 4 | 7 | 13.24-14.03 |
+| 576 | 30-36 | 2 | 12.34, 12.53 |
+| 576 | 10-22 | 8 | 13.21-14.55 |
+| 576 | at most 2 | 5 | 13.81-15.59 |
+
+In the 576 and 768 rows the other SMs that hold any fill hold 22-23 blocks
+(a few hold 17-21), and the rest hold none: 576 blocks reach 26-36 SMs and
+768 reach 34-48.
+
+Which mix a launch gets is a race, and the pair's span follows it. That is
+also why 576 and 768 time alike: they are the same arrangement with a
+different number of SMs left out.
+
+Sampled apply block time, by the fill blocks resident on the same SM while the
+fill runs (576 arm / 768 arm):
+
+| fill blocks on the SM | apply block, us | samples |
+|---|---:|---:|
+| none | 29.9 / 29.8 | 9,553 / 7,614 |
+| 16 | 34.9 / 35.7 | 2,758 / 2,165 |
+| 23 or more | 36.1 / 38.7 | 861 / 1,470 |
+
+Apply alone, before or after the fill, is 29.0-30.0 us. So an apply block on
+an SM with no fill block is not slowed by the fill running on the other SMs:
+the cost is local to the SM, not L2 or anything else card-wide. On a shared SM
+the apply loses mostly block slots (two beside 16 fill blocks, one beside 23,
+by the warp and block limits) and takes 17-30% longer per block. A fill block
+lives 9.41 ms at 16 per SM and 11.02 at 23 (576 arm; 7.90 and 9.26 at 768).
+
+What follows:
+
+- The grid was half the variable; placement is the other half, and these runs
+  did not control it. At 16 per SM nearly everywhere the pair is 11.8-11.9 ms
+  against 13.11 for the median 768 launch and 8.33 for apply alone in this
+  build: about +14 ms/q for the extra fill against +19 (the timed runs' +18 to
+  +20 agree with the latter). An inference from three launches, not a timing.
+- Row 50's +8 to +12 is refuted either way. The proposal took finding 52's
+  flat grid (a small job) and finding 80's +8.5% at 1152 as the cost of
+  shaping; at I16 it is +30% at 768 and +57% at 576.
+- Next arm, same harness: fix the placement, confirm it with the block
+  sampler, and time it. Two ways. (1) Give the fill the head start: make the
+  apply wait on an event recorded on the probe stream just ahead of the extra
+  fill, so both are released together and priority puts the fill's blocks down
+  first (alone, 768 blocks sit 16 per SM). (2) Make a second helping
+  impossible: the fill as 48 x 512 (the same 24,576 threads as 768 x 32; the
+  walk indexes by global thread) with its shared memory padded so that one
+  block fits beside two apply blocks and two do not fit beside one. By this
+  finding's accounting (102,400 B per SM, 1 KiB reserved per block, apply at
+  32,976 B) that window is about 200 B wide, near a 33.3 KB request, so (1) is
+  the safer first try.
+- The resieve pairing needs the same control. Its coarse block is 512 threads
+  and 32 KB, an apply block's footprint: at priority, with more than one block
+  per SM to place, it will take every slot the apply frees, as the 4608 fill
+  did.
+
+**Tested 2026-11-14, finding 159.** The +14 ms/q above did not survive, and
+the head start was the wrong way round: a fill placed first keeps the apply
+off the card, and the placement is set by another kernel at that boundary,
+not by which of the two starts first.
+
+## Finding 159 — the extra fill beside side 1's apply hides 10.5-11.9 ms/q of fill at I16, 8.2-9.3% of the wall, however it is placed. A fill placed first locks the apply out; the good placement needs the fill held about 1 ms, and that adds about 1 ms/q
+
+**Date:** 2026-11-14. RTX 5070, sm_120 private snapshots of `2a7618a4`;
+production code and `bench/bench` unchanged. Scripts, sources, logs, relation
+files and block records: `work/coresid2-20261113/`. Its `NOTES.md` has the
+predictions as written before each of the three passes; most of them failed,
+and they are listed at the end.
+
+### Test
+
+Finding 158's probe with the extra fill's release under control: a second
+side-1 fill of the slab just filled, into private scratch, beside that slab's
+side-1 apply, joined after it. Same job (I16, J 32768, q from 297000000,
+60 q a timed run, pipeline and cofactorisation). The real fill stays
+4608 x 32. An instrumented second build records where every fill block and
+every 32nd apply block ran, 31 paired launches an arm.
+
+| arm | the extra fill |
+|---|---|
+| ser4608 | 4608 x 32 on the sieve stream, ahead of the apply: the fill's own cost |
+| ovl768 | finding 158's arm: 768 x 32 at greatest priority, released when the real fill ends |
+| head576, head768 | the apply made to wait on an event recorded just ahead of the fill |
+| dly768 | head768 plus a 100 us wait ahead of the apply |
+| one512 | 48 x 512 with 33,280 B of shared memory a block, released as ovl768 |
+| late576, late768, late512 | the fill held 150 us by a wait on its own stream |
+| late768m, late512m | the fill held 1 ms |
+
+"Hidden" below is ser4608's extra cost less the arm's: the fill work the
+pairing took off the wall.
+
+### Timed
+
+Third pass, four rounds, a quiet card (base 126.85-127.80 ms/q); median of the
+per-round differences, range in brackets:
+
+| arm | wall ms/q | extra ms/q | hidden ms/q | of the wall |
+|---|---:|---:|---:|---:|
+| ser4608 | 156.68 | +29.08 (28.94-29.82) | | |
+| ovl768 | 146.16 | +18.97 (17.90-19.39) | 10.52 | 8.2% |
+| late768m | 145.09 | +17.94 (16.61-20.44) | 11.15 | 8.7% |
+| late512m | 144.44 | +17.11 (16.13-17.95) | 11.86 | 9.3% |
+
+First pass, round 2 (the round a host load spike did not touch; base 127.89):
+ser4608 +28.39, ovl768 +18.45, head576 +18.53, head768 +18.28, one512 +17.68,
+so hidden 9.9-10.7; dly768 +21.59 against its own control. The second pass's
+timed rounds are not used: the other session's `polyselect` ran in bursts
+between them and Firefox was on the card (base 126-137).
+
+### Placement
+
+Instrumented build, so these compare launches within it. "One slot an SM":
+at least 25 SMs holding exactly 16 fill blocks, or at least 30 holding exactly
+one 512-thread block. Pair is first start to last end of the two, median ms.
+
+| arm (pass) | fill's first block after the apply's | launches, one slot an SM | pair, those | pair, the rest | pair, all |
+|---|---|---:|---:|---:|---:|
+| ovl768 (1, 2, 3) | 1-7 us, or 36-65 us | 8, 7, 7 of 31 | 12.02, 12.22, 11.90 | 13.29, 14.00, 13.43 | 13.21, 13.71, 13.36 |
+| head768 (1) | 50 us in 12 launches; 0.4-0.8 ms BEFORE it in 19 | 12 | 12.02 | 13.70 | 13.38 |
+| one512 (1) | 4-107 us | 8 | 11.87 | 13.68 | 13.48 |
+| late768 (2) | 156 us or 211 us | 9 | 12.54 | 14.07 | 13.88 |
+| late512 (2) | 156 us or 211 us | 5 | 12.16 | 14.16 | 13.77 |
+| late768m (3) | 1.00-1.08 ms | 24 | 12.66 | 12.99 | 12.69 |
+| late512m (3) | 1.00-1.06 ms | 26 | 12.58 | 13.64 | 12.65 |
+| ser4608 (1) | serial | | | | 16.30 (fill 8.14, apply 8.01) |
+
+What the records show:
+
+- **A fill placed first keeps the apply off the card.** In dly768's six
+  launches where the fill sat 16 per SM on all 48, the apply's first block
+  started 7.83-7.88 ms after the fill's, as the first fill blocks ended, and
+  the pair ran 16.5 ms, the serial time. Finding 158's first launch of each
+  run looks the same (the fill alone and evenly placed, the apply 7.4-8.7 ms
+  later), though that launch is the first q's and may differ for other
+  reasons. I did not separate this from the wait kernel itself overrunning;
+  its control (the wait without the fill) cost nothing.
+- **In about two launches in three another kernel has the card when side 1's
+  fill ends.** The 150 us arms show it (`early2.txt`): where the fill then
+  gets one slot an SM, about 640 apply blocks have started before it arrives,
+  the full rate, and 90% of the fill's blocks start within 9-17 us. Where it
+  gets two slots, fewer than 100 apply blocks have started, at 41-46 us a
+  block against 30, and the fill's blocks come on over 130-360 us. That
+  kernel was waiting behind the real fill's undispatched blocks (finding
+  134's order); as its blocks end the greatest-priority fill takes the room
+  ahead of the apply's pending blocks, 22-23 blocks on about 33 SMs and none
+  on the rest. Not identified; the previous slab's trial division is on the
+  card then. Which of fill and apply starts first by microseconds, which I
+  took for the cause in finding 158's review, only marks which case it is.
+- **No block shape prevents it.** one512's shared memory stops a fill block
+  joining an SM that still holds an apply block, but two fit an SM that has
+  just been emptied, and then no apply block fits beside them: 13-24 SMs with
+  two fill blocks, as many with none. Half the card each ran 15.1-16.1 ms, no
+  better than serial, so the fill at I16 behaves as bound per SM, not by a
+  card-wide limit (with the apply on the other half; not isolated).
+- **Holding the fill 1 ms fixes the placement and buys little.** One slot an
+  SM in 24-26 of 31 launches, the median pair down from 13.36 to 12.65-12.69
+  ms; timed, 0.6-1.3 ms/q.
+
+**The pair's span overstates the wall.** From spans the pairing is worth
+(16.30 - 12.67) x 4 = 14.5 ms/q; timed it is 11.1-11.9. Fixing the placement
+took 2.8 ms/q off the spans and 0.6-1.3 off the wall. My reading, not
+measured: whatever else shares the card at that point gets less room and
+takes longer.
+
+### What it prices
+
+`--fill-ahead` for slabbed plans: the next slab's side-1 fill, at 768 x 32 or
+48 x 512 on a greatest-priority stream, released about 1 ms into this slab's
+side-1 apply, into a second bucket array (0.90 GB at I16; these runs had
+6.5 GB free). Its walk cursors exist once this slab's fill ends, and side 0
+follows on the array the apply has just read, so nothing else is new. Each
+pair hides 2.6-3.0 ms. Within a q that is three of the four slabs, 8-9 ms/q,
+6-7% of the wall. The fourth is the next q's first fill beside this q's last
+side-1 apply, which needs that q's transforms and cursors early, as
+`--fill-ahead` already arranges for one-slab plans: 8.2-9.3% with it.
+
+Not measured: the real chain reordered (the probe adds a fill, it does not
+move one, and in the build the boundary before the apply is side 0's apply,
+not side 1's fill); side 0's fill and apply; any other job.
+
+### Predictions that failed
+
+- A head start for the fill would cost +14 ms/q against finding 158's +17 to
+  +20: it cost +18.3, and the fill first is the losing order.
+- Releasing the fill 150 us after the apply would make the one-slot placement
+  reliable: 5-9 launches of 31, as without it.
+- With the placement fixed, 13-16 ms/q hidden: the placement was fixed and
+  the wall gave 11.1-11.9.
+
+### Validation
+
+93 runs over three passes. Every relation file is byte-identical to the
+installed binary's for the same q band in its suite; no scratch overflow;
+launch counts exact (240 a timed run). One run was repeated because
+`polyselect` came onto the card during it, and seven first-pass runs that a
+host load spike slowed (1-minute load 12-31 against 7) are left out of the
+figures above and kept in `timing/`. Timings are bench's COMPLETE ms/q.
+
+### Read against the code, same day, before the build
+
+Three corrections to the price, from `pipeline.cuh` and finding 158's base
+trace; nothing run on the card. Kyle then asked for the build
+(`work/fillahead-slab/`).
+
+- **No row tier at I16.** `--fill-rows` defaults to 0 above logI 15, so the
+  slabbed plans launch only `k_fill_atomic` for side 1, the kernel this probe
+  duplicated. STATUS's note had the row tier going with the ahead fill.
+- **The previous slab's trial division moves.** In finding 158's base trace
+  (`work/fillahead-slab/tdoverlap.py`, `tdoverlap.txt`; 40 slabs), the legacy
+  stream's kernels run 1.0 ms (median) inside each side-1 fill and 1.9 ms
+  (mean 1.5) inside each side-1 apply, out of 9.2 ms a slab with the
+  cofactoriser's rounds. In the build the serial fill is gone and the host
+  queues the trial division as the pair starts, so up to about 1 ms a slab of
+  it lands beside the pair, against 2.6-3.0 ms hidden. The probe kept it
+  under the real fill and could not see this.
+- **The 5/7 skip's default assumes the fill is on the chain.** It is on at
+  several slabs per q for that reason (`pipe_fill_skip57`); finding 148
+  measured it at +0.8 to +1.0% on C135 and C143, where a fill already runs
+  beside the chain. The build needs an arm without it.
+
+## Finding 160 — the next slab's side-1 fill beside this slab's side-1 apply (`--slab-fill-ahead`): −7.2% at I16 on the NFS@Home job (−9.2 ms/q at the 512-block default grid; −5.9% at the probe's 768), −6.5% on C194 and −6.2% on SNFS-301. Relations byte-identical through every gate. +1.02 GB of VRAM. The 5/7 skip still pays 2 ms/q beside it. Within a q only: the q boundary is not built. On by default only on sm_120 with 48 SMs (the RTX 5070 it was timed on), off elsewhere; installed 2026-11-15 as the sm_120-only build `0d2bce51`
+
+STATUS row 50; the price is findings 158-159, the note read against the code
+in finding 159's last section. Kyle's go-ahead 2026-11-14 ("start working on
+the change here in main"). RTX 5070, sm_120 snapshots of the working tree
+(`work/fillahead-slab/`: `sync.sh` builds `src/`, `builds.sh` the test
+builds); `bench/bench` was fat `c23282d5` (CUDA 13.5) throughout. **Installed
+2026-11-15 as `0d2bce51`, sm_120 only (below). On by default only on sm_120 with 48 SMs, the RTX 5070, off
+elsewhere (Kyle, 2026-11-14; "The default", below).** The card was shared with another
+session's polyselect tests and, for an hour, a CADO c141 run with a GPU
+siever; every timed run waited for 30 s with neither on the card (Timing).
+
+### The change
+
+On a plan of several slabs per q, under `--q-pipeline`, side 1's fill for
+slab s+1 runs beside slab s's side-1 apply instead of on the sieve stream
+after slab s's side 0 and record scan. Slab 0 of each q keeps its serial
+fill: the q boundary is not covered (row 50's note priced that at about 2%
+more).
+
+- **Release.** `issue_side1` (`pipeline.cuh`) issues slab s's side 1 on
+  `st_sv`, then `slab_fill_ahead(s+1)`: the fill on its own stream
+  `st_sfa`, of the device's greatest priority, waiting on `S1.ev[2]`, the
+  event recorded on `st_sv` immediately ahead of slab s's apply. A wait on
+  another stream's event reaches the card about 50 us after the apply does
+  (finding 133), so the apply always starts first, the order finding 159
+  measured as ovl768. No hold knob: the note's ~1 ms hold was not built.
+- **Grid.** `--slab-fill-blocks N` x 32 threads (`FILL_THREADS_DEFAULT`,
+  whatever `--fill-threads` says), default 512 per 48 SMs scaled by the
+  card's SM count (`bench.h` `SLAB_FILL_BLOCKS_DEFAULT`,
+  `SLAB_FILL_DEFAULT_SMS`; Timing, and the code review below). The fill is
+  `k_fill_atomic` alone at I16: the row tier is off above logI 15.
+- **Join.** Slab s+1's apply waits on the ahead fill's end event (`fa_t1`),
+  in place of its own fill. The fill's time is read from that event pair
+  and reported on its own line, `side-1 fill ahead`, outside `sieve, both
+  sides` (since the review: until then it was in side 1's fill, and the
+  sieve total counted the overlapped time in full, 141.00 ms/q inside a
+  115.74 ms wall).
+- **Workspaces.** Slabs take the two bucket arrays in turn (`sv_ws ^= 1`);
+  the ahead fill writes the one slab s is not using. Everything that read it
+  last (slab s-1's side-1 apply, side-0 fill and apply, record scan) is ahead
+  of `S1.ev[2]` on `st_sv`.
+- **Walk cursors.** Side 1 gets a fourth buffer (`walk_x`). The ahead fill
+  reads the cursors slab s's fill wrote (`walk_next`) and writes `walk_x`;
+  `pside_rotate_walk` turns (cur, next, x, spare) to (next, x, spare, cur)
+  at every issue point and q boundary. The non-rotating swap path refuses to
+  run with the fourth buffer (internal error).
+- **Skips and stops.** A bucket overflow abandons the rest of the q; if an
+  ahead fill is in flight it is waited out there, since the next q's
+  preparation reuses its workspace and cursors on other streams. Every drain
+  (error paths, the loop's exit, `done:`) also synchronises `st_sfa`. Since
+  the review, a fill in flight carries the q (counted at each slab 0's
+  side-1 issue) and slab it was made for, and one consumed by any other is
+  an internal error: no path does that today, but a missed exit would
+  otherwise apply the wrong buckets silently.
+- **Memory.** A second bucket array, its cursors and overflow word, and the
+  fourth cursor buffer: **+1.02 GB** at I16 (steady state 5.43 -> 6.45 GB of
+  11.91 on the NFS@Home job). Allocated after `--resieve-scan`, so the
+  options already measured keep their claim, and with twice the usual
+  margin free (code review); when it does not fit, or the plan has one slab
+  per q, or the pipeline is single-queued, the option is off with a banner
+  line and a runlog note, not refused.
+- **Options.** `--slab-fill-ahead` / `--no-slab-fill-ahead`,
+  `--slab-fill-blocks N` (1 to `BENCH_BLOCKS_MAX`; refused when the option
+  is off, by flag or by the card's default). An explicit
+  `--slab-fill-ahead` with the pipeline off (`--no-q-pipeline`,
+  `--fill-concurrent`, `--qspan`) is refused. The band summary counts the
+  slabs whose ahead fill was used and kept.
+- **Test hook.** `-DPIPE_TEST_OVF_EVERY=N` (default 0, compiled out) makes
+  every Nth side-1 join report a bucket overflow, so the skip path runs with
+  an ahead fill in flight.
+
+### Timing
+
+Bench's COMPLETE ms/q, 60 q, pipeline and cofactorisation, `--watchdog 20`;
+`work/fillahead-slab/timing.sh`, arm order rotated per round. Every
+relation file of every timed run is byte-identical to the installed
+binary's for the same q band.
+
+**The I16 NFS@Home job** (finding 159's command, q from 297000000), grid
+768, build `26fd1528` (before the compiled-out test hook), 16 runs an arm
+(`timing2/`). The script's watcher counted the run itself as another GPU
+user (WSL's `nvidia-smi` lists bench's own process; `diag/` logs only its
+PID), so it repeated every run four times; those are the 16. One of them,
+124.78, may have shared the card; the medians do not depend on it.
+
+| arm | median | mean | min-max |
+|---|---:|---:|---|
+| installed `c23282d5` | 126.89 | 127.17 | 126.64-129.19 |
+| tree, option off | 126.97 | 127.11 | 126.64-128.59 |
+| **option on** | **119.40** | 119.78 | 119.09-124.78 |
+| option on, `--no-fill-skip57` | 121.42 | 121.50 | 121.28-121.95 |
+| option off, `--no-fill-skip57` | 129.07 | 129.45 | 128.72-131.53 |
+
+- Off, the tree times as the installed binary (+0.08 ms, noise).
+- On: −7.5 ms/q, **−5.9%**. The note priced 6-7% within a q
+  (finding 159: 10.5-11.9 ms/q of fill hidden, less the trial division
+  that moves beside the pair, finding 159's last section).
+- The 5/7 skip still pays with the option on: 2.0 ms/q (1.7%), against
+  2.1 ms/q off. Its default stays.
+
+**The grid** (`grid/`, `grid2/`, two sweeps, 2 and 3 rounds):
+
+| blocks | sweep 1 | sweep 2 | median |
+|---:|---|---|---:|
+| 256 | | 120.32, 120.11, 120.63 | 120.32 |
+| 384 | | 118.73, 118.62, 119.01 | 118.73 |
+| 512 | 118.48, 118.90 | 118.23, 117.90, 119.22 | 118.48 |
+| 640 | | 118.33, 117.95, 119.08 | 118.33 |
+| 768 | 120.17, 120.41 | 119.46, 119.41, 120.46 | 120.17 |
+| 1024 | 124.36, 124.47 | | 124.42 |
+| 1536 | 128.31, 128.43 | | 128.37 |
+
+512 beat 768 in all five rounds, by 1.2-1.7 ms; 640 ties it. Why, from
+the same runs' stage tables (ms/q, one run each; fill and apply as the
+table then printed them, the ahead fills inside "fill"):
+
+| blocks | fill | apply | wall |
+|---:|---:|---:|---:|
+| off | 51.70 | 58.73 | 125.00 |
+| 256 | 106.50 | 64.56 | 118.46 |
+| 384 | 82.44 | 65.05 | 116.87 |
+| 512 | 69.12 | 67.35 | 115.74 |
+| 640 | 63.52 | 68.51 | 116.47 |
+| 768 | 60.18 | 69.89 | 117.69 |
+| 1024 | 56.76 | 74.61 | 122.50 |
+| 1536 | 54.87 | 78.22 | 126.44 |
+
+The ahead fill is released at slab s's side-1 apply and not needed until
+slab s+1's, about a slab (wall/4, 29-30 ms) later. Per slab, from the
+`side-1 fill ahead` line added after the review (`gate3/tab.*.out`, one run
+each), the ahead fill takes 25.0 ms at 256 blocks, 17.0 at 384 and 14.2 at
+512. From 384 up it finishes inside that gap with 12 ms or more to spare,
+and the wall follows the apply's total, which grows with the fill's share
+of each SM. At 256 it takes 25 of the 30 ms on average, and the apply's
+total is lower than at 384 while the wall is higher: the next apply waits
+on it, presumably in the larger slabs (not traced per slab). So the rule is the narrowest grid whose fill
+still finishes inside a slab. That is a count of slots per SM: the
+constant 512 is tuned for 48 SMs only, and at 1536 the option is slower
+than off. (The first write-up of this finding said 512 won because the
+next apply waits on the fill; the review corrected it, below.)
+The default is now 512. Confirmed on the build with that default
+(`fc333108`, `t512/`, 3 rounds, rotated):
+
+| arm | r1 | r2 | r3 |
+|---|---:|---:|---:|
+| installed `c23282d5` | 127.55 | 126.46 | 126.87 |
+| tree, option off | 126.86 | 126.92 | 126.79 |
+| **option on (512)** | **117.61** | **117.68** | **117.68** |
+| option on, `--slab-fill-blocks 768` | 119.54 | 119.50 | 119.45 |
+
+−9.2 ms/q against the installed binary's median, **−7.2%**; 512 against 768
+−1.8 to −1.9 ms in every round. The two sweeps put 512 at 117.9-119.2, so
+the spread between sessions is about 1 ms; the order of the arms held in
+every round of every session.
+
+**Other slabbed I16 jobs**, 3 rounds each, the grid at 512 (`fc333108`,
+`t194b/`, `t301b/`) and first at 768 (`a838fa8c`, `t194/`, `t301/`):
+
+| job | grid | installed | option on | per round |
+|---|---:|---|---|---:|
+| C194 (q from 80000023) | 512 | 134.96, 134.55, 135.08 | 126.24, 126.03, 126.17 | −8.5 to −8.9 ms, **−6.3 to −6.6%** |
+| | 768 | 135.69, 135.34, 135.07 | 129.06, 128.55 | −6.5 to −6.6 ms, −4.8 to −4.9% |
+| SNFS-301 (q from 200000000, special-q side 0) | 512 | 134.26, 134.13, 134.17 | 125.54, 125.83, 125.95 | −8.2 to −8.7 ms, **−6.1 to −6.5%** |
+| | 768 | 134.83, 134.24 | 127.66, 127.18 | −7.1 to −7.2 ms, −5.3% |
+
+At the medians, 512: C194 −8.8 ms (−6.5%), SNFS-301 −8.3 ms (−6.2%).
+From the 768 sessions, left out: C194 on r2 (175.48), SNFS-301 ref r2 (141.10) and on r2 (130.49).
+Their stage times match round 1's to under 0.4 ms; only the wall grew
+(C194 by 2.8 s over 60 q, SNFS-301 by 0.4 and 0.2 s), with no watchdog
+line, and one was the installed binary: a stall outside the GPU stages, not
+the option. Those sessions' deltas are per round, r1 and r3.
+
+### Trial division moved
+
+The stage tables also show trial division reshaped (ms/q, one run each,
+grid 512; stage times share the card under the pipeline, so they are not
+additive):
+
+| job | arm | wall | TD + classify, wall | rank scan | norms + TD | classify | device total |
+|---|---|---:|---:|---:|---:|---:|---:|
+| NFS@Home I16 | off | 125.00 | 99.95 | 12.28 | 30.19 | 27.97 | 90.89 |
+| | on | 115.74 | 83.90 | 23.32 | 20.52 | 8.00 | 68.21 |
+| C194 | installed | 132.85 | 104.70 | 8.44 | 34.35 | 33.01 | 95.54 |
+| | on | 124.12 | 93.23 | 23.04 | 27.45 | 10.48 | 78.95 |
+| SNFS-301 | installed | 129.53 | 97.58 | 21.46 | 25.27 | 33.15 | 99.95 |
+| | on | 120.83 | 84.79 | 28.68 | 20.65 | 9.13 | 75.12 |
+
+The rank scan doubles, classify falls to a third, and TD's wall drops more
+than the q's. Which kernels now share the card with which is not in these
+tables, nor whether the host waits on the sieve or on trial division in
+each slab. That decides whether further sieve-side savings, the q boundary
+among them, reach the wall: one trace first.
+
+### Gates
+
+`work/fillahead-slab/gates.sh` (`gates.txt`) and `gates2.sh`
+(`gates2.txt`), all on build `a838fa8c` (grid 768):
+
+1. **abcheck, option off**, against the installed binary: 36 of 36 cases
+   identical.
+2. **abcheck with the option**, every pipelined case: 13 of 13.
+3. **abcheck QUICK with the option and each of** `--q-prep td`,
+   `--q-prep join`, `--slab-fill-blocks 1`, `--slab-fill-blocks 4608`,
+   `--resieve-scan-pairs 1`, `--resieve-scan-cap 1`, `--no-resieve-scan`,
+   `--no-fill-skip57`: 12 of 12 each.
+4. **SNFS-301**, 10 q: 669 relations, identical; 30 slabs filled ahead.
+5. **Bucket overflow with an ahead fill in flight** (`PIPE_TEST_OVF_EVERY=7`,
+   candidates): c183 five slabs, c194 and nfs, the option and the option +
+   `--q-prep td` identical to off; 80, 16 and 24 slabs skipped, 120, 48 and
+   72 filled ahead.
+6. **growfail** (`-DPIPE_RS_TEST_GROW_FAIL=1`, the option added): 5 of 5
+   identical, each with the growth-failure warning; the three slabbed cases
+   filled ahead, the two one-slab ones report the option off. (First pass:
+   the wrapper's path was wrong, exit 127 in every case; a gate-script
+   fault, fixed and rerun.)
+7. **tdskip** (`PIPE_K=8`): c183 five slabs (150 q) and nfs (20 q), the
+   option and the option + `--q-prep td` identical to single-queued, with
+   9 and 2 slabs dropped and 600 and 60 filled ahead.
+8. **degradecheck** (pk8) and **skipcheck** (bn4), the option added: 16 and
+   21 PASS, 0 FAIL, 0 SKIP.
+9. **fillcheck**, the option on every pipelined arm: every arm
+   byte-identical; 38 of 38 slabbed runs filled ahead.
+10. **Crash, stop and resume**, nfs 600 q: the uninterrupted run with the
+    option is identical to the installed binary's (43,098 relations).
+    kill -9 at 20 s (seed only), kill -9 8 s after the first checkpoint
+    (gates2; at 64 s: `.part` 5,780,674 bytes, sidecar 5,264,578), SIGINT,
+    SIGTERM and the stop file at 30 s: each resumed byte for byte. (First
+    pass: a fixed 45 s kill came before the first checkpoint under CPU load
+    20, so it tested the seed case again; the gate now waits for the
+    checkpoint.)
+11. **make check**: 180 PASS, 0 FAIL.
+
+The default change to 512 was checked on build `fc333108`: abcheck QUICK
+with the option, 12 of 12 identical (`ab512.txt`), and the 11 relation
+files of `t512/` and 10 of `t194b/`, `t301b/` identical to the installed
+binary's. The grid cannot change the output: 1, 256 to 1536 and 4608 blocks
+all gave the same relations. The review's changes came after; their gates
+are under "Review".
+
+### Not done
+
+- **The q boundary.** Slab 0's fill of the next q still runs serially; the
+  note's 8-9% needs it beside the last slab's apply, across
+  `prepare_next_q`. Take the trace above first. Built, it should make this
+  and the one-slab `--fill-ahead` one mechanism, the q boundary on a
+  slabbed plan being the one-slab case with this build's launch rules;
+  the release then needs its own "workspace free" event, as `ws_free` is
+  for the one-slab path, not the apply's timing event `S1.ev[2]`.
+- **The one-slab path's launch rules.** `--fill-ahead` still launches its
+  fill at the full grid and default priority; this build's confined grid
+  and greatest priority there (finding 123: c183 −1.3%) is the cheapest
+  open experiment.
+- **A hold.** Finding 159's best placement held the fill about 1 ms; the
+  build releases it ~50 us after the apply starts. Not measured.
+- **Other cards.** The grid is a constant tuned on 48 SMs; NFS@Home's
+  cards have other SM counts.
+- **Fat build, install, default.** Kyle's call.
+
+### Review
+
+Fable read the diff, the code paths it relies on and the timing logs
+(relayed by Kyle 2026-11-14, before his code review); nothing run. It
+found the three ordering arguments sound: the bucket array reused two slabs
+back is last read by the side-0 record scan, ahead of the fill's release on
+`st_sv`, and trial division never reads it; the four-way cursor turn reuses
+a buffer at the same distance as the three-way one, at the q boundary and
+after an abandoned q too; and the overflow break is the only early exit
+from a q that does not fail the band, and it waits the fill out. Four
+points, and what came of them:
+
+1. **The grid's stated reason was wrong.** This finding, `bench.h` and
+   STATUS said 512 beat 768 because the next apply waits on the fill; the
+   stage tables say it does not from 384 up (Timing, corrected above).
+   Corrected in all three; the rule and its per-SM consequence are as
+   Fable put them.
+2. **Trial division moved, and the first write-up did not say so.** Added
+   ("Trial division moved"), with C194 and SNFS-301; the trace it asks for
+   before the q boundary is under "Not done".
+3. **One mechanism when the q boundary is built**, with its own
+   "workspace free" event; and the one-slab path under this build's launch
+   rules as the cheapest open experiment. Under "Not done"; not built.
+4. **For the code review.** Both done:
+   - A fill in flight now carries the q and slab it was made for (Change,
+     "Skips and stops"). A mutant with the overflow break's
+     `sfa_next = -1;` removed (`work/fillahead-slab/mut.sh`, with the
+     overflow hook) dies at once: `internal error: a side-1 fill ran ahead
+     for q #2 slab 2 into workspace 1, and the issue is q #3 slab 0 in 1`.
+     Both workspaces are 1: the workspace check alone would have passed it
+     and applied the abandoned q's buckets to the next q's first slab.
+   - The ahead fill has its own line, `side-1 fill ahead`, outside `sieve,
+     both sides` (Change, "Join"); `--verbose-q` prints it per q. At 512 the
+     sieve total is now 99.97 ms/q inside a 116.66 wall, where it was 141.00
+     inside 115.74. The one-slab `--fill-ahead` still counts its fill in
+     side 1's, as it always has; changing that would change the default
+     output, so it is left.
+
+Gates on the final tree (`src` `38225f31`; `work/fillahead-slab/gates3.sh`,
+`gates3.txt`): abcheck off QUICK 17 of 17, with the option 13 of 13, with
+it and `--q-prep join` 12 of 12; SNFS-301 identical (669); the overflow
+skip with a fill in flight identical on c183 five slabs, c194 and nfs, on
+and on + `--q-prep td`; tdskip identical to single-queued; fillcheck every
+arm byte-identical, 38 of 38 slabbed runs filled ahead; the mutant caught;
+the table runs at 256, 384 and 512 with relations equal to the installed
+binary's; `make check` 180 PASS. Not repeated: growfail, degradecheck,
+skipcheck and the resume set (the changes are a compare per slab and the
+report), and the timing.
+
+On shipping, Fable's view: correctness is not at risk on any card (every
+grid gave identical relations, and the option turns itself off when memory
+is short); speed is measured on the 5070 only, so on there and opt-in
+elsewhere until one other card has had a grid sweep. Kyle's call.
+
+### Code review (Kyle's `/code-review`, 2026-11-14)
+
+No correctness fault. It traced the four-way cursor turn across slabs, the
+q boundary, prepared-but-not-issued q and abandoned q; the workspace reuse
+against `S1.ev[2]`; and the events and teardown, and found them sound. Ten
+findings, all speed risks, fragile coupling, an accounting slip or cleanup.
+Fixed in the tree (2026-11-15; gated on the card the same day, below):
+
+1. **The ahead fill took `--fill-threads`**, so `--fill-threads 256` would
+   have lifted the confinement (512 x 256 is over an SM's 1536 threads).
+   It now launches `FILL_THREADS_DEFAULT` (32) wide always.
+2. **The grid was a fixed 512 on every card.** It is now 512 per 48 SMs,
+   scaled by the card's count (299 on 28 SMs, 1365 on 128), so the share
+   of each SM is the one measured; `--slab-fill-blocks` still overrides.
+   Unchanged on the 5070.
+3. **It claimed its 1.02 GB with only the 512 MB margin behind it**, and
+   trial division's buffers grow at the first q, fatally if that fails. It
+   now asks for twice the margin. (That growth was 0.03 GB here.)
+4. **An explicit `--fill-rows` runs the row tier's kernels at their full
+   grid in the ahead fill.** Not confined, and not timed; the default
+   below stays off when the row tier runs, and an explicit request says so
+   in a banner line.
+5. **The release stands in for "workspace free"** on the strength of the
+   record scan being on `st_sv`, which holds because `early1` needs
+   `--fill-ahead`. Now said at the release, with a check that
+   `--fill-ahead` is not granted too; the event of its own is for the q
+   boundary build, as the review of 2026-11-14 also has it.
+6. **The ahead fill's time and count were banked before the overflow
+   check**, so a skipped slab's fill was counted while its fill and apply
+   were not, and an abandoned fill was counted. Both now go in with the
+   slab's other times, after the check.
+7. **`issue_side1` dropped its `part` argument under the option.** Passing
+   one is now an internal error.
+8. and 9. **Two copies of the ahead-fill issue and of the second-workspace
+   allocation**, and the default grid resolved twice. The grid is now
+   resolved once, at the grant, for the banner and the launch alike; one
+   helper for both ahead fills belongs with the q boundary, which makes
+   them one mechanism (STATUS row 50).
+10. **`PIPE_TEST_OVF_EVERY` unparenthesised** in its modulus; parenthesised.
+
+### The default
+
+On by default only on sm_120 with 48 SMs (the RTX 5070, the one card timed),
+under `--q-pipeline` and with no row tier (Kyle, 2026-11-14: "only turn this
+on for now for the 5070"). It resolves after the device query, where the SM
+count is known (`bench_main.cu`); `--slab-fill-ahead` and
+`--no-slab-fill-ahead` override it. On any other card a slabbed run says
+the option is off by this default and names `--slab-fill-ahead` and
+`bench/tune.sh`. Keyed on the SM count, not the card's name: the right grid
+is a count of slots per SM, and at three times it the option lost to off.
+
+`bench/tune.sh` now times it: `--no-slab-fill-ahead` and `--slab-fill-ahead
+--slab-fill-blocks N` over 256-3072, of which it times the grids of 6-24
+blocks per SM of the card, on plans of several slabs per q under
+`--q-pipeline` only, and not the arm equal to the defaults' own setting
+(read from the defaults' first run); an arm whose option turns itself off
+for memory is dropped. `--no-X` and `--X` count as one knob, so the
+combination stage cannot pair off with a grid. Checked offline against
+real run outputs (`work/fillahead-slab/`, 5070 on and off, one slab, a
+28-SM card), and end to end on the card (gates4 step 14, below). RUNBOOK's
+tune.sh paragraph says the same.
+
+### Gates on the final tree (2026-11-15)
+
+`work/fillahead-slab/gates4.sh`, `gates4b.sh`, `gates4c.sh` (logs beside
+them), src 0d2bce51 against installed c23282d5, on a quiet card:
+
+- abcheck with the default, every case: 36 of 36 identical; with
+  `--no-slab-fill-ahead`, QUICK: 17 of 17. QUICK with each of
+  `--fill-threads 64`, `--q-prep td`, `--q-prep join`: 12 of 12 each.
+- The default resolves as meant: on at 512 x 32 on the NFS@Home I16 job
+  ("this card's default", 9 slabs filled ahead in 3 q); off with its banner
+  on c183 five slabs at logI 15 (the row tier); on there with the row-tier
+  note when asked; on by default at logI 15 five slabs with `--fill-rows 0`,
+  identical, 40 slabs (gates4c); `--no-q-pipeline` runs without it.
+- `--slab-fill-blocks 384` alone: accepted and run at 384 x 32 where the
+  default is on (c194, nfs, cand and cof, 4 of 4 identical; c183 five slabs
+  without the row tier, identical); refused with exit 1 where it is off
+  (c143 logI 13, c183 logI 15, nfs `--no-q-pipeline`), as
+  `--fill-row-bands` is without the row tier, so a job line carrying it
+  alone fails on jobs at logI 15 and below. On a plan of one slab per q it
+  is accepted and the option says "off, because this plan has one slab per
+  q", as an explicit request does. gates4's first run put it in the QUICK
+  list and expected it accepted everywhere; its 7 refusals there are this
+  rule, and the arm moved to gates4b.
+- SNFS-301 10 q: identical, 669 relations, 30 slabs filled ahead.
+- Bucket overflow with an ahead fill in flight (ovf build), c183 five
+  slabs, C194 and nfs, the default and `--q-prep td` against off: identical,
+  every run with skipped slabs and overflow lines. growfail 5 of 5, tdskip
+  4 of 4, degradecheck 16 of 16, skipcheck 21 of 21, fillcheck every arm
+  byte-identical (38 slabbed runs, all with ahead fills).
+- The mutant (the skip leaves its fill in flight uncleared) dies on the
+  tag: "a side-1 fill ran ahead for q #2 slab 2 into workspace 1, and the
+  issue is q #3 slab 0 in 1".
+- Crash, stop and resume, nfs 600 q, the default: uninterrupted identical
+  to the installed binary (43098 relations); kill at 20 s, kill after the
+  first checkpoint with relations (63 s), SIGINT, SIGTERM and the stop file
+  each resumed to the same relations. `make check`: 180 PASS.
+- Timing, nfs 60 q, 3 rounds, rotated (ms/q): installed 130.88 128.52
+  128.89, the default 119.89 118.57 121.07, `--no-slab-fill-ahead` 127.67
+  128.98 129.44; medians 128.89, 119.89, 128.98: the default -7.0%, off
+  +0.1%, the default fastest in every round; relations of all 9 runs
+  identical. (Absolute times sit about 2 ms above the 2026-11-14 runs, with
+  load 1.7-2.4 from other work on the host; the ratios match t512's -7.2%.)
+- tune.sh end to end, `-r 3`, nfs 20 q: it read 512 blocks and 48 SMs from
+  the defaults' run, skipped SFA256 (outside 6-24 per SM), timed SFA0
+  +8.04% (faster in 0 of 3), SFA384 -0.33% (2 of 3), SFA768 +0.26% (1 of 3)
+  with a 3.16% spread, and kept the defaults.
+
+### Installed
+
+Kyle's call 2026-11-15 09:00: `GPU_ARCH=120`, not the fat build ("I'm not
+shipping the executable anywhere"; the fat binary's sm_120 code is built by
+the same `-gencode`, so the 5070 runs the same code either way). Installed
+the gated `src/bench/bench` itself, `0d2bce51` (cuobjdump: sm_120 ELF only,
+no PTX), by copy and rename with the CUDA client down and the card empty;
+sources re-checked against the tree first. Smoke run, NFS@Home job 5 q from
+`bench/bench`: exit 0, 512 x 32, 15 slabs filled ahead, 329 relations. The
+previous `c23282d5` is `work/fillahead-slab/bench.installed.c23282d5`. This
+binary loads on sm_120 cards only.
+
+## Finding 161 — on a rented RTX 3060 the NFS@Home I16 job takes finding 149's fill grid (−23.4% at `--fill-blocks 589824`), and `--slab-fill-ahead` loses beside it; `tune.sh`'s stage 2 now has to beat the best single setting too
+
+**Date:** 2026-11-15 to 16, Kyle, the same rented RTX 3060 as finding 149
+(sm_86, 28 SMs, 2 MB of L2 by bench's banner, 12 GB, Ryzen 9 5900X), commit
+`57e9d88d-dirty` (the dirt is `tune.sh`'s file mode), bench `f19dc9f0`, CUDA
+12.1, driver 13.3, 6 rounds. Evidence: `work/tune3060-20261116/tune3060/`
+(reports, per-run outputs and `host.txt`; relations not kept, every run's was
+compared with the defaults' by `tune.sh`). The fill-grid result itself is
+finding 149's; what is new is the I16 job and the ahead fill beside it.
+
+### The runs
+
+| run | job | load | notes |
+|---|---|---|---|
+| `tune.b0edd5e5adf0.20261115-201156` | C194 | 24 (CPU sievers) | contended; superseded by `tune.3060.c194` |
+| `tune.3060.nfs` | I16 | 0.6 (falling from 18 as the sievers stopped) | 10 arms: fill grids, ahead fill, both |
+| `tune.3060.c194` | C194 | 1.0 | the same 10 arms |
+| `tune.3060.nfs.fill` | I16 | 0.0 | 1179648 and 2359296 refused: `BENCH_BLOCKS_MAX` is 2^20 (12 runs, exit 1) |
+| `tune.3060.nfs.fill2` | I16 | 0.15 | 589824 to the cap |
+
+I16 is the NFS@Home job (`work/applyprof/nfs.job`, `--sq-side 1 --logI 16
+--J 32768 --qrange 296847000: --nq 40`, 4 slabs per q, default about 702 ms/q);
+C194 is `oracle/c194.job` (`--nq 40`, default about 683).
+
+### The fill grid: the I16 job follows finding 149's rule
+
+Wall against the defaults, all 6 of 6 rounds faster:
+
+| `--fill-blocks` | 36864 | 73728 | 147456 | 294912 | **589824** | 786432 | 1048576 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| I16 | −10.35% | −15.22% | −18.77% | −21.81 / −22.02% | **−23.67 / −23.41%** | −22.82% | −22.51% |
+| C194 | −8.75% | −13.19% | −16.77% | −18.52% | | | |
+
+(Two figures: two runs.) The I16 job buckets 16,250,718 entries on side 1 and
+11,072,395 on side 0; 589824 x 32 = 18.9M threads is the first grid above both,
+and the curve turns there, as finding 149 found on C194 and C183. C194
+reproduces finding 149 within 0.3 points (147456 −16.77 against −16.52,
+294912 −18.52 against −18.26). The fill falls from 488 to 301 ms/q.
+
+### `--slab-fill-ahead`: a gain on the default grid, a loss beside the big one
+
+| arm | I16 | C194 |
+|---|---:|---:|
+| ahead fill 256 blocks | −0.91% | −0.58% |
+| ahead fill **384** | **−3.12%** | **−2.51%** |
+| ahead fill 512 | −1.54% | −0.64% |
+| `--fill-blocks 36864`, then + ahead fill 384 | −10.35% → −8.32% | −8.75% → −8.03% |
+| 73728, then + ahead fill | −15.22% → −10.40% | −13.19% → −9.84% |
+| 147456, then + ahead fill | −18.77% → −12.44% | −16.77% → −11.89% |
+
+The larger the fill grid, the more the ahead fill costs: 2.0, 4.8 and 6.3
+points at I16. The stage means show why (I16, ms/q, 6 rounds; the stages
+overlap under `--q-pipeline`, so only wall adds; wall here is the band's
+`wall clock per q`, about 13 ms under the `COMPLETE` line `tune.sh` times):
+
+| arm | wall | main fill | ahead fill | apply |
+|---|---:|---:|---:|---:|
+| default | 688.8 | 488.5 | — | 182.6 |
+| ahead fill 256 | 682.2 | 417.3 | 346.1 | 225.0 |
+| ahead fill 384 | 666.6 | 338.7 | 270.5 | 288.6 |
+| ahead fill 512 | 678.1 | 276.0 | 242.8 | 362.4 |
+| `--fill-blocks 147456` | 556.9 | 331.4 | — | 140.0 |
+| 147456 + ahead fill 384 | 601.3 | 265.3 | 270.5 | 244.5 |
+| `--fill-blocks 589824` | 522.5 | 300.7 | — | 145.8 |
+
+The ahead fill takes side 1's fill of slabs 1-3. On the 147456 grid those
+fills cost about 66 ms/q (the main fill drops from 331 to 265 when they leave
+it); confined to 384 x 32 they take 270, about 90 ms per slab, where the
+defaults' whole apply is 46 ms per slab. So the ahead fill cannot hide under
+the apply it is paired with, and the apply beside it slows by about 105 ms/q.
+On the 5070 the same fill took 14.2 ms per slab at 512 blocks, inside a slab
+of 29-30 ms (finding 160). The 3060's fill wants a thread per entry (finding
+149); confinement to 13.7 blocks per SM is the opposite, and a larger ahead
+grid trades fill time for apply time (512: ahead fill 243, apply 362) without
+recovering. **`--slab-fill-ahead` stays off on this card, its default, and the
+5070-only default of finding 160 stands. A card that takes the big fill grid
+should not get it.** On the default fill grid the best ahead grid here was 384
+(13.7 per SM) on both jobs, not the 299 that finding 160's scaling of 512 per
+48 SMs gives; moot on this card.
+
+For this 3060: `--fill-blocks 589824`, the ahead fill off.
+
+### `tune.sh`'s stage 2 recommended the wrong thing
+
+Stage 1 adopted `--fill-blocks 294912` (the largest grid in those runs) and
+the ahead fill at 384 as two knobs' winners; stage 2 timed their combination
+against the defaults only, adopted it (−14.07% at I16, −12.71% at C194) and
+recommended it, while 294912 alone had given −21.81% and −18.52%. Stage 1's
+`FS` arms already showed the two undoing each other.
+
+Fixed (`bench/tune.sh`, 2026-11-16): stage 2 times the combination and stage
+1's best single setting beside the defaults in the same rounds, and recommends
+the combination only if, by the adoption rule (slower in no round, a median
+gain over 1% and over the defaults' spread), it beats the defaults and also
+that setting (`beats`); otherwise that setting stands. Stage 2 is now three
+arms a round, not two. Checked offline with a fake bench and a fake
+`nvidia-smi` (scratch, not kept): knobs that undo each other (−22% alone,
+−14% together) recommend `--fill-blocks` alone; additive (−10% and −5%,
+−14.4% together, −4.9% against the best) recommend the combination; and a
+combination 0.54% better than the best recommends the best. On these runs it
+would have recommended `--fill-blocks 294912`.
+
+### Not done
+
+- A per-card default for `--fill-blocks` (STATUS row 44, Kyle's call). The
+  I16 job adds the NFS@Home case to finding 149's: −23.4% on a 3060.
+- `tune.sh`'s grid stops at 36864, so on a small-L2 card it finds the
+  direction and not the peak; 147456 and 589824 arms would find it, at two
+  more arms on every card. **Done 2026-11-20 (`f9f61fe`) by ladders instead:**
+  a winning edge arm is doubled past the grid, up to 2^20. On 2026-11-23 they
+  took the 3060 from 36864 to 589824 in three passes on the NFS@Home job
+  (STATUS row 44).
+
+## Finding 162 — built-in defaults by card: sm_89 takes `--ss-warp-cut 1024`, sm_86 and sm_89 at logI 16 take `--fill-blocks 589824`, and every sm_120 card takes `--slab-fill-ahead` at 12.8 blocks per SM; tune.sh reads a card's defaults from its first run
+
+2026-11-24, Kyle's call ("you can build the defaults"; cc 8.6 added at his
+question). Until now bench.h's defaults were the 5070's, and only machines that
+ran `tune.sh` got anything else (saved tuning, findings 161 and STATUS row 44).
+These defaults reach fresh installs and BOINC volunteers. Every one of them is
+output-identical, so on a card no one has timed the worst case is speed, which
+`tune.sh` wins back.
+
+### The evidence: five cards, three architectures
+
+Wall against bench.h's defaults, every adopted figure faster in every round
+(STATUS row 44 has each run; `work/tune3060-20261123/`,
+`work/tune4060ti-20261123/`, `work/tune5060-20261124/`, `work/tune4070s/`,
+`work/sfagrid-20261124/`):
+
+| knob | sm_86: 3060 | sm_89: 4070 SUPER | sm_89: 4060 Ti (100 W) | sm_120: 5070 | sm_120: 5060 |
+|---|---|---|---|---|---|
+| `--ss-warp-cut 1024` | +0.32% (de222b73) | C143 −0.95, C147 −2.94, C183 −3.52, C194 −6.64% | de222b73 −4.36, C194 −5.81% | bottoms at 256-384 (finding 145) | +0.79% (de222b73) |
+| `--fill-blocks 589824` | C183 −6.30 (logI 15), C194 −19.02, I16 −23.4, de222b73 −18.53% | C194 −4.17%; **C183 +2.08% (logI 15)** | de222b73 −9.52, C194 −5.78% | C194 +5.83%; de222b73 36864 +0.41% | 9216-36864 +0.6 to +0.8% |
+| `--slab-fill-ahead` | loses beside the big grid (+6.3 points) | — | +0.4 to +7.1% alone, +3.9 to +6.2% beside it | −7.2% at 512 (finding 160) | −4.44% at 384 (256 −1.05, 512 −3.03%) |
+
+So:
+- **sm_89: warp cut 1024.** Never slower than 256 on six jobs on two cards,
+  one stock and one held to 100 W. Ampere and Blackwell keep 256.
+- **sm_86 and sm_89 at logI 16: fill grid 589824.** Ada's one loss is C183 at
+  logI 15, hence logI 16 only. The region count cannot separate them: C183 has
+  32768 regions too. The open-line footprint rule of finding 149 fails on Ada
+  (32 and 48 MB of L2 against 4 MB of open lines, and still gains), and
+  Blackwell loses on both cards. sm_86 is one card, the thinnest of the three.
+  But its gains are large, so even a much weaker effect on other Ampere cards
+  is still a gain.
+- **sm_120, any SM count: the ahead fill on, at 384 per 30 SMs** (12.8 per
+  SM; 614 on 48). On the 5070 at de222b73, 614 against its old 512 was
+  −0.63, −0.23, −0.10 and −0.15% in the four of six rounds clear of a Firefox
+  burst, and +2.24 and +3.69% in the two beside it. Finding 160 had 640 tie
+  512 at J 32768. Ada and Ampere lose with it beside their best grid.
+- **Not made a default: `--fill-gate-shift`.** On de222b73, 2 won on the 5070,
+  the 3060 and (beside the big grid) the 4060 Ti, but lost on the 5060
+  (+3.07%). It depends on the card as well as the job, so it stays with
+  tuning.
+
+**Since the build: an RTX 5070 Ti** (2026-11-24, rented; sm_120, 70 SMs; the
+committed c2d8d9f4 binary, so bench.h's defaults with the ahead fill off;
+de222b73 at 40000000:40000999; `work/tune5070ti-20261124/`). It agrees with
+the rule on all three sm_120 knobs:
+- No warp cut helped: 384 +0.06%, 1024 +0.80%.
+- The big grids lost: 9216 −0.15% and out after round 3, 18432 and 36864
+  +0.6%.
+- The ahead fill won: 512 and 768 −3.86% each, 1024 −2.61%, 1536 +0.52%.
+
+The rule's 896 (12.8 per SM) was not timed. Between its neighbours it would
+be about −3.2%, about 0.6% short of the card's best: still most of the gain,
+but the first card where the per-SM count overshoots (its best is 7.3 to 11
+per SM). The card also ran slow for its size: 114.78 ms/q at the defaults,
+where the 5070 runs this range in about 84 with the ahead fill on (gate A).
+Nothing shared it (spread 0.18-0.32%, load 1.07): the host held its clock
+down. In a sample during a follow-up run its SM clock read 1582 MHz of a
+3090 MHz maximum, at 109 W of a 250 W limit (the host's; the default is
+300 W), with no power or thermal cap active, only "Reliability". The 5070
+runs at 2932 MHz under load. 70 SMs at 1582 MHz are about 79% of the 5070's
+48 at 2932, which predicts about 107 ms/q with the ahead fill on, against
+about 110 measured. The CPU (Ryzen 7 5800X) is not the limit; PCIe ran Gen4
+x8 of x16. A core at half clock shifts the balance between the fill and the
+rest of the slab, so this card's best block count and gate shift do not carry
+over to a stock 5070 Ti. The 5080 (below) settled the block count: 12.8 per
+SM holds on a stock card. Gate shift 1 won here (−4.54%; 2 −3.32%),
+where the 5060 lost 21.5% at 1, so the gate shift stays with tuning. Saved:
+`--fill-gate-shift 1 --slab-fill-ahead --slab-fill-blocks 512`, −8.41%.
+
+**And an RTX 4080 SUPER** (2026-11-24, rented; sm_89, 80 SMs, 64 MB of L2;
+a healthy card, 2670 of 3105 MHz at 289 of 320 W; the committed binary; the
+same job and range; `work/tune4080s-20261125/`). It is the third Ada card and
+the largest:
+- **The big fill grid won again**, most at 589824: 147456 −6.76%, 294912
+  −7.66%, 589824 −7.86% and −8.02%, 1048576 −7.11%. With 64 MB of L2
+  against 4 MB of open lines, the footprint rule fails on Ada a third time.
+- **The warp cut won again, but its best was 2048, not 1024**: 1024 −4.17%,
+  2048 −5.32%, 4096 −5.13%, 8192 −0.50%, 16384 +7.20%. Beside 294912, 1024
+  gave −4.18% and 2048 −5.41%, so the default leaves about 1.2% on this
+  card. On the 4060 Ti (34 SMs) 2048 was 0.3% behind 1024 on this job; on
+  the 4070 SUPER (56 SMs) it tied 1024 at C194 and was 1.0-1.2% behind at
+  C147 and C183. The best cut may grow with the SM count, but one 80-SM card
+  on one job does not move the default. 1024 stays, and tune.sh's W2048
+  bracket arm finds the rest.
+- **The ahead fill lost beside the big grid** (+2.4 to +4.9%; −1.48% alone
+  at 1024), so it stays on Blackwell only.
+- **The gate shift won beside the big grid**: 1 −4.84%, 2 −3.57% (alone, 2
+  −3.00% and 1 −0.77%). On this job 2 now wins beside the big grid on all
+  three non-Blackwell cards (the 3060 −2.80%, the 4060 Ti −3.13%). On the
+  4070 SUPER's small jobs (C143 and C147, without the big grid) 1 and 2 lost
+  or tied, so the gate shift stays with tuning.
+
+Saved: `--fill-blocks 294912 --ss-warp-cut 2048 --fill-gate-shift 1`,
+−17.15%, about 76 ms/q against the 5070's about 84 at its defaults. Finding
+162's defaults for this card (589824 and 1024) give about −12% of that, by
+stage 2 (294912 −7.79%, then 1024 −4.18% on top); the gate shift and the
+higher warp cut make up the rest. At the old defaults the card ran at
+91.98 ms/q, slower than the 5070. An Ada SM issues 64 INT32 operations per
+clock and a Blackwell SM 128, so its 80 SMs at 2.67 GHz have about 76% of the
+5070's integer rate (48 at 2.93 GHz), and the 5070-sized fill grid held its
+fill to 44.9 ms of an 81.3 ms sieve chain (the 5070: 24.6 on the chain).
+
+**And the RTX 5080** (2026-11-26; sm_120, 84 SMs, 16 GB; commit 5c503a0a,
+so finding 162's defaults with the ahead fill on at 1075, and policy 2; host
+load about 20, spreads 0.36-1.40%; q 40000000:40002252, wider than the other
+tunes' range; `work/tune5080-20261126/`). It is the first tune run against
+the per-card defaults:
+- **The ahead fill's 12.8 per SM holds on a stock fast card.** 1075 was best
+  or level: 768 −0.16% and 1024 −0.13% against it (−0.29 and −0.32% beside
+  gate shift 1, both out after round 4), 512 +1.90%, 1536 +1.29%, off +1.41%
+  (+1.61% beside gate shift 1). So the 5070 Ti's lower best came from its
+  clock cap. The ahead fill is worth less here than on the other three
+  Blackwell cards: about 1.5%, against 3.9-7.2%.
+- **No warp cut helped** (384 +0.11%, 1024 +0.68%; 384 −0.22% beside gate
+  shift 1, below adoption), as on the other three Blackwell cards.
+- **A larger fill grid won, for the first time on Blackwell**, and a
+  moderate one is enough: 9216 −1.47%, 18432 −2.00%, 36864 −2.22%, 73728
+  −1.95%, 147456 −1.55 and −2.02%, 294912 −2.15%, 589824 −1.52 and −1.64%,
+  1048576 −1.10%. Beside gate shift 1, 36864 gave −2.61% and 9216 −1.93%.
+  The tie rule saved 9216, the step nearest the defaults within 1% of the
+  best, which leaves about 0.7%. Across Blackwell the gain grows with the SM
+  count: the 5060 (30 SMs) lost 0.6-0.8% at 9216-36864, the 5070 (48) lost
+  0.41% at 36864, the 5070 Ti (70, clock-capped) gained 0.72% at 9216 beside
+  gate shift 1, and the 5080 (84) gains 2.0-2.6%. bench.h's 4608 is the
+  5070's grid. A grid that grows with the SM count is a candidate default
+  for sm_120, but one stock card is not enough to set it.
+- **Gate shift 1 won**: −4.62%, 2 −3.49%, 4 +5.65%. On this job a shift
+  below 3 now wins on six of seven cards (the 4060 Ti only beside the big
+  grid), all but the 5060, which lost 3.07% at 2 and 21.5% at 1. 1 is best
+  on the three largest (the 5070 Ti, the 4080 SUPER beside the big grid,
+  the 5080) and 2 on the rest. It is still one job, and finding 150 found
+  the best shift differing by job on the 5070, so it stays with tuning.
+
+Saved: `--fill-gate-shift 1 --fill-blocks 9216`, −6.56% against the new
+defaults, under policy 2.
+
+### What changed
+
+- `tuned.h`/`tuned.c`: `tuned_card_defaults(cc, logI)`, the whole rule, in
+  plain C so `tunedtest` checks it on every compute capability without the
+  cards. Exact capabilities only: sm_80, 87, 90, 100, 121 and Turing keep
+  bench.h's constants.
+- `bench.h`: `ss_warp_cut_card` and `fill_blocks_card` in the config, read
+  by `ss_warp_cut()` and a new `fill_blocks_auto()` after the flag. Kept
+  apart from `fill_blocks` so 0 there still means "auto" at the launch sites
+  (k_fill_l1 has its own default). `SLAB_FILL_BLOCKS_DEFAULT` /
+  `SLAB_FILL_DEFAULT_SMS` are now 384 / 30.
+- `bench_main.cu`: the card defaults resolve under `--pipeline` only, like
+  saved tuning, so the harness keeps reproducing RESULTS numbers. They
+  resolve before saved tuning, so its checks see the warp cut the run would
+  use, and a flag or an applied entry still wins. The ahead fill's default
+  condition drops "48 SMs". The banner marks a card default
+  `[this card's default]`, and `--help` says which cards differ. Every run
+  log gains a `# small-sieve` line with both cuts and where each came from
+  (bench.h, the flag, saved tuning or this card's default). Ada's warp cut is
+  in no flag and no saved entry, so without that line a log could not show
+  which cut ran.
+- `tune.sh`: reads the card's warp cut and fill grid from the defaults' first
+  run (it already read the ahead fill's). It leaves out an arm equal to one,
+  with a line naming the card's defaults where they differ from bench.h's
+  (and for an `-a` arm on any card). The grid gains W256 and F4608, timed
+  only where they are not the defaults. It also gains W2048, F294912 and
+  F1048576, the ladder steps on either side of the new card defaults, timed
+  only on a card whose default they are next to; tunecheck checks them
+  against tuned.h. Without them nothing above 1024 or 589824 would be timed
+  on Ada, and nothing between 36864 and 589824 unless 36864 first beat the
+  default.
+- A ladder now starts from the best arm toward any untimed next step, not
+  only past the grid's top or bottom. So it fills the gap between 36864 and
+  294912 from whichever side won. It stops at a value stage 1 timed or at
+  this card's default, instead of stepping over the default. Ties go to the
+  arm nearest this card's default, and `knob_def` scales the ahead fill's
+  grid with pipeline.cuh's rounding.
+- tune.sh's busy check, a fix found the same day. On a rented 3080 Ti
+  (vast.ai) every tune stopped in its first run with "another process came
+  onto the card". There, nvidia-smi inside the container lists processes by
+  the host's PIDs, so bench's own run never matched its PID. During a run,
+  one listed PID that the shell cannot see in /proc is now taken to be bench.
+  A visible one, or a second unseen one, still stops the tune. The fix alone,
+  against the committed tune.sh, is `work/carddefaults/review/busyfix.patch`.
+
+Saved entries store only the flags that differ from the defaults. So on a
+card whose defaults changed, an older entry would sit on top of defaults it
+was never timed beside, and an older binary would read a new entry against
+its old defaults. `TUNED_POLICY` is therefore 2 (Kyle's call, after review),
+and every policy-1 entry is declined with "re-tune". That includes the
+5070's `--fill-gate-shift 2`. Once the new binary is installed, either
+re-tune the 5070, or set the entry's policy field to 2 by hand: its only
+change is the ahead fill's grid, 512 to 614, a tie on this job. tunedtest's
+entries follow the policy through `POL` (a static assert), and tunedgate
+reads it from the binary's `tuned-run:` line: 96 of 96 and 48 of 48 at
+policy 2.
+
+### Gates (build `work/carddefaults/src/`, sm_120 only, 2026-11-24)
+
+- `tunedtest`: 96 of 96, 16 of them the rule's. Five mutants of the rule are
+  each caught: no logI condition (4 fail), sm_86 dropped (1), any sm_12x (1),
+  the warp cut on all of sm_8x (4), logI >= 16 (1).
+- `tunecheck.sh`: 142 of 142. Section 56 covers the busy check: a run is
+  stopped by neither its own PID nor one unseen host PID, and is stopped by
+  a visible PID or two unseen ones. The old check fails its first case, as
+  the 3080 Ti did. Sections 47-55 use an Ada-like fake card:
+  - It times W256 and F4608 but not W1024, and times the bracket arms on both
+    sides of tuned.h's defaults. They are read from tuned.h, so changing a
+    default there without its brackets in tune.sh fails.
+  - It names its defaults and saves a winning 256.
+  - With 36864 best, the fill ladder times 73728 and 147456 and stops at
+    294912, which stage 1 timed. With 294912 best, it runs down into the gap.
+  - With 512 best against the 1024 default there is no warp ladder.
+  - A default inside the gap (147456) stops the ladder there.
+  - An `-a` arm equal to the default is named, not dropped silently.
+  - Ties go to the arm nearest the card's default.
+
+  On bench.h's defaults no bracket arm is timed in stage 1, but a ladder still
+  reaches one (section 22).
+
+  Of nine tune.sh mutants of these rules, eight are caught
+  (`work/carddefaults/review/mut.sh`). They break: the stop at a timed value
+  or at the default; the start into a gap; the bracket arms, never or always
+  timed; clearing their skip after stage 1; the `-a` line; the default's
+  stop; and the second step's check. The ninth drops the check where a
+  ladder decides to go on. It is equivalent: the next pass's own check
+  stops the same step with the same line, as the bound check already did.
+- `tunedgate.sh` on the 5070: 48 of 48 (`work/carddefaults/review/`). Its
+  five-slab check had the 5070's old 512 written in, so it failed against this
+  build. It now computes the ahead fill's grid from bench.h and the card's SM
+  count (614 here), or expects it off on a card where it is off by default.
+- On the 5070, de222b73 (`work/carddefaults/gateA/`, saved tuning off): the
+  new binary's relations are byte-identical to the installed `4b3b2cfb`'s
+  (6679, sha256 f4cebcfd…), and its banner differs only in the ahead fill's
+  614 x 32. It is identical again with Ada's and Ampere's settings forced
+  (`--ss-warp-cut 1024 --fill-blocks 589824 --no-slab-fill-ahead`), and with
+  the machine's saved entry applied. Rerun after the run log's new
+  `# small-sieve` line (`work/carddefaults/review/`): identical again, with and
+  without Ada's settings forced, and the banner's knob lines unchanged.
+- `abcheck.sh` against the installed `4b3b2cfb` (saved tuning off): 36 cases, 36
+  identical, none skipped (the NFS@Home I16 job included), no overflow
+  warnings (`work/carddefaults/abcheck.log`).
+- `make check` on the fat build (every shipped architecture, so the change
+  compiles for sm_86 and sm_89 too): exit 0, all gates passed, 6 min
+  (`work/carddefaults/check.log`); again after the review's changes, 4.5 min
+  (`work/carddefaults/review/check.log`); and after the policy bump and the
+  busy fix, exit 0 with tunedtest 96/96 and tunecheck 142/142, 5.9 min beside
+  msieve's 8-thread filtering (`work/carddefaults/review/check2.log`).
+
+Not measured: any card not in the table above. On sm_86 the rule rests on
+one card. The ahead fill's grid was checked at 84 SMs by the 5080's tune
+(2026-11-26, above): the rule's 1075 was best or level.
+
+
+## Finding 163 — Row 52 (exact second probe on side 0's fill gate): negative on the RTX 5070, not ported (2026-11-27)
+
+Tested in an isolated prototype (`work/row52-gate2/`, sm_120 build on HEAD + finding 162's defaults with `--slab-fill-ahead` on) on an idle RTX 5070.
+
+### Design and parity
+
+Templated `fill_gate_drops<bool EXACT>` in `k_fill_rows`, `k_fill_atomic`, and `k_fill_merged`: keep `--fill-gate-shift`'s folded bitmap as the first check; when a hit passes it, test the exact bit in side 1's unfolded survivor bitmap (`S1.survbits`, 64 MB per 8192-row I16 slab).
+
+- **Byte-identity:** 4 of 4 jobs (`c135`, `de222b73`, `nfs.job`, `snfs301`) matched the base build's relation files byte for byte.
+
+### Timings (RTX 5070, 3 interleaved rounds, `--no-tuned`)
+
+| job | arm | wall (ms/q) | fill (ms/q) | side-0 rscan (ms/q) |
+|---|---|---:|---:|---:|
+| `de222b73` (I16, 2.96% surv) | `s3` (default shift 3) | 81.38 | 23.98 | 1.310 |
+| | `s2` (`--fill-gate-shift 2`) | **76.94** | **21.17** | 0.981 |
+| | `s0` (`--fill-gate-shift 0`) | 102.02 | 45.72 | 0.702 |
+| | `s3x` (shift 3 + exact 2nd probe) | 82.31 | 26.83 | 0.698 |
+| | `s2x` (shift 2 + exact 2nd probe) | 82.91 | 26.39 | 0.709 |
+| | `s4x` (shift 4 + exact 2nd probe) | 87.98 | 30.58 | 0.708 |
+| `nfs.job` (I16, 0.37% surv) | `s3` (default shift 3) | 120.43 | 28.19 | 0.785 |
+| | `s2` (`--fill-gate-shift 2`) | **118.28** | **27.05** | 0.634 |
+| | `s3x` (shift 3 + exact 2nd probe) | 118.99 | 29.83 | 0.485 |
+| | `s4x` (shift 4 + exact 2nd probe) | 121.80 | 31.94 | 0.486 |
+
+### Why it lost
+
+The second probe cut side 0's record scan nearly in half (`de222b73` 1.310 → 0.698 ms/q, `nfs` 0.785 → 0.485 ms/q), matching `s0`'s exact record volume. However, the random probes into the 64 MB unfolded `S1.survbits` bitmap blew out L2 (48 MB on the 5070) and added +1.6 to +2.9 ms/q to fill over `s3` (+2.8 to +5.7 ms/q over `s2`), outweighing the saved record writes and scan. Not ported to `bench/`.
+
+---
+
+## Finding 164 — Row 53 (`--sparse-apply`): row-wide sparse side-0 apply with dense overflow fallback: wall −3.8% (c135) to −12.8% (I16 GNFS), winning on all 8 benchmark jobs, byte-identical through every gate (2026-11-26 to 2026-11-27; gated on fat build, not yet installed)
+
+### 1. HEAD `ncu` stage profile (`work/applyprof-20261126/`)
+
+Profiled `k_apply` on HEAD (CUDA 13.5, RTX 5070, locked clocks, `--no-q-pipeline --no-slab-fill-ahead --no-tuned`) on `nfs.job`, `de222b73`, and `snfs301`:
+
+- **Side 0 share of `k_apply` duration:** 39.8% on `nfs` (5.83 vs 8.80 ms/slab), 46.0% on `snfs301` (6.25 vs 7.34 ms/slab), 47.1% on `de222b73` (6.44 vs 7.23 ms/slab).
+- **Side 0 per-stage warp-sample share (slab 0):**
+  - `nfs`: `init: loop/ngate/store` 26.5%, `init: norm math` 5.1%, `tiny-fold + tiny-table` 4.8%, `block + warp tiers` 18.3%, `thread tier` 33.4%, `threshold scan` 10.6%, `buckets` ~1.1%.
+  - `de222b73` / `snfs301`: `init: loop/ngate/store` 21.5–21.7%, `init: norm math` 11.9–13.0% (17.9–19.8% inst, warp-divergent under `--norm-gate`), `block + warp tiers` 16.5–17.0%, `thread tier` 29.1–30.1%, `threshold scan` 10.9%, `buckets` ~1.4–1.8%.
+- **Side 1 ceilings recorded for rows 57 & 59:** side 1 `init: norm math` is 15.8% of samples (`nfs`), 20.8% (`snfs301`), 21.4% (`de222b73`); side 1 `block + warp` is 18.9% (`nfs`), 15.8% (`snfs301`), 12.1% (`de222b73`).
+
+### 2. Seven-job per-row survivor census (`work/row53-census/summary.txt`)
+
+Measured side-1 survivor counts per row and per 2-row pair across 7 jobs:
+
+| job | surv rate | 1-row mean / p99 / max | >5632 ovf | 2-row mean / p99 / max | >3072 ovf |
+|---|---:|---:|---:|---:|---:|
+| `nfs_297M` | 0.366% | 240 / 605 / 1615 | 0.000% | 480 / 899 / 1784 | 0.000% |
+| `AS276_80M` | 0.528% | 346 / 1028 / 2552 | 0.000% | 692 / 1501 / 3267 | 0.000% |
+| `c194_80M` | 0.564% | 370 / 1128 / 2811 | 0.000% | 739 / 1697 / 3380 | 0.002% |
+| `snfs301_200M` | 1.820% | 1193 / 3579 / 14131 | ~0.04% | 2386 / 5720 / 18652 | 21.64% |
+| `snfs301_60M` | 2.595% | 1701 / 5137 / 24468 | ~0.4% | 3401 / 8117 / 32905 | 52.26% |
+| `de222b73_40M` | 2.960% | 1940 / 4930 / 17528 | ~0.4% | 3880 / 7683 / 25727 | 74.30% |
+| `c1147_300M` | 4.716% | 3091 / 9977 / 26546 | ~10% | 6182 / 16074 / 36351 | 87.79% |
+
+Early slabs (low `j`) carry ~2–2.5× higher survivor density than late slabs (high `j`) within the same special-q.
+
+### 3. Design (`k_apply_sparse` + `k_apply_ovf_dense`)
+
+Under `--norm-gate`, side 1's survivor bitmap is already complete before side 0's apply launches. `k_apply_sparse<NROWS, MAX_NS, SLABBED, SSTAIL>` gives one 512-thread block `NROWS` whole rows in ≤ 32.2 KB static shared memory (3 blocks/SM on 100 KB SMEM, 40 regs):
+
+- **2-row (`NROWS=2, MAX_NS=3072`):** 31,456 B static SMEM (`s_gate[4096]`, `s_rank[1024]`, `s_pos[3072]`, `s_sum[1536]`, tiny-prime tables). Amortizes thread-tier `ss_setup` across 8 quarter-row regions (`raw += rt; if (raw >= m) raw -= m;` for row `j0 + 1`).
+- **1-row (`NROWS=1, MAX_NS=5632`):** 32,160 B static SMEM (`s_gate[2048]`, `s_rank[512]`, `s_pos[5632]`, `s_sum[2816]`, tiny-prime tables). Amortizes thread-tier `ss_setup` across 4 quarter-row regions and fits SNFS deg-6 / `de222b73` / `c1147` rows with low overflow.
+- **Phases:**
+  0. Coalesced load of `ngate` into `s_gate` (masking even columns on even rows when `not_both_even || sieve_skip`), lock-free prefix popcount (`s_rank` per 4 words) + survivor column compaction into `s_pos`. Empty blocks zero `survbits` and exit; blocks with `ns_tot > MAX_NS` append `r_base` to `d_ovf_rows` via `d_novf` and return. Piggybacks tiny-prime `[0, min(nblk, 32))` setup + exact `ceil(2^32 / mm)` reciprocals on the same barrier.
+  1. Compacted norm init (`sparse_norm_eval<DEG>`, specialized for deg 1 with generic fallback, matching `k_apply` including `NORM_FAST_LOG2` and double cancellation fallback) + register accumulation of tiny primes `[0, min(nblk, 32))` via `col - __umulhi(col, inv) * mm == c0` (proved exact for all `col < 65536`, `2 <= mm <= 65535`).
+  2. Warp tier `[min(nblk, 32), nwrp)` and single unified thread tier `[nwrp, nsmall)` calling `sparse_add` (tests `s_gate` bit; if set, computes dense index from `s_rank` + `__popc` and updates packed 16-bit `s_sum` via `atomicAdd`).
+  3. Bucket records across `NROWS * rpr` regions via `sparse_add`.
+  4. Compacted threshold scan over `s_sum`, writing output bits into reused `s_gate`, then coalesced store to `survbits` and warp-reduced `atomicAdd(nsurv)`.
+- **Overflow fallback (`k_apply_ovf_dense<SLABBED, SSTAIL>`):** Launches immediately after `k_apply_sparse` on the same stream (zero host sync, grid `min(nregion, 1024)`). Reads `*d_novf` and returns immediately when 0; otherwise runs factored `apply_region_dense<16, 1, NORM_HORNER, SLABBED, SSTAIL, true>` on only the listed overflowing row blocks' regions.
+
+### 4. Prototype measurements (`work/row53-sparse/`, RTX 5070, quiet box, sm_120 defaults w/ `--slab-fill-ahead`)
+
+- **Byte-identity:** **18 of 18 PASS** across all 8 jobs (`c135`, `C148`, `c183`, `nfs`, `c194`, `snfs301`, `de222b73`, `c1147`), comparing both 1-row (`mode=1`) and 2-row (`mode=2`) against dense `--norm-gate` (`mode=0`).
+- **3-round interleaved means (I16 jobs) and single-pass crossover check (`c135`–`c1147`):**
+
+| job | `mode=0` dense wall (ms/q) | `mode=1` 1-row wall | `mode=2` 2-row wall | best Δ wall | auto picks |
+|---|---:|---:|---:|---:|---|
+| `nfs.job` (I16 GNFS, nq=40, 3r) | 117.57 | 103.74 (−11.8%) | **102.55 (−12.8%)** | **−12.8%** | 2-row |
+| `c194` (I16 GNFS, nq=30, 3r) | 126.93 | 113.97 (−10.2%) | **112.14 (−11.7%)** | **−11.7%** | 2-row |
+| `snfs301` (I16 SNFS, nq=40, 3r) | 126.17 | **112.79 (−10.6%)** | 115.72 (−8.3%) | **−10.6%** | 1-row |
+| `C148` (I14, nq=200) | 9.73 | 9.09 (−6.6%) | **8.88 (−8.7%)** | **−8.7%** | 2-row |
+| `de222b73` (I16 live, nq=60, 3r) | 80.76 | **74.72 (−7.5%)** | 80.24 (−0.6%) | **−7.5%** | 1-row |
+| `c183` (I15, nq=60) | 33.64 | 31.46 (−6.5%) | **31.30 (−7.0%)** | **−7.0%** | 2-row |
+| `c1147` (I16 4.72% surv, nq=10) | 173.69 | **163.20 (−6.0%)** | 173.38 (−0.2%) | **−6.0%** | 1-row |
+| `c135` (I13, nq=500) | 2.61 | 2.52 (−3.4%) | **2.51 (−3.8%)** | **−3.8%** | 2-row |
+
+On `nfs.job`, total `apply` dropped 68.10 → 54.32 ms/q (−20.2%), and freeing the card earlier also cut overlapped TD/norm contention (`norms + trial division` 20.63 → 9.24 ms/q), yielding the full −15.0 ms/q (−12.8%) wall reduction.
+
+### 5. Main-branch port & code-review fixes (2026-11-27)
+
+- `bench/bench.h`, `bench/tuned.h`, `bench/tuned.c`, `bench/tunedtest.c`: `SPARSE_APPLY_LOGI_MIN/MAX` (12..16), `SPARSE_APPLY_REGION_MIN` (6), `SPARSE_APPLY_AUTO_2ROW` (750.0), `SPARSE_APPLY_AUTO_1ROW` (4200.0); `cfg.sparse_apply`, `cfg.sparse_apply_default`, `cfg.sparse_apply_rows`; `tuned_card_defaults` enables `--sparse-apply` by default on `sm_86` (Ampere), `sm_89` (Ada), and `sm_120` (Blackwell) (off elsewhere until timed on Turing/Hopper/A100; gated in `tunedtest.c`).
+
+### 6. Ada (`sm_89`) & Ampere (`sm_86`) confirmation (2026-11-27)
+
+Interleaved 4-round `tune.sh -n -q -f -r 4` runs on rented Ada and Ampere cards (relations byte-identical across all arms) against each card's defaults (dense side 0):
+
+- **RTX 4080 SUPER (`sm_89`, 80 SMs, `dfc21ba1`, driver/runtime 13.0, load 0.9–1.5, defaults `--fill-blocks 589824 --ss-warp-cut 1024`):**
+  - `de222b73` (I16 live, q 40000000:40003256, default 79.085 ms/q, spread 0.68%): `SP` (auto) **−9.79%** (4/4), `SP1` **−9.81%** (4/4), `SP2` −3.41% (4/4), `SP+W256` −3.13% (4/4), `SP+W2048` **−11.11%** (4/4), `SP+G1` **−15.05%** (~67.2 ms/q, 4/4).
+  - `c194.job` (I16 GNFS, J 32768, q 80000000: nq=30, default 137.225 ms/q, spread 0.60%): `SP` (auto) **−11.57%** (4/4), `SP1` **−12.09%** (4/4), `SP2` **−11.54%** (4/4), `SP+W256` −3.28% (4/4), `SP+W2048` **−12.50%** (4/4).
+- **RTX 3060 (`sm_86`, 28 SMs, `dfc21ba1-dirty`, driver 13.3 / runtime 12.1, load 0.2–1.3, default `--fill-blocks 589824`):**
+  - `de222b73` (I16 live, q 40000000:40003256, default 337.830 ms/q, spread 0.19%): `SP` (auto) **−4.98%** (4/4), `SP1` **−5.00%** (4/4), `SP2` −2.00% (4/4), `SP+W256` −4.93% (4/4), `SP+W2048` −4.81% (4/4), `SP+G1` **−6.87%** (~314.6 ms/q, 4/4).
+  - `c194.job` (I16 GNFS, J 32768, q 80000000: nq=30, default 549.430 ms/q, spread 0.44%): `SP` (auto) **−7.14%** (4/4), `SP1` −6.61% (4/4), `SP2` **−7.25%** (4/4), `SP+W256` −7.18% (4/4), `SP+W2048` −6.74% (4/4).
+- Promoted both `sm_89` and `sm_86` to default-on in `tuned_card_defaults` alongside `sm_120`; auto mode (`--sparse-apply-rows 0`) selected the winning row mode on every architecture and job (1-row on dense `de222b73`, 2-row on sparser `c194`), and `sm_86` keeps `--ss-warp-cut 256`.
+- **RTX 5070 (`sm_120`) installed tune (`cb5417b4`, 6 rounds, 2026-11-27):** `de222b73` default **72.980 ms/q** (down from ~84 ms/q on `4b3b2cfb`), `G2` (`--fill-gate-shift 2`) **−3.94%** (6/6 rounds, 0.10% spread; ~70.1 ms/q), saved under policy 2.
+- `bench/bench_main.cu`: `--sparse-apply / --no-sparse-apply` (resolved at device query beside `--slab-fill-ahead`: on by default on `sm_120` when `--norm-gate` is on and launch shape fits; off elsewhere until timed), `--sparse-apply-rows N` (`0=auto, 1, 2`), `--help`, `pipeline_only[]`, refusals without `--norm-gate`, without `--sparse-apply`, or on unsupported launch shapes (`logI` outside 12..16, `--region` outside `6..logI`, `--apply-threads != 512`), and `runlog_note("fill", ...)` fields.
+- `bench/bench_kernels.cu`: factored `apply_region_dense(..., const norm_t &N, ...)` (passing `N` by const ref preserves `k_apply`'s exact 8 B stack / 0 spills / 40 regs), updated `CALLER CONTRACT` for disjoint-region grid-stride and multi-launch disjoint-row writers, added `PIPE_TEST_SPARSE_MAX_NS` test-only overflow cap, `k_apply_ovf_dense`, `sparse_norm_eval`, `sparse_add`, `k_apply_sparse`.
+- `bench/pipeline.cuh`: `pside_t` overflow buffers (`d_novf`, `d_ovf_rows`), join-time slab & overflow counters (`sp_slabs[3]`, `sp_ovf_blocks`, `last_sp_mode`, async `h_rb->sp_ovf` readback), `pipe_apply_ovf_kern` / `pipe_apply_sparse_kern` dispatch helpers, `MaxDynamicSharedMemorySize` opt-in for `k_apply_ovf_dense`, occupancy banner covering `k_apply_ovf_dense` and all four `k_apply_sparse` instances, per-slab-index side-1 survivor density tracker (`s1_mean_slab[64]`, updated at all three `pipe_side_sieve_join(1, ...)` call sites; auto thresholds: `<= 750/row` & even rows → 2-row, `<= 4200/row` or cold start → 1-row, `> 4200/row` → dense; odd row counts fall back cleanly to 1-row), startup banner (including card-default / shape notes) and band summary lines.
+- `bench/cofcheck.sh` & `bench/fillcheck.sh`: added `--sparse-apply` output-identity checks across unslabbed, odd slab rows (`--slab-j 4095`), and odd slab start with even row count (`--J 4097 --slab-j 2049`, exercising 2-row at odd global `j0 = 2049`) across dense / auto / 1-row / 2-row while verifying exact joined slab counts in `--sparse-apply used`; added a live overflow-fallback identity test (`--J 512 --allowance 128`) asserting byte-identical candidates and relations with mixed sparse/fallback blocks (`0 < ov1 < 512` on 1-row, `ov2 > 0` on 2-row, reported as `dense fallback: N block(s)` so log monitors and `abcheck.sh` never confuse lossless dense fallback with bucket overflow); added CLI refusal tests (without `--norm-gate`, without `--sparse-apply`, unsupported shape) and explicit `--sparse-apply` arms in `fillcheck.sh`.
+
+---
+
+## Finding 165 — Row 56 (`k_classify` & `mz_sprp2` on PTX `mz_mul<3>/<4>`, `mz_dbl_mod`, MSB-shifted `R mod n`): classify −44.8% and wall −3.75% at c135, wall −2.53% at C148, byte-identical through every gate (2026-11-27; gated on fat build, not yet installed)
+
+### Design
+
+- `bench/prp.cuh`: `#include "cofac_arith.cuh"` guarded under `#if defined(__CUDACC__)` (so CPU-only C++ targets like `slabtest.cpp` stay free of `-Wunknown-pragmas`). Added device `m_sprp2_mz<L>` called from `m_sprp2` under `#if defined(__CUDA_ARCH__)`: dispatches `mz_mul<3>` for odd `n < 2^96` (`n->v[3] == 0`) and `mz_mul<4>` for odd `n < 2^127` (`(n->v[3] >> 31) == 0`), replaces base-2 Montgomery products with `mz_dbl_mod<L>`, folds the top 1-bit of `d` into `x = 2R mod n`, and initializes `R mod n` from `2^(nbits-1)` via a statically unrolled loop (`for (int i = 0; i < L; i++) one.v[i] = (i == topw) ? topb : 0u;`) so `one` stays in registers with 0 B stack frame (an earlier runtime-indexed `one.v[topw] = topb` spilled 48 B of stack). Host / 128-bit fallback in `m_sprp2` updated with the same MSB-shifted `R mod n`, `m_dbl_mod`, and top-bit skip.
+- `bench/cofac.cuh`: `mz_sprp2<L>` updated with the same statically unrolled MSB-shifted `R mod n`, `mz_dbl_mod`, and top-bit skip.
+
+### Prototype measurements (`work/row56-prp/`, RTX 5070, quiet box, 4 interleaved rounds)
+
+- **Parity:** 50,032-case CPU parity test (0 mismatches across 3-limb, 4-limb, edge-bit, Carmichael, and strong-pseudoprime cases) + 4 of 4 GPU relation files (`c135`, `C148`, `de222b73`, `snfs301`) byte-identical.
+
+| job | base wall (ms/q) | new wall (ms/q) | Δ wall | rounds won | base classify (ms/q) | new classify (ms/q) | Δ classify |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `c135` (nq=1000) | 2.47 | **2.38** | **−3.75%** | 4 / 4 | 0.231 | **0.128** | **−44.8%** |
+| `C148` (nq=200) | 8.99 | **8.76** | **−2.53%** | 4 / 4 | 1.581 | **1.352** | **−14.5%** |
+| `de222b73` (nq=60) | 80.34 | 80.94 | +0.74% (noise) | 2 / 4 | 15.357 | **14.541** | **−5.3%** |
+
+### Combined full-gate verification for Findings 164 & 165 (`work/port5356/`, isolated fat build; `bench/bench` untouched)
+
+- **Fat build (`GPU_ARCH=all`: `sm_120, sm_90, sm_89, sm_86, sm_80, sm_75, compute_80`):** clean compile and link of `bench`, `fbgen`, `fbgen_gpu`, `normscan`, `dumpcmp`, `mkcofbatch`, `fbtest`, `ckpttest`, `stoptest`, `tunedtest`, `slabtest`, `sqgentest`, `multest`, `xftest` with zero C/C++ warnings.
+- **Cross-architecture `-Xptxas -v` audit (`work/port5356/ptxas_all.log`):**
+  - `sm_120`: `k_apply` 40 regs / 8 B stack / 0 spills (unchanged); `k_apply_sparse<2,3072>` 40 regs / 0 B stack / 0 spills (31,456 B smem); `k_apply_sparse<1,5632>` 40 regs / 16 B stack (32,160 B smem); `k_apply_ovf_dense` 40 regs / 16 B stack; `k_classify` 50 regs / 0 B stack / 0 spills (down from 52); `k_cofac<4,1,1>` 128 regs / 384 B stack / 28/20 B spills (unchanged). Runtime occupancy banner on RTX 5070: `apply: 3 blocks of 512 threads per SM, 32976 B shared memory each` and `sparse apply: 3 blocks of 512 threads per SM (32160 / 31456 B static shared memory)`.
+  - `sm_80 / sm_86 / sm_89`: `k_apply`, `k_apply_ovf_dense`, and `k_apply_sparse<2,3072>` all 40 regs / 0 B stack / 0 spills; `k_classify` 42 regs / 0 B stack / 0 spills; `k_cofac<4,1,1>` 128 regs / 368 B stack / 0 spills.
+  - `sm_75`: 0 B spills across all kernels (`k_classify` 42 regs, `k_apply_sparse` 50–54 regs, `k_apply` 42 regs).
+- **`make GPU_ARCH=all check` (`work/port5356/gate_check.log`):** exit 0, all gates passed — `ckpttest`, `stoptest`, `tunedtest` (96/96), `tunecheck.sh` (142/142), `multest` (0/34 failed), `xftest` (0/4 failed), `cofcheck.sh` (all golden cases + all 11 new `sparse-apply` cases: unslabbed, odd slab rows, odd-start 2-row, 217/512 mixed overflow fallback on candidates+relations, and all 7 refusal checks), `chunksimcheck.sh` (100,073 checks), `fbgencheck.sh`, `sqgentest`, `walkcheck`, `slabtest`, and `fbtest`.
+- **`fillcheck.sh` (`work/port5356/gate_fillcheck.log`):** **125 of 125 arms byte-identical** across `c143-i13`, `c143-i14`, `c183-i15`, `c183-i15-slab`, and `c194-i16` (including `gate3-nosparse`, `gate3-spauto`, `gate3-sp1`, `gate3-sp2`, and `default`).
+- **`abcheck.sh` vs installed `bench/bench` (`4b3b2cfb`) (`work/port5356/gate_abcheck.log`):** **36 of 36 cases identical, 0 failed, 0 skipped, 0 overflow warnings** (including all 4 NFS@Home I16 cases, `c183.slab`, `c183.sq0`, `c194`, `c143` I13/I14, `c143.target` stop, and all 18 harness bitmap cases). Caught and fixed a reporting clash during the first run where `(0 overflow block(s))` tripped `abcheck.sh`'s `overflow|truncated` grep; renamed to `(dense fallback: N block(s))`.
+- **`tunedgate.sh` (`work/port5356/gate_tunedgate.log`):** **48 of 48 checks passed**.
+- **`qhcheck.sh` (`work/port5356/gate_qhcheck.log`):** **11 of 11 cases passed, 0 failed** (including `c143`, `c183`, `c194`, `nfs`, 16,384-slot queue flushes, candidate-list growth, `compute-sanitizer --tool memcheck` 0 errors, and both `qe`/`qm` negative controls; 3 `c135` cases skipped for absent `work/c135/`).
+- **`PIPE_TEST_SPARSE_MAX_NS=40` pricing build (`work/port5356/ovf_test/`):** `c183` emitted 1,845 candidates byte-identical across dense, 1-row (`16383` fallback blocks), and 2-row (`8192` fallback blocks).
+- **Install status:** Fat `bench/bench` (`c3fc9b5a`, `GPU_ARCH=all CF_LMAX=4`, carrying Findings 164, 165, 167, and 168) installed 2026-11-27 20:01 (Kyle's call).
+
+---
+
+## Finding 166 — Row 55 (single-pass SMEM-staged side-1 bucket fill): stopped at the lab gate; −2.1% to −3.8% of side-1 fill (< 1% wall) on RTX 5070, do not build (2026-11-27)
+
+Measured in isolated standalone labs (`work/row55-fillstage/`, CUDA 13.5, idle RTX 5070, `sm_120`, 48 SMs, 48 MB L2, 2617 MHz) on real I16 interior slabs (`slab 1`, `j_base=8192`, `logI=16`, `log_region=14`, `nregion=32768`, `--sieve-skip 2`, `--fill-skip57`, `--row-cap`): `work/applyprof/nfs.job` (`alim=300M`, 16.25M ideals, 190.17M kept recs/slab) and `de222b73` (`alim=250M`, 13.67M ideals, 186.72M kept recs/slab).
+
+### 1. Per-octave census & exact ceiling (`census_nfs.txt`, `census_de222.txt`)
+
+| Band | Ideals (`nfs`) | Kept recs (`nfs`) | Share | Cum% | Standalone `4608×32` | Marginal `4608×32` (`nfs`/`de222`) | Walk only |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `[64K, 128K)` | 5,598 | 19.96M | 10.5% | 10.5% | 2.040 ms | 0.40 / 0.53 ms | 0.791 ms (tail) |
+| `[128K, 256K)` | 10,920 | 19.58M | 10.3% | 20.8% | 1.102 ms | 0.49 / 0.34 ms | 0.424 ms (tail) |
+| `[256K, 512K)` | 20,438 | 18.20M | 9.6% | 30.4% | 0.849 ms | 0.67 / 0.52 ms | 0.299 ms |
+| `[512K, 1M)` | 38,849 | 17.33M | 9.1% | 39.5% | 0.794 ms | 0.48 / 0.48 ms | 0.162 ms |
+| `[1M, 2M)` | 73,667 | 16.42M | 8.6% | 48.1% | 1.112 ms | 0.52 / 0.59 ms | 0.149 ms |
+| `[2M, 4M)` | 139,835 | 15.58M | 8.2% | 56.3% | 0.706 ms | 0.57 / 0.58 ms | 0.148 ms |
+| `[4M, 8M)` | 268,171 | 14.96M | 7.9% | 64.2% | 0.726 ms | 0.17 / 0.75 ms | 0.193 ms |
+| `[8M, 16M)` | 513,626 | 14.32M | 7.5% | 71.7% | 0.794 ms | 1.06 / 0.49 ms | 0.243 ms |
+| `[16M, alim)` | 15.18M | 53.81M | 28.3% | 100.0% | 3.036 ms | 3.04 / 2.88 ms | 1.536 ms |
+| **FULL `[64K, alim)`** | **16.25M** | **190.17M** | **100%** | — | **7.42–7.58 ms** | — | **1.926 ms** |
+
+Standalone `[64K, 512K)` takes 2.79 ms in `k_fill_atomic` only because of the `p = 65539` single-thread 8,192-hit tail when few warps run. Inside full `4608×32` fill that tail is completely hidden behind the other 16M primes, so `[64K, 512K)`'s true marginal cost is only **1.56 ms/slab (`nfs`) / 1.39 ms/slab (`de222`)** (~27.2 µs/Mrec), and `[64K, 1M)` is 2.04 / 1.88 ms/slab.
+
+### 2. Staged lab kernels raced (all verified 100% exact on bucket counts, order-invariant multiset hashes, and 64-bit `walk_next`)
+
+- **Flat equal-weight block plans (`stage_lab.cu`, `diag_lab.cu`):** `V1A` (1-pass flat collect via warp-aggregated `s_tot` + Blelloch scan + counting-sort + burst store), `V1B` (1-pass direct store), `V2A` (2-pass count + re-walk into sorted SMEM), `V2B` (2-pass direct store). All lost on `4608×32` (`+6.6%` to `+159%` slower on full fill; `0.33–1.40×` standalone). Phase ablation (`M0..M6`) isolated three causes: `s_tmp + s_sorted` (>48 KB SMEM) dropped occupancy to 1–2 blocks/SM, `s_tot` atomic contention added +0.44 ms on a single octave, and re-reading `plat[k]` (24 B) across 128 windows in SMEM `s_x[]` cost 1.62 ms in walk-only `M0` alone.
+- **Warp-independent `__syncwarp()` (`V4_WARP`, `fast_lab.cu`):** `K ≥ 2` live `plat_t` per lane spilled / halved occupancy (0.19–0.56×).
+- **Best kernel — `V3P_BAND` (`band_lab.cu`, `check_t1024.cu`):** `K=1` 100% register-resident (zero `s_x` SMEM, zero `plat` re-reads), `O(log q)` row-band splitting via `pl_rows_to_hit` (`NB = 8/8/4/2`), direct 2D SMEM buckets `s_buf[W][S+1]` (1 SMEM atomic/record, zero scan/sort, 11–28 KB SMEM, 4 blocks/SM), parallel global reserve burst (fixing an 8× serial L2 atomic stall in initial `M5`), and bank-free 8-lane 32B-sector coalesced flush with exact direct-global overflow fallback:
+
+| Band | Walk floor | Identical `BAND_UNSTAGED` | **`V3P_BAND` Staged** | Pure staging | vs. Marginal `4608` | Rate (µs/Mrec) |
+|---|---:|---:|---:|---:|---:|---:|
+| `[64K, 128K)` `T=256 W=64 S=48 NB=8` | 0.143 ms | 0.632 ms | **0.320 ms** | **1.98×** | **1.41×** | **16.0** |
+| `[128K, 256K)` `T=256 W=128 S=24 NB=8` | 0.173 ms | 0.785 ms | **0.408 ms** | **1.92×** | **1.10×** | **20.8** |
+| `[256K, 512K)` `T=256 W=256 S=16 NB=4` | 0.179 ms | 0.848 ms | **0.471 ms** | **1.80×** | **1.17×** | **25.9** |
+| `[512K, 1M)` `T=512 W=512 S=16 NB=2` | 0.163 ms | 0.801 ms | **0.511 ms** | **1.57×** | **0.94×** | **29.5** |
+| `[1M, 2M)` `T=1024 W=512 S=16 NB=2` | — | 0.852 ms | **0.692 ms** | **1.23×** | **0.75×** | **42.1** |
+| `[2M, 4M)` `T=1024 W=512 S=12 NB=1` | — | 0.734 ms | **0.760 ms** | **0.97×** | **0.75×** | **48.8** |
+
+### 3. Combined full-slab results & mechanism
+
+- **Full `4608×32` fill (`V3P_BAND [64K, 512K)` + `k_fill_atomic [512K, alim)`):**
+  - `nfs.job`: `7.583 → 7.293 ms/slab` (**−0.290 ms/slab, −3.8%** of side-1 fill; `[64K, 1M)` gives `7.405 ms`, −2.4%).
+  - `de222b73`: `7.295 → 7.142 ms/slab` (**−0.153 ms/slab, −2.1%** of side-1 fill; `[64K, 1M)` gives `7.307 ms`, +0.2%).
+- **Why staging hits a hard wall above 512K:** (a) RTX 5070's 48 MB L2 already absorbs the 4 MB active write-frontier (32,768 regions × 128 B) with zero DRAM write amplification, letting `k_fill_atomic` retire marginal small-prime records at ~27.2 µs/Mrec; (b) once `p >> I`, hits per prime per window become Poisson instead of quasi-periodic, so windowing + `__syncthreads()` alone (`fast.txt` `M1` sweep) inflates walk time on `[512K, 1M)` from 0.253 ms to 0.405–0.654 ms before any staging or stores; (c) growing `P_blk` past 512 hits either `K ≥ 2` register spills, `T = 1024` 1-block/SM occupancy, or `plat[k]` re-read traffic.
+- **SFA `614×32` grid note:** Standalone `[64K, 512K)` `V3P_BAND` + `[512K, alim)` `614×32` cut `9.170 → 8.063 ms` (`nfs`, −12.1%) and `8.817 → 7.482 ms` (`de222`, −15.1%; part of the `614×32` overhead is static grid-stride imbalance: dynamic warp-fed `614×32` drops `9.20 → 8.86 ms` with no staging). However, `V3P_BAND` ran unconfined with 13–20 KB SMEM (competing with `k_apply` unlike 0 B-SMEM `614×32`), and `side-1 fill ahead` (12.7–12.9 ms/slab) is already hidden inside `side-1 apply` (13.1–13.8 ms/slab). Not worth building; row 55 closed.
+
+---
+
+## Finding 167 — Row 57 (`--norm interp`): guarded 128-cell quadratic side-1 log-norm interpolation delivers −3.6% to −5.2% end-to-end wall with 0 lost / 0 gained relations across >211K relations (2026-11-27)
+
+Built and verified in `work/row57-norminterp/`, then ported into `bench/` (`bench.h`, `bench_kernels.cu`, `pipeline.cuh`, `bench_main.cu`, `ckpt.h`, `cofcheck.sh`) as opt-in `--norm interp` (exact `--norm horner` stays default) and gated on the full fat `GPU_ARCH=all CF_LMAX=4` build (`work/port5758/`).
+
+### 1. Isolated side-1 ceiling & kernel evolution (`work/row57-norminterp/`, RTX 5070, CUDA 13.5)
+
+Launching a scratch-buffer `NORM_CONST` copy directly after exact side-1 `k_apply` (so downstream bitmaps and traffic are unchanged) establishes the exact norm-math ceiling on I16 slabs (`logI=16, region=14, 512 threads, 3 blocks/SM`):
+
+| Job | Exact Horner | `NORM_CONST` ceiling | Ceiling % | **V4 Interp (`--norm interp`)** | Δ vs Horner | Ceiling captured |
+|---|---:|---:|---:|---:|---:|---:|
+| `nfs.job` (deg 5, 5 real roots) | 8.059 ms/slab | 6.089 ms/slab | −24.45% | **6.956 ms/slab** | **−13.69%** | **56.0%** |
+| `snfs301.job` (deg 6) | 6.802 ms/slab | 4.604 ms/slab | −32.32% | **5.287 ms/slab** | **−22.26%** | **68.9%** |
+| `de222b73` (deg 6) | 6.720 ms/slab | 4.602 ms/slab | −31.52% | **4.956 ms/slab** | **−26.25%** | **83.3%** |
+
+Design iterations that produced V4:
+- **V1 (48 B stack / 28 B spills):** A 9-way `switch (N.deg)` inlining `apply_eval_norm` 4× per degree plus inline exact fallback pushed registers over the 40-reg / 3-block cliff. Fixed in **V2** by running a single `deg_c<0>` path (17 warp knots in one step across 1,024 cells = 8 spans of 128 cells, `__shfl_sync` neighbours, ballot-packed sign/cancellation flags, direct `c(u) = CINIT − g(u)` + `__float2int_rn`, span-uniform `[0, CINIT]` range guard) and deferring guarded spans to a short Pass-2 exact Horner loop (`8 B` stack, `4/4 B` spills outside the hot loop on `sm_120`; `0 B` stack/spills on `sm_80/86/89`).
+- **V3 (Q16.16 64-cell piecewise-linear):** Ran at the exact same speed as FP quadratic but introduced a systematic −1 bias (0.058% vs 0.013%), so FP quadratic won strictly.
+- **V4 (incremental tiny-table modulo):** `cuobjdump` on V2 showed 8× `IMAD.WIDE.U32` per span from `wL % 45`, `wL % 7`, `wR % 45`, `wR % 7`. Replacing modulo with incremental `ta` (+32 mod 45) and `tb` (+4 mod 7) jumped `de222b73` ceiling capture from 72% to **83.3%**.
+
+### 2. Gate 1 (cell accuracy over 17.7B cells, `NORM_INTERP_CURV_TOL = 0.25f`, `NORM_INTERP_SLOPE_TOL = 4.0f`)
+
+| Job | Cells checked | Exact (`d=0`) | `+1` | `-1` | `\|d\| ≥ 2` | `max\|d\|` | Exact fallback spans |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `nfs.job` | 6,442,450,944 | 99.9757% | 0.0109% | 0.0135% | **0** | **1** | 1.333% |
+| `snfs301.job` | 8,053,063,680 | 99.9824% | 0.0081% | 0.0095% | **0** | **1** | 0.594% |
+| `de222b73` | 3,221,225,472 | 99.9873% | 0.0060% | 0.0067% | **0** | **1** | 0.010% |
+
+### 3. Gates 2 & 3 (relation accuracy & end-to-end throughput, RTX 5070, 4 interleaved rounds, `--no-tuned`)
+
+- **Gate 2 (relation set diff + `--check-relations`, all PASS):** `nfs` 1,520/1,520, `snfs301` 2,571/2,571, `de222b73` 3,013/3,013, `c135` 53,590/53,590 (`53,613/53,613` verified), `AS276` 1,950/1,950, `c183` 37/37 (unslabbed & `--slab-j 4096`) — **0 lost and 0 gained** across every Gate 2 and Gate 3 run (>211,800 total relations).
+- **Gate 3 (fat `bench/bench`, `--norm interp` vs `--norm horner`, both with row 58 ECM, `work/port5758/ab_bench.log`; `c135` from `work/row57-norminterp/gate3_results.txt`):**
+
+| Job | Band | Exact (`ms/q`) | `--norm interp` (`ms/q`) | Δ Wall (wins) | Δ Apply | Rels (exact → interp) |
+|---|---|---:|---:|---:|---:|---:|
+| `AS276` (`I16, J=32768`) | 89 q | 113.685 | **107.820** | **−5.16%** (4/4) | −10.54% | 7,582 → 7,582 (0) |
+| `nfs.job` (`I16, J=32768`) | 106 q | 101.380 | **96.340** | **−4.97%** (4/4) | −10.28% | 7,495 → 7,495 (0) |
+| `de222b73` (`I16, J=16384`) | 194 q | 70.695 | **67.580** | **−4.41%** (4/4) | −11.74% | 20,499 → 20,499 (0) |
+| `snfs301` (`I16, J=32768`) | 107 q | 120.695 | **116.380** | **−3.58%** (4/4) | −11.66% | 10,650 → 10,650 (0) |
+| `c135` (`I13, J=4096`) | 400 q | 2.420 | **2.385** | **−1.45%** (4/4) | −5.51% | 102,856 → 102,856 (0) |
+
+- **Ada (`sm_89`) & Ampere (`sm_86`) confirmation (2026-11-27, 4 interleaved rounds, `--no-tuned`, `0a0ce96`, `R58` vs `R57+58` relations 100% byte-identical on all 4 runs):**
+  - **RTX 4080 SUPER (`sm_89`, 80 SMs, 736 GB/s):** `c194` `120.31 → 116.67 ms/q` (**−3.03%**, 4/4; apply `46.24 → 42.57`, −7.94%, 3,344 rels); `de222b73` `70.31 → 69.92 ms/q` (**−0.54%**, 4/4; apply `22.64 → 22.25`, −1.72%, 20,499 rels — smaller gain on survivor-heavy `de222b73` because 80 SMs at 9.2 GB/s/SM already hide most Horner FP32 ALU behind side-1 bucket reads + concurrent `TD + classify`).
+  - **RTX 3060 (`sm_86`, 28 SMs, 360 GB/s):** `de222b73` `318.42 → 308.03 ms/q` (**−3.26%**, 4/4; apply `55.16 → 45.17`, **−18.11%**, 20,499 rels); `c194` `507.16 → 485.36 ms/q` (**−4.30%**, 4/4; apply `100.96 → 80.86`, **−19.91%**, 3,344 rels).
+
+- **Port & policy:** Promoted to default under `--pipeline` (side 1 only) on the timed architectures (`sm_86`, `sm_89`, `sm_120` via `tuned_card_defaults`) whenever `norm_interp_shape_ok` holds (falling back to exact `horner` with a banner note on untimed cards or unsupported launch shapes), while keeping `--norm horner` as both the `--pipeline` opt-out and the standalone harness default (for `--verify`), refusing `--norm const` under `--pipeline`, and refusing *explicit* `--norm interp` on unsupported shapes. `ckpt.h` deliberately excludes norm mode from the resume fingerprint so checkpoints written before or across the default switch resume seamlessly; `runlog_note("fill", ...)` logs `norm=interp|horner`. **Post-default fat gates (`work/port57-default/`, `GPU_ARCH=all CF_LMAX=4`, `bench/bench` `77e73886` installed 2026-11-28 00:04, Kyle's call):** `make check` (`cofcheck.sh` 115/115 incl. default, explicit `--norm horner`, shape fallback, and refusals), `fillcheck.sh` 125/125, `qhcheck.sh` 14/14 (0 memcheck errors), `abcheck.sh` 36/36 under `--norm horner` and 7/7 `cof`/`stop` (497,913 rels) byte-identical under default `--norm interp` vs `c3fc9b5a`.
+
+---
+
+## Finding 168 — Row 58 (ECM: affine `A24`, host-precomputed PRAC Stage 1, and `D = 60` striped-SMEM Stage 2): −17% to −21% ECM queue time and −1.4% to −3.3% end-to-end wall across all 4 production jobs (2026-11-27)
+
+Developed and ablated one piece at a time on real dumped candidate batches in `work/row58-ecm/` (`as276_cands.raw` 90,436 `L=4` cands; `snfs301_cands.raw` 107,162 `L=4` cands; `work/cpucofac/data/chunk.00` 100,000 `L=3` alg + 46,825 `L=3` rat cands), then ported as a universal drop-in into `bench/` (`cofac_arith.cuh`, `cofac.cuh`, `multest.cu`, `cofcheck.sh`) and gated across the full fat `GPU_ARCH=all CF_LMAX=4` build (`work/port5758/`).
+
+### 1. Isolated lab ablation (`work/row58-ecm/ecm_lab_v4.cu`, RTX 5070, median of 3 reps, all 128 regs / 2 blk/SM)
+
+| Variant | `AS276` `L=4` (`B1=400/B2=12000`, `OK=1995`) | `SNFS-301` `L=4` (`B1=400/B2=12000`, `OK=2680`) | `L2049` alg `L=3` (`B1=400/B2=12000`, `OK=1160`) | `L2049` rat `L=3` (`B1=200/B2=6000`, `OK=32874/5`) |
+|---|---:|---:|---:|---:|
+| `V0_BASE` (proj A24 + ladder + `D=30`) | 480.74 ms | 478.19 ms | 168.80 ms | 36.49 ms |
+| `V1_58a` (+ affine `A24` via `mz_div_mod_mont`) | 456.25 (−5.09%) | 448.34 (−6.24%) | 156.19 (−7.47%) | 35.71 (−2.14%) |
+| `V2_PNR` (+ inlined PRAC no-R1) | 458.20 (−4.69%) | 449.00 (−6.11%) | 158.03 (−6.38%) | 35.79 (−1.92%) |
+| `V2_PR1` (+ inlined PRAC with R1) | 446.38 (−7.15%) | 440.14 (−7.96%) | 154.05 (−8.74%) | 35.24 (−3.43%) |
+| `V4_D60S` (aff + ladder + `D=60` SMEM) | 424.42 (−11.71%) | 418.04 (−12.58%) | 148.40 (−12.08%) | 33.52 (−8.16%) |
+| `V5_D120L` (aff + ladder + `D=120` local) | 416.06 (−13.45%) | 407.50 (−14.78%) | 144.17 (−14.59%) | 35.33 (−3.18%) |
+| **`V7_60NRS` (ported: aff + PRAC no-R1 + `D=60` SMEM)** | **394.83 (−17.87%)** | **381.27 (−20.27%)** | **136.11 (−19.36%)** | **32.08 (−12.09%)** |
+| `V7_60R1S` (aff + PRAC w/ R1 + `D=60` SMEM) | 387.78 (−19.34%) | 375.61 (−21.45%) | 133.24 (−21.07%) | 32.16 (−11.87%) |
+| `V8_120NR` (aff + PRAC no-R1 + `D=120` local) | 381.01 (−20.74%) | 372.75 (−22.05%) | 134.03 (−20.60%) | 33.55 (−8.07%) |
+
+Key mechanisms and design calls:
+- **58(a) Affine `A24` (`mz_div_mod_mont`, `CF_NOINLINE`):** Flat-loop binary extended GCD (no nested `while`) backed by branchless PTX `mz_half_mod<3>/<4>` and `mz_sub_fast<3>/<4>` (`cofac_arith.cuh`). Measured inversion cost is 179 `mz_mul` equivalents (`L=4`, down from 273 with nested loops), 228 (`L=3` 96b), and 167 (`L=3` 64b), against ~600 `mz_mul` saved per curve in `x_dbl` (6 → 5 muls) at `B1=400`. Non-invertible `ad` immediately yields a factor.
+- **58(b) PRAC Stage 1 (`cf_ecm_prac_plan` + inlined `CF_FN x_prac_run`):** Host builds minimum-mul Lucas chains (weights `x_add=6, x_dbl=5`, exhaustive `r` search for `k ≤ 500`, golden-ratio neighbourhood + guaranteed fallback above, exact integer self-verification `cf_prac_verify` on every prime power). Drops `B1=400` Stage-1 muls from 6,900 (proj ladder) → 6,286 (aff ladder) → 5,514 (PRAC no-R1, 822 ops). Keeping `x_prac_run` inlined without `PRAC_R1` (only 3 live points `A,B,C`) avoids the +5–8% regression seen in V2/V3 when pointer-taking or `CF_NOINLINE` micro-ops forced local-memory spills.
+- **58(c) Stage 2 at `D = 60` (`mz_ecm_stage2_pass`):** 8 unsigned baby residues `{1,7,11,13,17,19,23,29}` and `60Q` built once before the replay loop in a 15-op differential chain, rescaled onto shared denominator `bz` via peeled forward/backward prefix products (`4*NBABY − 5 = 27` muls), and stored in bank-conflict-free striped SMEM `s_bx[(k*L + l) * COFAC_THREADS_MAX + tid]` (`24,576 B` at `L=3`, `32,768 B` at `L=4`; host fallback uses local array). `x_mul_pair` computes `[vmin](60Q)` and `[vmin+1](60Q)` in one ladder. Unrolling the `k = 0..7` loop proved essential: a dynamic `__ffs(m)` loop in V2 spilled heavily and regressed `L2049` rat by +15%, whereas unrolled `k` swung it to −12.09%. Preserves `uint8_t` masks and `B1 ≥ 30` (`CF_ECM_D / 2`) universally.
+- **Rejected lab options:** `D = 120` (requires `uint16_t` masks, `B1 ≥ 60`, and loses 4 points on `L2049` rat), `bz = 1` affine baby normalization (−0.5% `L=4`, +1.6% `L=3`), and dedicated `mz_sqr` (verified 100% bit-exact vs `mz_mul(a,a)` on 4,096×33 inputs, flat −0.3% to +1.0% under the 128-reg cap).
+
+### 2. Fat build (`GPU_ARCH=all CF_LMAX=4`), PTX audit, & full gate suite (`work/port5758/`)
+
+- **`-Xptxas -v` across all 6 targets (`sm_75, sm_80, sm_86, sm_89, sm_90, sm_120`):**
+  - `k_cofac<3,1,1>`: 128 regs, 24,576 B static SMEM, 288–304 B stack (`sm_75..90`) / 368 B (`sm_120`); `x_mul_pair`, `mz_div_mod_mont`, and `mz_ecm_stage2_pass` all 0 B stack / 0 spills.
+  - `k_cofac<4,1,1>`: 128 regs, 32,768 B static SMEM, 400 B stack (`sm_75..90`) / 432 B (`sm_120`); `x_mul_pair`, `mz_div_mod_mont`, and `mz_ecm_stage2_pass` all 0 B stack (16/24 B spills in `stage2_pass` on `sm_120` only).
+  - `k_cofac<3/4,1,0>` (Stage 1 only): 84–118 regs, 0/0 B spills; `k_cofac<3/4,0,0>` (rho): 72–96 regs, 0/0 B spills.
+- **`work/earlyclobber/aliascheck.py --selftest` across all 6 virtual arches (`compute_75..compute_120`):** 0 failures, 0 shared registers across 12,968–15,362 matched blocks in `bench_kernels.cu` and 1,241–1,457 in `multest.cu`; all 24 inline PTX templates matched and 24/24 single-sharing mutants caught.
+- **`make GPU_ARCH=all CF_LMAX=4 check` (`gate_check.log`):** all gates passed — `multest` 34/34 (extended to verify `mz_half_mod<3>/<4>` and `mz_sub_fast<3>/<4>` against bit-serial references across all sizes/kinds), `xftest` 4/4, `ckpttest`, `stoptest`, `tunedtest` (96/96), `tunecheck.sh`, `chunksimcheck.sh`, `fbgencheck.sh`, `sqgentest`, `walkcheck`, `slabtest`, `fbtest`, and `cofcheck.sh` (all 109 cases, including 3-vs-4-limb ECM byte-identity, `--ecm-b1 400000`, and 4 new `--norm interp` cases). Two weak-plan `cofcheck.sh` pins were traced and updated with exact mathematical cause: (i) Stage-2 control moved from `B1=1000` to `B1=500` (`36 → 37`) because `PRAC(431)` visits intermediate multiple `107`, catching a bonus `107² | #E` split on `-1148823280163,4939` (`σ=1006`) without Stage 2; (ii) weak abort test (`B1=70, 2 curves × 8 rounds`) moved `24 → 23` (`1506 → 1507` abandoned, `abort 1` still `13` and a strict subset) because baseline `D=30`'s `v=59` giant step caught a bonus `59² | #E` hit on `1032500890300,10623` (`σ=2007`) outside `D=60`'s `vmax=35`.
+- **`fillcheck.sh` (`gate_fill.log`):** 125/125 arms byte-identical.
+- **`tunedgate.sh` (`gate_tuned.log`):** 48/48 checks passed.
+- **`qhcheck.sh` (`gate_qh.log`):** 14/14 cases passed, 0 memcheck errors.
+- **`abcheck.sh` vs pre-change binary (`4b3b2cfb`):** **29/29 `sb`/`cand` cases AND 7/7 `cof`/`stop` cases (497,913 relations across `c143`, `c183`, `c194`, `nfs`) 100% byte-identical**.
+
+### 3. End-to-end 4-round interleaved A/B (`work/port5758/ab_bench.log`, RTX 5070, `--no-tuned`, fat `bench/bench` vs pre-change `4b3b2cfb`)
+
+| Job | Band (`q`, rels) | Baseline (`ms/q`) | **Row 58 ECM** (`ms/q`, Δwall, wins) | Rat queue (`ms/q`) | Alg queue (`ms/q`) | **Combined w/ Row 57 `--norm interp`** |
+|---|---|---:|---:|---:|---:|---:|
+| **AS276** (`L=4` alg, `L=3` rat) | 89 q, 7,582 (`B=N=I`) | 117.020 | **113.685 (−2.85%, 4/4)** | 1.8 → 1.5 (−16.7%) | **16.5 → 13.1 (−20.6%)** | **107.820 (−7.86%)** |
+| **SNFS-301** (`L=4` alg, `L=3` rat) | 107 q, 10,650 (`B=N=I`) | 124.825 | **120.695 (−3.31%, 4/4)** | 3.6 → 2.9 (−19.4%) | **14.1 → 11.2 (−20.6%)** | **116.380 (−6.77%)** |
+| **NFS@Home I16 (`nfs`)** (`L=3` both) | 106 q, 7,495 (`B=N=I`) | 102.765 | **101.380 (−1.35%, 4/4)** | 1.2 → 1.0 (−16.7%) | **4.8 → 4.0 (−16.7%)** | **96.340 (−6.25%)** |
+| **de222b73** (`L=3` both, `--sq-side 0`) | 194 q, 20,500→20,499 (`N=I`) | 72.520 | **70.695 (−2.52%, 4/4)** | 3.4 → 2.8 (−17.6%) | **5.8 → 4.6 (−20.7%)** | **67.580 (−6.81%)** |
+
+### 4. Ada (`sm_89`) & Ampere (`sm_86`) confirmation (2026-11-27, 4 interleaved rounds, `--no-tuned`, `0a0ce96` vs `dfc21ba --sparse-apply`)
+
+| Card & Job | Band (`q`, rels) | `OLD` (`ms/q`) | **Row 58 ECM** (`ms/q`, Δwall, wins) | Rat queue (`ms/q`) | Alg queue (`ms/q`) | **Combined w/ Row 57 `--norm interp`** |
+|---|---|---:|---:|---:|---:|---:|
+| **RTX 4080 SUPER** (`sm_89`) `de222b73` | 194 q, 20,500→20,499 (`N=I`) | 71.19 | **70.31 (−1.24%, 4/4)** | 1.94 → 1.65 (−14.9%) | **3.65 → 3.06 (−16.2%)** | **69.92 (−1.78%)** |
+| **RTX 4080 SUPER** (`sm_89`) `c194` | 30 q, 3,344 (`B=N=I`) | 121.53 | **120.31 (−1.00%, 4/4)** | 2.71 → 2.29 (−15.5%) | **5.10 → 4.21 (−17.5%)** | **116.67 (−4.00%)** |
+| **RTX 3060** (`sm_86`) `de222b73` | 194 q, 20,500→20,499 (`N=I`) | 320.87 | **318.42 (−0.76%, 4/4)** | 4.56 → 3.84 (−15.8%) | **11.32 → 9.26 (−18.2%)** | **308.03 (−4.00%)** |
+| **RTX 3060** (`sm_86`) `c194` | 30 q, 3,344 (`B=N=I`) | 509.88 | **507.16 (−0.53%, 4/4)** | 5.44 → 4.63 (−14.9%) | **13.62 → 11.20 (−17.8%)** | **485.36 (−4.81%)** |
+
+Zero regressions on any card; Kyle signed off on keeping Row 58 ECM as the universal default.
+
+---
+
+## Finding 169 — Fresh `nsys` + `ncu` profile on the post-Rows-53/56/57/58 baseline (`77e73886`, RTX 5070, 2026-11-28)
+
+Full `nsys` timelines (5 jobs: `c135`, `de222b73`, `nfs`, `snfs301`, `AS276`) and `ncu --set full --import-source yes` roofline/source profiles (`de222b73`, `nfs`, `AS276`) on the idle RTX 5070 (`sm_120`, `--no-tuned`, installed fat `77e73886`; `work/profile-20261128/`), replacing Finding 147's Nov 1 accounting. `tunedgate.sh` also passed 48/48 on `77e73886` on the idle card.
+
+### 1. Steady-state `nsys` breakdown (`work/profile-20261128/nsys_summary.txt`, `timeline_summary.txt`)
+
+Steady-state GPU idle is **0.46–0.60%** on all four I16 jobs (**6.94%** on `c135`), with average concurrency **1.33×–1.54×**. Per-kernel `ms/q` (`%` of summed kernel time / `%` overlapped with other kernels):
+
+| Kernel / Stage | `c135` (`2.44 ms/q`) | `de222` (`69.26 ms/q`) | `nfs` (`96.86 ms/q`) | `snfs301` (`114.92 ms/q`) | `AS276` (`111.18 ms/q`) |
+|---|---:|---:|---:|---:|---:|
+| Side-1 `k_apply` (`interp`) | 0.50 (14% / 8%) | 13.43 (15% / 65%) | 38.40 (26% / 83%) | 31.29 (19% / 84%) | 39.62 (24% / 83%) |
+| Side-1 `k_fill_atomic` (ahead `g614`) | — | 12.98 (14% / 99%) | 38.41 (26% / 100%) | 40.22 (24% / 100%) | 38.16 (23% / 100%) |
+| Side-1 `k_fill_atomic` (slab-0 serial) | 1.36* (39% / 60%) | 7.71 (8% / 22%) | 7.85 (5% / 10%) | 7.36 (4% / 13%) | 7.86 (5% / 10%) |
+| Side-0 `k_fill_atomic` (gated `g4608`) | *(in merged)* | 14.52 (16% / 35%) | 19.01 (13% / 50%) | 28.71 (17% / 59%) | 20.25 (12% / 44%) |
+| Side-0 `k_apply_sparse` | 0.22 (6% / 78%) | 6.08 (7% / 33%) | 7.82 (5% / 67%) | 12.28 (7% / 46%) | 8.39 (5% / 66%) |
+| `k_td` (norms + small-prime TD) | 0.40 (11% / 73%) | 11.63 (13% / 33%) | 8.51 (6% / 21%) | 10.27 (6% / 18%) | 9.03 (6% / 18%) |
+| `k_resieve_scatter` | 0.48 (14% / 95%) | 7.25 (8% / 64%) | 11.89 (8% / 69%) | 11.65 (7% / 72%) | 11.94 (7% / 75%) |
+| `k_cofac` (ECM) | 0.09 (3% / 0%) | 8.40 (9% / 0%) | 4.75 (3% / 0%) | 13.58 (8% / 0%) | 15.86 (10% / 0%) |
+| `k_transform` | 0.16 (5% / 93%) | 3.21 (4% / 87%) | 3.51 (2% / 95%) | 3.11 (2% / 91%) | 3.35 (2% / 97%) |
+
+*\*`c135` uses `k_fill_merged` for both sides combined.*
+
+### 2. `ncu` roofline & source-level findings (`work/profile-20261128/ncu_summary.txt`)
+
+- **`k_td` (NEW Row 60 — top output-identical lead):** Now that apply is much faster, the sieve stream finishes ahead of `TD` and stalls on `k_td`, leaving **67–82% of `k_td` exposed on the critical path** (`11.6 ms/q` on `de222`, `8.5–10.3 ms/q` on `nfs`/`snfs301`/`AS276`). `ncu` on `de222` (`3.60 ms` side 1 + `3.58 ms` side 0 per slab): **`94 regs`, 31.0% achieved occupancy, `SM=43%`, `DRAM=1.7%`, `IPC=1.75`**. Source PC sampling puts **~92% of samples** inside the `tdsmall` scan (`td.cuh:1005-1039`; actual `bn_t` norm + `td_divide_out` is ~3%), with `if (g > 1)` (16.0% samp / 14.2% inst), `if (tile[e].magic)` (10.0% / 8.5%), `td_mod_magic` (`__umulhi`+shift+mul+sub), and `for (z < TD_MAXHIT)` (7.5% / 8.6%) running across all ~6,635 small primes per survivor while `bn_t N` + `hitp[16]` + `hitr[16]` sit live in 94 registers.
+- **`k_apply_sparse` (NEW Row 61 — output-identical):** `de222` 1-row (`3.04 ms`, `SM=72%`, `IPC=2.89`, `active=17.8/32`) spends **34.3% of samples** (`2.0%` inst, `barrier: 96%`) stalled at `__syncthreads()`, and `nfs` 2-row (`3.20 ms`, `SM=61%`, `IPC=2.65`, `active=22.9/32`) spends **43.4% of samples** (`4.8%` inst, `barrier: 92%`) at `__syncthreads()` — caused by Phase 2 thread-tier load imbalance (`tid 0` walks `m = 257` with ~255 `sparse_add` hits while high `tid` walks `m ~ 4000` with ~16 hits).
+- **`--slab-fill-ahead` overrun + q-boundary gap (Row 50 part 2):** Clean side-1 `k_apply` (`NORM_INTERP`) is now `4.74 ms/slab` (`de222`) and `6.50–6.53 ms/slab` (`nfs`/`AS276`), so `g614` ahead-fill (`12.5–13.8 ms/slab`) overruns `k_apply` by `2.0–4.7 ms/slab` and collides with `fill_s0`, while slab-0 side-1 fill (`7.4–8.2 ms/q`) remains 80–90% serialized at the q boundary.
+- **Side-1 `k_apply` (`NORM_INTERP`) post-Row-57 (`de222` `5.20 ms`, `SM=80.5%`, `IPC=3.19`; `nfs` `8.25 ms`, `SM=77.0%`, `IPC=3.11`):** `NORM_INTERP` init is down to **10.0–10.8%** (`Pass 2` fallback 0.1–0.2%); remaining samples are `small: thread tier` **33.4% / 22.3%** (`long_sb: 36%`), `small: block + warp` (Row 59) **15.8% / 24.9%**, `bucket apply` **15.3% / 11.3%** (`long_sb: 85%`), `threshold scan` **12.7% / 11.9%** (`barrier: 46–56%`), and `tiny-fold` **9.1% / 8.2%** (Row 29 per-entry loop leftover).
+- **`k_fill_atomic`, `k_resieve_scatter`, `k_cofac`:** Both side-1 (`L2=77–78%`, `SM=26%`) and side-0 gated (`L2=71–73%`, `SM=29–32%`) fill remain L2-request-rate bound (`14.5–28.7 ms/q` side 0); `k_resieve_scatter` is balanced (`SM=46–51%`, `L2=23–43%`, `DRAM=27–33%`, `2.7–3.0 ms/slab`); `k_cofac<4,1,1>` on `AS276` runs `SM=48%`, `occ=20.5/33.3%`, `active=9.3/32` due to early-exit warp divergence across the 8-curve round.
+
+---
+
+## Finding 170 — Row 60 (`k_td` Granlund–Montgomery decoupled scan) + Row 61 (`k_apply_sparse` zero-atomic load balancing & 1-word rank): −4.3% to −11.2% end-to-end wall across all 5 jobs, 100% byte-identical (2026-11-28)
+
+Both changes were prototyped, profiled (`nsys` + `ncu`), tuned, and verified in isolation (`work/row60-ktd/`, `work/row61-sparse/`, `work/row60+61/`), then ported into `bench/` (`td.cuh`, `bench_kernels.cu`, `pipeline.cuh`) and installed as fat `GPU_ARCH=all CF_LMAX=4` binary `c3e60dbd` (37 MB).
+
+### 1. Row 60 — `k_td` small-prime scan redesign (`td.cuh`, `bench_kernels.cu`, `pipeline.cuh`)
+
+- **Partitioned 16-byte Granlund–Montgomery fast table:** `td_fill_small` partitions odd `g == 1` (`3 <= m <= 2^30`) entries (`~99.95%` of small primes, e.g. `6,539 / 6,542` on `de222`) into `uint4 {rt, neg_cst, inv_m, 0xFFFFFFFFu/m}`, packing the 3–4 slow entries at the tail. Because `slab_td_jmax` proves `rt*j_local + hi <= 2^31 - 1` and `neg_cst < m <= 2^30`, `u = rt*j_local + hi + neg_cst < 3·2^30 < 2^32` never wraps, making `(uint32_t)(u * inv_m) <= lim` exact for divisibility. `k_tdsmall_advance` updates `sm_fast[t].y` in lockstep across slabs; `k_td_record_warp` reuses `sm_fast` in half the SMEM (`8 KB` vs `16 KB`, `1.31–1.55×` faster).
+- **Decoupled 100%-occupancy scan + norm/div:** Splitting the small-prime scan (`k_td_scan_*`, `34–40` regs, `0 B` stack/spills, `8 KB` SMEM = `100%` occupancy) from `bn_t` norm evaluation and divisions (`k_td_norm_and_div`, `80` regs, `0` spills) removes the 94-reg / 31%-occ bottleneck. Up to `TD_SMHIT_K = 24` `uint16_t` hit indices per survivor are buffered; rare overflows set `hit_cnt = 255` and fall back to an exact inline scan (stress-tested with `-DTD_SMHIT_K=2`, forcing >95% overflow on `c135` and `de222`, 100% byte-identical).
+- **Wave-aware 3-tier scan dispatch** (`wave_thr = blocks * threads`):
+  - `< 0.40` waves: `k_td_scan_subwarp_2x<8>` (8 lanes per survivor pair, register-buffered in `uint64_t` with `0 B` stack, shares `LDS.128` + `rt*j` on `same_j`)
+  - `0.40–1.15` waves: `k_td_scan_1x` (4× unrolled, avoids `2x` wave quantization)
+  - `>= 1.15` waves: `k_td_scan_2x` (2 survivors/thread, 4× unrolled, shares `LDS.128` + `rt*j` on `same_j`)
+- **`nsys` kernel speedup:** actual TD GPU time dropped **`3.0–3.15×`** (`de222`: `~11.5 → 3.82 ms/q`, solo `~8.4 → 1.61 ms/q`; `snfs301`: `10.05 → 3.19 ms/q`, solo `8.16 → 2.05 ms/q`), and `k_td_record_warp` dropped **`1.31–1.55×`** (`331 → 213 µs` on `de222`, `145 → 111 µs` on `snfs301`).
+
+### 2. Row 61 — `k_apply_sparse` zero-atomic load balancing & 1-word rank (`bench_kernels.cu`, `pipeline.cuh`)
+
+- **`s_pos`/`s_sum` union + full per-word `s_rank[NROWS * 2048]`:** Phase 1 reads `s_buf.pos[idx]` and overwrites `s_buf.pos[idx]` (`uint16_t` alias of `s_buf.sum[idx >> 1]`, 1 survivor/thread to halve Phase-1 barrier tail), freeing `11.3 KB` (1-row) / `6.1 KB` (2-row). That pays for exact per-word `s_rank[w]` (collapsing `sparse_add` from 4-word rank + 3 conditional SMEM loads/popcs down to `s_rank[w] + __popc(gw & (bit - 1u))`) AND raises `MAX_NS` to **`9728`** (1-row, `32,160 B`, cutting `de222` dense fallback `10,109 → 4,154` blocks and `snfs301` `10,924 → 3,079`) and **`3328`** (2-row, `31,968 B`), holding 3 blocks/SM (`100%` occupancy).
+- **Direct Phase 4:** walks `s_gate[w]` directly with `s_rank[w]` + `idx++`, eliminating `s_gate` zeroing, `atomicOr`, and 2 `__syncthreads()` barriers.
+- **Zero-atomic Phase 2 load balancing:** `SPARSE_WRP_SHIFT = 6` (`wcut = I >> 6 = 1024` at `I16`, clamped to `[nwrp, nsplit]`) feeds a batched serpentine warp tier (`1` parallel `ss_setup` per warp/row) into a static 512-prime thread tier whose stripe 0 reverses warp order (`((15 - warp) << 5) | lane`, 100% coalesced, 0 atomics), cutting 16-warp work skew from `59.9% → ~11%`. (Dynamic `atomicAdd` work-stealing in v1/v2 cut the barrier stall but added `+46M` thread-tier warp instructions and regressed `c135` by `+1.13%`; the zero-atomic static version eliminated all spills across all 8 instances — `40` regs, `0 B` stack, `0` spills — and turned `c135` into a `-1.81%` win.)
+- **`ncu` kernel speedup (same launch, SM-cycles = `inst / (IPC_el * 48)`):**
+  - `de222` 1-row: `7.85M → 6.20M` SM-cycles (**−21.0%** even while absorbing 5,955 formerly overflowing rows), `SM 72.2% → 84.7%`, `IPC 2.87 → 3.34`, `inst 1081.7M → 994.0M` (−8.1%).
+  - `nfs` 2-row: `4.59M → 3.66M` SM-cycles (**−20.3%**), `SM 60.9% → 82.6%`, `IPC 2.40 → 3.23`, `active 22.9 → 24.2/32`.
+
+### 3. End-to-end 4-round 3-way interleaved A/B (RTX 5070, `--no-tuned`, vs installed `77e73886`)
+
+| Job | Shape | Base `77e73886` (`ms/q`) | + Row 60 (`ms/q`, Δ, wins) | + Row 61 (`ms/q`, Δ vs R60, wins) | **Combined Δ (wins)** | `apply` (R60→R60+61) |
+|---|---|---:|---:|---:|---:|---:|
+| `c135` | `I13 J4096` (1 slab) | `2.34` | `2.21` (`−5.76%`, 4/4) | `2.17` (`−1.81%`, 3/4) | **`−7.46%` (−0.17 ms/q, 4/4)** | `0.87 → 0.83` |
+| `de222` | `I16 J16384` (2 slabs) | `68.53` | `62.24` (`−9.17%`, 4/4) | `60.87` (`−2.21%`, 3/4) | **`−11.18%` (−7.66 ms/q, 4/4)** | `21.84 → 20.40` |
+| `nfs` | `I16 J32768` (4 slabs) | `96.66` | `93.21` (`−3.57%`, 4/4) | `92.52` (`−0.73%`, 3/4) | **`−4.28%` (−4.14 ms/q, 4/4)** | `49.48 → 48.69` |
+| `snfs301` | `I16 J32768` (4 slabs) | `117.30` | `111.12` (`−5.27%`, 4/4) | `107.94` (`−2.86%`, 4/4) | **`−7.98%` (−9.36 ms/q, 4/4)** | `47.79 → 44.77` |
+| `AS276` | `I16 J32768` (4 slabs) | `109.07` | `103.92` (`−4.72%`, 4/4) | `103.61` (`−0.30%`, 3/4) | **`−5.01%` (−5.46 ms/q, 4/4)** | `49.40 → 48.66` |
+
+### 4. Fat build & full gate suite (`GPU_ARCH=all CF_LMAX=4`, `bench/bench` `c3e60dbd`, 2026-11-28)
+
+- `make -C bench check`: **all gates passed** (unit tests, `ckpttest` incl. norm-mode fingerprint invariance, `tunedtest` 96/96 incl. `norm_interp` per-card defaults, `tunecheck.sh`, `cofcheck.sh`, `fillcheck.sh`, `qhcheck.sh`).
+- `tunedgate.sh`: **48/48 passed** on pre-CR fat build `334603cc` (skipped on `c3e60dbd` while another process was on the card; no `tuned_lookup`/`tuned_judge` logic changed).
+- `abcheck.sh` vs prior installed `77e73886`: **36/36 cases 100% byte-identical** (`18/18` `sb`, `11/11` `cand`, `7/7` `cof`/`stop`, 0 failed, 0 skipped, 0 overflow warnings), plus 100% byte-identical `--relations` verified across all 5 A/B jobs (`c135`, `de222`, `nfs`, `snfs301`, `AS276`).
+
+## Finding 171 — a special-q whose lattice holds a tiny (a,b) killed a whole band: q = 21387733 = F(−3,1) on the 13^249+11^249 C155 sieved to zero two-sided survivors and tripped the whole-q invariant. Degenerate q-lattices (I·|u|² ≤ q) are now passed over on a zero instead of failing; everything else still fails
+
+*Numbered 116 in `gchilders/cuda-sieve` before the trees were merged; Kyle's tree had its own finding 116, and his run is the longer one. Commit messages and code comments predating the merge may still say 116.*
 
 A100 80 GB on turing (`a100-4u-0-1`), `main` at `bba2da8` (the deployed
 binary) and the same tree with this change built `GPU_ARCH=80`. The job is

@@ -33,17 +33,6 @@ static double host_ms(void)
     return bench_monotonic_ms();
 }
 
-static void report_slice_build_error(void)
-{
-    if (errno == EOVERFLOW)
-        fprintf(stderr, "fb_build_slices: factor base requires more than"
-                " 65,536 slices; bucket records carry only a 16-bit slice ID\n");
-    else if (errno == EINVAL)
-        fprintf(stderr, "fb_build_slices: empty factor base or missing log table\n");
-    else
-        perror("fb_build_slices");
-}
-
 static int cuda_check_impl(cudaError_t err, const char *expr,
                            const char *file, int line)
 {
@@ -90,12 +79,31 @@ static int cuda_optin_smem_limit(size_t *out)
  *     denominator makes binary Euclid spin forever ON THE DEVICE.
  * pl_transform_enc handles all three; the first two are wrong answers and the
  * third is a hang, so none of them would have shown up as a failed gate.
+ * pl_transform_fast is the same function with a branch-free path for odd
+ * moduli whose denominator it can prove invertible; everything else still
+ * reaches pl_transform_enc, and fbtest compares the two exactly.
  *
  * What is still not expressible is g > 1: hits confined to every g-th row,
  * which is not a plat_t walk. Those emit an empty walk, and the kernel
  * accumulates the number of positions thereby dropped so the loss is a printed
- * number rather than a silence. With the default bkthresh = I >= J it is
- * exactly zero: g > 1 needs q | (rows), and every bucketed q exceeds J. */
+ * number rather than a silence -- printed by the single-side harness only;
+ * the pipeline clears it per q and never reads it back. With bkthresh >= J
+ * there is nothing on rows j >= 1 to lose: g > 1 needs g | j, and every
+ * bucketed q exceeds J. bkthresh >= I is enforced, J <= bkthresh is enforced
+ * for every run that writes relations or candidates (bench_main.cu, finding
+ * 156), and only a sieve-only run with J > I can lose positions there.
+ *
+ * ROW j = 0 IS THE EXCEPTION. J / g counts the multiples of g in [1, J], so
+ * the count leaves row 0 out (exactly, when g does not divide J; for a
+ * bucketed p > J it is 0). But g divides 0, so such an entry hits every
+ * position of row 0, and none of those hits is sieved or offered to trial
+ * division. That is not harmless where it lands.
+ * Row 0's one primitive point is (+-1, 0) = +-(a0, a1), and g = p there means
+ * exactly that p divides its norm. So TD at (+-1, 0) missed those primes, they
+ * stayed in the cofactor, and mz_split's "below lim^2 is prime" rule wrote the
+ * product of two of them as one large prime (finding 156: 3 relations in 38M
+ * at c135, which CADO's dup2 aborts on). k_intersect_compact now drops row 0,
+ * so nothing downstream sees a point whose trial division was incomplete. */
 template <bool SLABBED>
 __global__ void k_transform(const uint32_t *__restrict primes,
                             const uint32_t *__restrict roots,
@@ -112,7 +120,7 @@ __global__ void k_transform(const uint32_t *__restrict primes,
     for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
         const uint32_t k = (uint32_t)kk;
         const uint32_t q = primes[k];
-        uint32_t rt, g, m = pl_transform_enc(q, roots[k], a0, a1, b0, b1, &rt, &g);
+        uint32_t rt, g, m = pl_transform_fast(q, roots[k], a0, a1, b0, b1, &rt, &g);
         /* --fill-rows: the row tier walks i == rt*j (mod q) row by row, which
          * is the same lattice pl_make reduces whenever g == 1 (then m == q). */
         if (k < n_rt) rt_out[k] = (g > 1) ? ROWRT_NONE : rt;
@@ -154,6 +162,15 @@ __device__ __forceinline__ int pos_both_even(uint32_t x, uint32_t j)
     return ((x | j) & 1u) == 0u;
 }
 
+/* --fill-skip57: 5 | gcd(i,j) or 7 | gcd(i,j), at offset o = i + I/2 in row j;
+ * ih5 and ih7 are I/2 mod 5 and 7. Fill only: unlike the helpers above, nothing
+ * else needs to agree with it, since a position it drops gets no large-prime
+ * logs and k_intersect_compact's gcd test rejects it either way (finding 148). */
+__device__ __forceinline__ int pos_gcd_57(uint32_t j, uint32_t o, uint32_t ih5, uint32_t ih7)
+{
+    return (j % 5u == 0u && o % 5u == ih5) || (j % 7u == 0u && o % 7u == ih7);
+}
+
 /* --fill-gate: the side filled SECOND stores a record only where the side
  * filled first has a survivor within the same 2^gate_shift positions. A
  * position the first side rejected is dropped by k_intersect_compact whatever
@@ -167,42 +184,66 @@ __device__ __forceinline__ int fill_gate_drops(const uint32_t *__restrict gate,
     return !((gate[g >> 5] >> (g & 31u)) & 1u);
 }
 
+/* --resieve-scan (finding 118): INDEX fills also store each record's
+ * factor-base index, ibase + k, at the record's own slot `at` of a second
+ * array laid out as the bucket array, for k_record_scan. So every stored
+ * record has an index slot (finding 132), unless a test's --resieve-scan-cap
+ * makes icap smaller than its region: a slot at or past icap is counted in
+ * index_ovf instead, and the host then walks that slab's resieve. The record
+ * itself is stored exactly as without INDEX. */
+__device__ __forceinline__ void fill_store_index(uint32_t *__restrict index,
+                                                 uint32_t icap,
+                                                 uint32_t *__restrict index_ovf,
+                                                 uint32_t at, uint32_t slot,
+                                                 uint32_t fbi)
+{
+    if (slot < icap) index[at] = fbi;
+    else atomicAdd(index_ovf, 1u);
+}
+
 /* ---- stage (a): naive single-level atomic append ---------------------- */
 
 /* One atomicAdd per record into a 2^log_nbuckets-way split. This is the
- * baseline the design doc says to beat. */
-template <int RECBYTES, bool SLABBED = false, typename SLICE_T = uint16_t>
-__global__ void k_fill_atomic(const plat_t *__restrict plat,
-                              const SLICE_T *__restrict slice,
-                              uint32_t n, uint32_t xmax, int logI,
-                              int log_region,
-                              uint32_t *__restrict cursor,
-                              uint8_t *__restrict out, uint32_t cap,
-                              uint32_t *__restrict overflow,
-                              const uint64_t *__restrict walk_cur,
-                              uint64_t *__restrict walk_next,
-                              int sieve_skip, uint32_t j_base,
-                              const uint32_t *__restrict gate = nullptr,
-                              int gate_shift = 0,
-                              int sl_shift = 16)
+ * baseline the design doc says to beat. One thread's share, the entries kk0,
+ * kk0 + stride, ...: k_fill_atomic and k_fill_merged differ only in those. */
+template <int RECBYTES, bool SLABBED, bool INDEX>
+__device__ __forceinline__ void fill_walk_thread(uint64_t kk0, uint64_t stride,
+                                                 const plat_t *__restrict plat,
+                                                 const uint8_t *__restrict logp,
+                                                 uint32_t n, uint32_t xmax, int logI,
+                                                 int log_region,
+                                                 uint32_t *__restrict cursor,
+                                                 uint8_t *__restrict out, bklay_t lay,
+                                                 uint32_t *__restrict overflow,
+                                                 const uint64_t *__restrict walk_cur,
+                                                 uint64_t *__restrict walk_next,
+                                                 int sieve_skip, uint32_t j_base,
+                                                 const uint32_t *__restrict gate,
+                                                 int gate_shift,
+                                                 uint32_t *__restrict index,
+                                                 uint32_t icap, uint32_t ibase,
+                                                 uint32_t *__restrict index_ovf,
+                                                 int skip57)
 {
     const uint32_t Imask = (1u << logI) - 1;
     const uint32_t offmask = (1u << log_region) - 1;
-    const uint64_t stride = bench_grid_stride_x();
     /* --sieve-skip: 3 | i  <=>  (x & Imask) == I/2 (mod 3), since i = (x & Imask) - I/2. */
     const uint32_t ih3 = (1u << (logI - 1)) % 3u;
+    const uint32_t ih5 = (1u << (logI - 1)) % 5u, ih7 = (1u << (logI - 1)) % 7u;
 
-    for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
+    for (uint64_t kk = kk0; kk < n; kk += stride) {
         const uint32_t k = (uint32_t)kk;
         plat_t P = plat[k];
         if (P.inc_warp == PL_INVALID) {
             if constexpr (SLABBED) walk_next[k] = walk_cur[k];
             continue;
         }
-        /* one read per prime, not per record: the slice hint is what the apply
-         * kernel turns back into log p (and what resieve would use to recover
-         * the prime itself), exactly as CADO's shorthint does */
-        const uint32_t sl = slice[k];
+        /* one read per prime, not per record: the prime's log, which the
+         * record carries in its high bits for k_apply to add as is (finding
+         * 130; it used to be a slice ID k_apply looked up in shared memory).
+         * It does not identify the prime, as CADO's shorthint does; the
+         * side-0 resieve keeps its own index for that. */
+        const uint32_t sl = logp[k];
         /* MEASURED 2026-08-24: the walk runs in 64 bits in BOTH specialisations,
          * and the legacy 32-bit form is the slow one. pl_next routes every
          * increment through pl_add32_sat -- `if (hi || x > UINT32_MAX - lo)` --
@@ -247,26 +288,53 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
                 if (pos_both_even(xl, j)) continue;
                 if (sieve_skip > 1 && (j % 3u) == 0u && ((xl & Imask) % 3u) == ih3)
                     continue;
+                if (skip57 && pos_gcd_57(j, xl & Imask, ih5, ih7))
+                    continue;
             }
-            /* The bucket resieve reads records only at two-sided survivors,
-             * whose gate group always has a side-1 survivor, so it loses
-             * nothing to the gate either. */
             if (fill_gate_drops(gate, gate_shift, xl)) continue;
             const uint32_t b = xl >> log_region;
+            uint32_t capb;
+            const uint32_t base = bklay_base(lay, b, &capb);
             const uint32_t slot = atomicAdd(&cursor[b], 1u);
-            if (slot >= cap) { atomicAdd(overflow, 1u); continue; }
-            const size_t at = ((size_t)b * cap + slot) * RECBYTES;
+            if (slot >= capb) { atomicAdd(overflow, 1u); continue; }
+            const size_t at = (size_t)(base + slot) * RECBYTES;
             if (RECBYTES == 2) {
                 *(uint16_t *)(out + at) = (uint16_t)(xl & offmask);
             } else if (RECBYTES == 4) {
-                *(uint32_t *)(out + at) = (xl & offmask) | (sl << sl_shift);
+                *(uint32_t *)(out + at) = (xl & offmask) | (sl << 16);
             } else {
                 *(uint64_t *)(out + at) = (uint64_t)(xl & offmask) | ((uint64_t)sl << 32);
             }
+            if constexpr (INDEX) fill_store_index(index, icap, index_ovf, base + slot, slot, ibase + k);
         }
         /* x is already the exact first hit at/after the slab end. */
         if constexpr (SLABBED) walk_next[k] = x - xmax;
     }
+}
+
+template <int RECBYTES, bool SLABBED = false, bool INDEX = false>
+__global__ void k_fill_atomic(const plat_t *__restrict plat,
+                              const uint8_t *__restrict logp,
+                              uint32_t n, uint32_t xmax, int logI,
+                              int log_region,
+                              uint32_t *__restrict cursor,
+                              uint8_t *__restrict out, bklay_t lay,
+                              uint32_t *__restrict overflow,
+                              const uint64_t *__restrict walk_cur,
+                              uint64_t *__restrict walk_next,
+                              int sieve_skip, uint32_t j_base,
+                              const uint32_t *__restrict gate = nullptr,
+                              int gate_shift = 0,
+                              uint32_t *__restrict index = nullptr,
+                              uint32_t icap = 0, uint32_t ibase = 0,
+                              uint32_t *__restrict index_ovf = nullptr,
+                              int skip57 = 0)
+{
+    fill_walk_thread<RECBYTES, SLABBED, INDEX>(bench_grid_thread_x(), bench_grid_stride_x(),
+                                               plat, logp, n, xmax, logI, log_region,
+                                               cursor, out, lay, overflow, walk_cur, walk_next,
+                                               sieve_skip, j_base, gate, gate_shift,
+                                               index, icap, ibase, index_ovf, skip57);
 }
 
 /* ---- --fill-rows: the smallest bucketed moduli, row by row ------------ *
@@ -289,26 +357,32 @@ __global__ void k_fill_atomic(const plat_t *__restrict plat,
  * rts[k] is k_transform's rt_out: the root, or ROWRT_NONE where k_fill_atomic
  * would skip the entry (PL_INVALID). The row tier needs no walk state; when
  * k_resieve_scatter still walks it (--no-resieve-rows), k_rows_walk_next
- * supplies the cursor. j_base counts only under SLABBED, as in pos_row. */
-template <bool SLABBED, typename SLICE_T = uint16_t>
-__global__ void k_fill_rows(const uint32_t *__restrict primes,
-                            const uint32_t *__restrict rts,
-                            const SLICE_T *__restrict slice,
-                            uint32_t n, uint32_t nbands, uint32_t rows,
-                            int logI, int log_region,
-                            uint32_t *__restrict cursor,
-                            uint8_t *__restrict out, uint32_t cap,
-                            uint32_t *__restrict overflow,
-                            int sieve_skip, uint32_t j_base,
-                            const uint32_t *__restrict gate, int gate_shift,
-                            int sl_shift = 16)
+ * supplies the cursor. j_base counts only under SLABBED, as in pos_row. One
+ * warp's share, the warp'th (moduli, band); k_fill_rows and k_fill_merged
+ * differ only in how a warp finds that number. */
+template <bool SLABBED, bool INDEX>
+__device__ __forceinline__ void fill_rows_warp(uint64_t warp,
+                                               const uint32_t *__restrict primes,
+                                               const uint32_t *__restrict rts,
+                                               const uint8_t *__restrict logp,
+                                               uint32_t n, uint32_t nbands, uint32_t rows,
+                                               int logI, int log_region,
+                                               uint32_t *__restrict cursor,
+                                               uint8_t *__restrict out, bklay_t lay,
+                                               uint32_t *__restrict overflow,
+                                               int sieve_skip, uint32_t j_base,
+                                               const uint32_t *__restrict gate, int gate_shift,
+                                               uint32_t *__restrict index,
+                                               uint32_t icap,
+                                               uint32_t *__restrict index_ovf,
+                                               int skip57)
 {
     const uint32_t I = 1u << logI;
     const uint32_t offmask = (1u << log_region) - 1;
     const uint32_t jb = SLABBED ? j_base : 0u;
     const uint32_t ih3 = (I >> 1) % 3u;
+    const uint32_t ih5 = (I >> 1) % 5u, ih7 = (I >> 1) % 7u;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint64_t warp = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     /* whole warps only (blockDim % 32 == 0), so this exit is warp-uniform and
      * the full-mask ballot below stays legal */
     if (warp >= (uint64_t)((n + 31u) >> 5) * nbands) return;
@@ -319,7 +393,7 @@ __global__ void k_fill_rows(const uint32_t *__restrict primes,
 
     uint32_t q = 1, rt = 0, sl = 0;
     const bool active = k < n && rts[k] != ROWRT_NONE;
-    if (active) { q = primes[k]; rt = rts[k]; sl = slice[k]; }
+    if (active) { q = primes[k]; rt = rts[k]; sl = logp[k]; }
     uint32_t off = active
         ? (uint32_t)(((uint64_t)rt * (jb + r0) + (I >> 1)) % q) : I;
 
@@ -332,6 +406,7 @@ __global__ void k_fill_rows(const uint32_t *__restrict primes,
              * x & Imask == off: the same tests as k_fill_atomic */
             if (((off | j) & 1u) == 0u) hit = false;
             else if (sieve_skip > 1 && j % 3u == 0u && off % 3u == ih3) hit = false;
+            else if (skip57 && pos_gcd_57(j, off, ih5, ih7)) hit = false;
         }
         const uint32_t xl = (r << logI) + off;
         if (hit && fill_gate_drops(gate, gate_shift, xl)) hit = false;
@@ -353,11 +428,84 @@ __global__ void k_fill_rows(const uint32_t *__restrict primes,
             slot = __shfl_sync(peers, slot, leader) +
                    __popc(peers & ((1u << lane) - 1u));
 #endif
-            if (slot >= cap) atomicAdd(overflow, 1u);
-            else *(uint32_t *)(out + ((size_t)b * cap + slot) * 4) =
-                     (xl & offmask) | (sl << sl_shift);
+            uint32_t capb;
+            const uint32_t base = bklay_base(lay, b, &capb);
+            if (slot >= capb) atomicAdd(overflow, 1u);
+            else {
+                *(uint32_t *)(out + (size_t)(base + slot) * 4) =
+                    (xl & offmask) | (sl << 16);
+                /* the row tier is the factor base's first n entries */
+                if constexpr (INDEX) fill_store_index(index, icap, index_ovf, base + slot, slot, k);
+            }
         }
         if (active) { off += rt; if (off >= q) off -= q; }
+    }
+}
+
+template <bool SLABBED, bool INDEX = false>
+__global__ void k_fill_rows(const uint32_t *__restrict primes,
+                            const uint32_t *__restrict rts,
+                            const uint8_t *__restrict logp,
+                            uint32_t n, uint32_t nbands, uint32_t rows,
+                            int logI, int log_region,
+                            uint32_t *__restrict cursor,
+                            uint8_t *__restrict out, bklay_t lay,
+                            uint32_t *__restrict overflow,
+                            int sieve_skip, uint32_t j_base,
+                            const uint32_t *__restrict gate, int gate_shift,
+                            uint32_t *__restrict index = nullptr,
+                            uint32_t icap = 0,
+                            uint32_t *__restrict index_ovf = nullptr,
+                            int skip57 = 0)
+{
+    fill_rows_warp<SLABBED, INDEX>(((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5,
+                                   primes, rts, logp, n, nbands, rows, logI, log_region,
+                                   cursor, out, lay, overflow, sieve_skip, j_base,
+                                   gate, gate_shift, index, icap, index_ovf, skip57);
+}
+
+/* --fill-merge (finding 150): the row tier and the walk as one launch, for a
+ * one-slab plan. The walk is bound by L2 requests and hardly uses the SMs; the
+ * row tier is bound by issue. As two launches they run in turn, since a launch
+ * waits behind the blocks another has yet to dispatch (finding 134), and as one
+ * they share the card. Each block is row work or walk, evenly interleaved so
+ * that neither tier waits for the other's blocks to dispatch: rblocks of row work
+ * among rblocks + nwalkblk, and block i has rb of them before it. The division
+ * is plain on purpose. It is exact by construction, reaching rblocks at the last
+ * block, where a fixed-point ratio has to be rounded the right way: rounded down,
+ * the last row block never ran (finding 148). Blocks hold whole warps, so a
+ * row warp's ballot stays legal. nrow entries go to the row tier and nwalk to the
+ * walk. */
+template <bool INDEX>
+__global__ void k_fill_merged(const uint32_t *__restrict primes,
+                              const uint32_t *__restrict rts,
+                              const uint8_t *__restrict logp,
+                              const plat_t *__restrict plat,
+                              uint32_t nrow, uint32_t nwalk, uint32_t nbands, uint32_t rows,
+                              uint32_t xmax, int logI, int log_region,
+                              uint32_t *__restrict cursor,
+                              uint8_t *__restrict out, bklay_t lay,
+                              uint32_t *__restrict overflow,
+                              int sieve_skip,
+                              const uint32_t *__restrict gate, int gate_shift,
+                              uint32_t *__restrict index, uint32_t icap,
+                              uint32_t *__restrict index_ovf,
+                              uint32_t rblocks, uint32_t nwalkblk, int skip57)
+{
+    const uint64_t i = blockIdx.x, nblk = (uint64_t)rblocks + nwalkblk;
+    const uint64_t rb = i * rblocks / nblk, ra = (i + 1) * rblocks / nblk;
+    if (ra != rb) {
+        fill_rows_warp<false, INDEX>(rb * (blockDim.x >> 5) + (threadIdx.x >> 5),
+                                     primes, rts, logp, nrow, nbands, rows, logI, log_region,
+                                     cursor, out, lay, overflow, sieve_skip, 0u,
+                                     gate, gate_shift, index, icap, index_ovf, skip57);
+    } else {
+        fill_walk_thread<4, false, INDEX>((i - rb) * blockDim.x + threadIdx.x,
+                                          bench_grid_product_u64(nwalkblk, blockDim.x),
+                                          plat + nrow, logp + nrow, nwalk, xmax, logI, log_region,
+                                          cursor, out, lay, overflow, nullptr, nullptr,
+                                          sieve_skip, 0u, gate, gate_shift,
+                                          index, icap, nrow, index_ovf, skip57);
     }
 }
 
@@ -431,16 +579,22 @@ __global__ void k_gate_fold(const uint32_t *__restrict bits,
  * Three tiers, sized so each entry's hit count matches the number of threads
  * assigned to it. The cut is on the entry's effective MODULUS m = q/g, not on
  * the prime: row-divisor and projective entries have a large q and a small m.
- * (Entry counts below are from an early job; c183's algebraic side has 95
- * block-tier entries.)
- *   m <   64  (52 entries, 84% of updates): the whole block
- *   m < 1024  (165 entries):                one warp per entry
- *   m >= 1024 (1752 entries, <=16 hits):    one thread per entry
+ *   m <  36:  the whole block
+ *   m < 256:  one warp per entry
+ *   m >= 256: one thread per entry
  * The two lower tiers share each entry's setup across a warp by shuffle
- * (RESULTS findings 101-102); see sieve_small.
+ * (RESULTS findings 101-102); see sieve_small. The cuts were 64 and 1024
+ * until --tiny-fold and --tiny-table took the powers of two up to 32, and 3,
+ * 5, 7 and 9, out of the walk; re-swept then, 36 and 256 are 1.1-5.3% faster
+ * on six jobs (finding 145). 36 is as low as the block cut goes: the folded
+ * moduli must stay below it (SS_FOLD_MAX), and no modulus, a prime power,
+ * lies in 33-35. So by default the block tier walks only the moduli 11-31,
+ * plus 3, 5, 7 and 9 on a side whose tables do not pay (ss_tab_count: a
+ * rational side, or x^7 + 2); --no-tiny-fold and --no-tiny-table put the
+ * rest back.
+ * Those are the defaults, measured on a 5070 only; --ss-block-cut and
+ * --ss-warp-cut set others (bench.h: SS_BLOCK_CUT_DEFAULT and the limits).
  */
-#define SS_BLOCK_CUT   64u
-#define SS_WARP_CUT  1024u
 
 template <int CELLBITS, int ATOMIC>
 __device__ __forceinline__ void ss_add(uint32_t *S, uint32_t c, uint32_t lp)
@@ -563,17 +717,233 @@ __device__ __forceinline__ uint32_t ss_setup(uint32_t e,
 
 /* The tier split, for BOTH callers (the pipeline and run_bench). hsp must be
  * sorted by modulus; the counts are the leading runs below each cut, which is
- * what sieve_small's packing relies on: every e < nblk has m < SS_BLOCK_CUT
- * and every e < nwrp has m < SS_WARP_CUT. One copy, so the two callers cannot
- * drift apart and hand the block tier a modulus its 8-bit fields cannot hold. */
+ * what sieve_small's packing relies on: every e < nblk has m < the block cut
+ * <= SS_BLOCK_CUT_MAX and every e < nwrp has m < the warp cut <=
+ * SS_WARP_CUT_MAX (bench_main checks the flags against those limits). One
+ * copy, so the two callers cannot drift apart and hand the block tier a
+ * modulus its 8-bit fields cannot hold. */
 static inline void ss_tiers(const uint32_t *hsp, uint32_t n,
+                            const bench_cfg_t *cfg,
                             uint32_t *nblk, uint32_t *nwrp)
 {
+    const uint32_t bcut = ss_block_cut(cfg), wcut = ss_warp_cut(cfg);
     uint32_t b = 0, w = 0;
-    while (b < n && hsp[b] < SS_BLOCK_CUT) b++;
+    while (b < n && hsp[b] < bcut) b++;
     w = b;
-    while (w < n && hsp[w] < SS_WARP_CUT) w++;
+    while (w < n && hsp[w] < wcut) w++;
     *nblk = b; *nwrp = w;
+}
+static_assert(SS_BLOCK_CUT_MIN <= SS_BLOCK_CUT_DEFAULT && SS_BLOCK_CUT_DEFAULT <= SS_BLOCK_CUT_MAX
+              && SS_BLOCK_CUT_DEFAULT < SS_WARP_CUT_DEFAULT && SS_WARP_CUT_DEFAULT <= SS_WARP_CUT_MAX,
+              "the default cuts must pass bench_main's checks on the flags: a 0 in cfg"
+              " resolves to them unchecked, and ss_tiers trusts what it gets");
+
+/* --tiny-fold (STATUS 8b stage A, finding 129): the moduli whose hits are one constant
+ * word per thread. In k_apply's init loop thread tid writes the cells
+ * CPW*tid + c + k*CPW*nth, so an entry whose step in a row divides CPW*nth
+ * meets the same cells of every word that thread writes. A power of two up to
+ * 32 has step m in every row (an even modulus keeps its step under
+ * --sieve-skip), and m == 1 has step 1, or 2 in a skipped even row; nth is a
+ * multiple of 32 and CPW >= 2, so 64 divides CPW*nth and every such step does. */
+#define SS_FOLD_MAX 32u
+static_assert(SS_FOLD_MAX < SS_BLOCK_CUT_MIN,
+              "every folded modulus must sit in the block tier's leading run, or"
+              " the warp tier walks entries k_apply already added (nfold > nblk)");
+static inline int ss_folds(uint32_t m)
+{
+    return m <= SS_FOLD_MAX && !(m & (m - 1u));
+}
+
+/* --tiny-table (STATUS 8b stage B, finding 131): moduli 3, 5, 9 and 7, whose
+ * hits k_apply's init adds from two periodic tables of 32-bit words it builds
+ * per region beside the cells: table A (45 words) for m in {3, 5, 9}, table B
+ * (7 words) for m == 7. Every step such an entry can have in a row -- m, or
+ * 2m in a --sieve-skip even row: 3, 5, 9, 6, 10, 18 and 7, 14 -- divides
+ * CPW*45 or CPW*7, so init's word w meets the cells of table words w % 45 and
+ * w % 7. 208 B of the 256 B the cells leave at --region 14, so 48 B remain
+ * (k_apply's comment); 9 is in because it fits, 25, 27 and 49 would not. */
+#define SS_TAB_A_WORDS 45u
+#define SS_TAB_B_WORDS 7u
+#define SS_TAB_WORDS   (SS_TAB_A_WORDS + SS_TAB_B_WORDS)
+
+/* Which table a modulus goes to: 0 = A, 1 = B, -1 = not tabled. The one
+ * definition both the host's ss_tabled and the device's build read. */
+__host__ __device__ constexpr int ss_tab_of(uint32_t m)
+{
+    return (m == 3u || m == 5u || m == 9u) ? 0 : (m == 7u) ? 1 : -1;
+}
+/* Every tabled m must sit in the block tier's leading run, and its table's
+ * period must cover every step it can take -- m, or 2m in a --sieve-skip even
+ * row. CPW >= 2, so 2 * words cells is the smallest period; larger CPW are
+ * multiples. Checked over every m below 2 * SS_BLOCK_CUT_MAX, far past any
+ * modulus a table could hold, so adding one to ss_tab_of that its table
+ * cannot hold (25, 27, 49: finding 131's review) fails to compile. The bound
+ * stays small on purpose: build_windows.bat compiles this file with cl.exe
+ * as nvcc's host compiler, and MSVC stops constexpr evaluation at 100,000
+ * steps by default, which a loop to SS_WARP_CUT_MAX would pass. */
+__host__ __device__ constexpr bool ss_tab_set_ok()
+{
+    for (uint32_t m = 1; m < 2u * SS_BLOCK_CUT_MAX; m++) {
+        const int t = ss_tab_of(m);
+        if (t < 0) continue;
+        if (m >= SS_BLOCK_CUT_MIN) return false;
+        if ((2u * (t ? SS_TAB_B_WORDS : SS_TAB_A_WORDS)) % (2u * m) != 0u) return false;
+    }
+    return true;
+}
+static_assert(ss_tab_set_ok(), "a tabled modulus is outside the block tier, or its"
+              " step (m or 2m) does not divide its table's period");
+static inline int ss_tabled(uint32_t m)
+{
+    return ss_tab_of(m) >= 0;
+}
+
+/* k_apply's dynamic shared memory: the cells, plus --tiny-table's two tables
+ * whenever the caller may hand it ntab > 0. One definition for both callers
+ * (run_bench and pipe_side_init), so they cannot size it differently. */
+static inline size_t k_apply_smem(int log_region, int cellbits, int tables)
+{
+    return ((size_t)1 << log_region) * (size_t)cellbits / 8u +
+           (tables ? (size_t)SS_TAB_WORDS * 4u : 0u);
+}
+
+/* The small-sieve table's order, for BOTH callers' stable sort: by modulus,
+ * with --tiny-fold's entries (ss_folds) first and --tiny-table's (ss_tabled)
+ * next, so k_apply can skip both as leading runs [0, nfold) and
+ * [nfold, nfold + ntab). The rest stay sorted, so ss_tiers' leading runs and
+ * ss_two_step_from see what they saw before (every folded or tabled m is
+ * below SS_BLOCK_CUT_MIN), and the reciprocals are built afterwards by index as
+ * always. Without either it is the plain modulus order. One definition, so
+ * the two callers cannot drift. */
+static inline int ss_group(uint32_t m, int fold, int tab)
+{
+    return (fold && ss_folds(m)) ? 0 : (tab && ss_tabled(m)) ? 1 : 2;
+}
+static inline bool ss_order_before(uint32_t ma, uint32_t mb, int fold, int tab)
+{
+    const int ga = ss_group(ma, fold, tab), gb = ss_group(mb, fold, tab);
+    return ga != gb ? ga < gb : ma < mb;
+}
+
+/* nfold and ntab: the lengths of those leading runs (0 when off). */
+static inline uint32_t ss_fold_count(const uint32_t *hsp, uint32_t n, int fold)
+{
+    uint32_t f = 0;
+    if (fold) while (f < n && ss_folds(hsp[f])) f++;
+    return f;
+}
+/* ntab is 0 unless the tabled entries are worth their cost: init reads two
+ * table words per word whatever they hold, so the tables pay only where the
+ * walk they replace is heavier. Expected hits per position must reach
+ * SS_TAB_MIN_HITS: sum of 1/(m g), times 3/4 under --sieve-skip, which halves
+ * an odd modulus's hits in even rows (every tabled m is odd, and so is its g,
+ * a power of 3, 5 or 7). One root each of 3, 5, 7 and 9 is 0.79 before that
+ * factor -- a rational side, or 2,1147+'s x^7 + 2, where tabling every side
+ * cost apply 2.9% -- so in practice the tables go to algebraic sides with
+ * several roots (c183's side 1: 16 entries, about 1.9 hits per position).
+ * Below it the entries stay where the sort put them and the block tier walks
+ * them like the rest. The tolerance keeps a sum that is exactly the bar from
+ * rounding below it. */
+#define SS_TAB_MIN_HITS 1.0
+static inline uint32_t ss_tab_count(const uint32_t *hsp, const uint32_t *hsg,
+                                    uint32_t n, uint32_t nfold, int tab,
+                                    int sieve_skip)
+{
+    uint32_t t = nfold;
+    double hits = 0;
+    if (tab) while (t < n && ss_tabled(hsp[t])) { hits += 1.0 / ((double)hsp[t] * hsg[t]); t++; }
+    if (sieve_skip) hits *= 0.75;
+    return hits >= SS_TAB_MIN_HITS - 1e-9 ? t - nfold : 0u;
+}
+
+/* The folded entries' hits for this thread, as the word its init writes are
+ * offset by. Per-row setup is ss_setup, as in every tier, so the position set
+ * cannot differ from the walk's: hits are the cells c == c0 (mod mm) of the
+ * region, c0 < mm, and the thread owns cell CPW*tid + c of every word it
+ * writes. Lane k sets up entry base+k and the warp reads them by shuffle, as
+ * the block tier does; callers launch whole warps. Sums are integer adds, so
+ * adding them at init rather than by atomics is output-identical. */
+template <int CELLBITS>
+__device__ __forceinline__ uint32_t ss_fold_word(const uint32_t *__restrict sp,
+                                                 const uint32_t *__restrict srt,
+                                                 const uint32_t *__restrict sg,
+                                                 const uint16_t *__restrict slp,
+                                                 const uint32_t *__restrict smag,
+                                                 uint32_t nfold, uint32_t j,
+                                                 int32_t ilo, int logI,
+                                                 int evenrow, uint32_t tid)
+{
+    const uint32_t CPW = 32 / CELLBITS;
+    const uint32_t kshift = SS_KSHIFT(logI);
+    const uint32_t lane = tid & 31u;
+    uint32_t fw = 0;
+    for (uint32_t base = 0; base < nfold; base += 32u) {
+        const uint32_t e = base + lane;
+        uint32_t pk = 0;
+        if (e < nfold) {
+            uint32_t mm;
+            const uint32_t c0 = ss_setup(e, sp, srt, sg, smag, j, ilo, kshift,
+                                         evenrow, &mm);
+            if (mm) pk = c0 | (mm << 8) | ((uint32_t)slp[e] << 16);
+        }
+        const uint32_t ne = (nfold - base < 32u) ? nfold - base : 32u;
+        for (uint32_t k = 0; k < ne; k++) {
+            const uint32_t q  = __shfl_sync(0xFFFFFFFFu, pk, k);
+            const uint32_t mm = (q >> 8) & 0xFFu;
+            if (!mm) continue;
+            const uint32_t d = CPW * tid - (q & 0xFFu);
+            #pragma unroll
+            for (uint32_t c = 0; c < CPW; c++)
+                if (!((d + c) & (mm - 1u))) fw += (q >> 16) << (c * CELLBITS);
+        }
+    }
+    return fw;
+}
+
+/* --tiny-table: build tables A and B (SS_TAB_WORDS words at T) for this
+ * region. Entries [e0, e0 + ntab) are the tabled ones; table A (words
+ * [0, 45)) holds the hits of m in {3, 5, 9} on its CPW*45 cells, table B
+ * (words [45, 52)) those of m == 7 on its CPW*7. Per-row setup is ss_setup, so
+ * the position set is the walk's: a cell X is hit iff X == c0 (mod mm), c0 < mm,
+ * and init's word w reads A[w % 45], B[w % 7] (see SS_TAB_A_WORDS).
+ *
+ * Every warp takes an equal share, so all of them reach the barrier after it
+ * together: clear, barrier, then warp w takes entries e0 + w, e0 + w + nwarps,
+ * ... -- each lane runs the same setup, lane k adds hit k with a shared
+ * atomic (<= 30 hits per entry for CPW 2). The first version had warps 0-1
+ * build every word while the rest waited: 6% fewer instructions on I16's
+ * side 1 but 4 points of issue slots lost to the barrier (finding 131). The
+ * caller's barrier publishes the tables before init reads them. */
+template <int CELLBITS>
+__device__ __forceinline__ void ss_table_build(uint32_t *T,
+                                               const uint32_t *__restrict sp,
+                                               const uint32_t *__restrict srt,
+                                               const uint32_t *__restrict sg,
+                                               const uint16_t *__restrict slp,
+                                               const uint32_t *__restrict smag,
+                                               uint32_t e0, uint32_t ntab,
+                                               uint32_t j, int32_t ilo, int logI,
+                                               int evenrow, uint32_t tid,
+                                               uint32_t nth)
+{
+    const uint32_t CPW = 32 / CELLBITS;
+    const uint32_t kshift = SS_KSHIFT(logI);
+    const uint32_t lane = tid & 31u, warp = tid >> 5, nwarps = nth >> 5;
+    for (uint32_t t = tid; t < SS_TAB_WORDS; t += nth) T[t] = 0u;
+    __syncthreads();
+    for (uint32_t i = warp; i < ntab; i += nwarps) {
+        const uint32_t e = e0 + i;
+        uint32_t mm;
+        const uint32_t c0 = ss_setup(e, sp, srt, sg, smag, j, ilo, kshift,
+                                     evenrow, &mm);
+        if (!mm) continue;
+        const bool inB = ss_tab_of(sp[e]) == 1;
+        const uint32_t ncell = CPW * (inB ? SS_TAB_B_WORDS : SS_TAB_A_WORDS);
+        const uint32_t lp = slp[e];
+        uint32_t *Tb = T + (inB ? SS_TAB_A_WORDS : 0u);
+        for (uint32_t cell = c0 + lane * mm; cell < ncell; cell += 32u * mm)
+            ss_add<CELLBITS, 1>(Tb, cell, lp);
+    }
 }
 
 template <int CELLBITS, int ATOMIC, bool SLABBED = false, bool SSTAIL = true>
@@ -584,7 +954,7 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
                             const uint16_t *__restrict slp,
                             const uint32_t *__restrict smag,
                             uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
-                            uint32_t nsplit,
+                            uint32_t nsplit, uint32_t nlead,
                             uint32_t tid, uint32_t nth, uint32_t j_base,
                             int skipeven)
 {
@@ -620,7 +990,7 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
      * sets. */
     #define SS_SETUP(e, MM) ss_setup((e), sp, srt, sg, smag, j, ilo, kshift, evenrow, &(MM))
 
-    /* WHOLE-BLOCK TIER (m < SS_BLOCK_CUT), setup shared by shuffle. An entry's
+    /* WHOLE-BLOCK TIER (m < the block cut), setup shared by shuffle. An entry's
      * setup is the same for every thread in the block, and the per-warp form
      * computed it in all nth/32 warps for every entry: ncu on the c183
      * algebraic side (95 entries) put that replicated setup at ~19% of
@@ -628,18 +998,23 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
      * each warp now sets up entry base+k and the warp walks those 32 entries
      * with ONE __shfl_sync each: ceil(nblk/32) setups per warp, not nblk.
      *
-     * One register carries it all: m < SS_BLOCK_CUT <= 128 bounds c0 (< 2m
-     * after the even-row shift) and the step mm (<= 2m) to 8 bits each, and the
-     * log is 16. mm == 0 means "no hits in this row". The host guarantees
-     * m < SS_BLOCK_CUT for every e < nblk (ss_tiers); the static_assert keeps
-     * the constant inside the packing. Cell sums are integer adds, so the
+     * One register carries it all: m < the block cut <= SS_BLOCK_CUT_MAX <=
+     * 128 bounds c0 (< 2m after the even-row shift) and the step mm (<= 2m)
+     * to 8 bits each, and the log is 16. mm == 0 means "no hits in this row".
+     * The host guarantees m < the block cut for every e < nblk (ss_tiers);
+     * the static_assert keeps the limit inside the packing. Cell sums are integer adds, so the
      * reordering is output-identical.
      *
      * Leftover hits always land on the lowest tids, so warp 0 runs the most
      * iterations of each entry. Rotating the start thread per entry evens that
-     * out and was measured SLOWER (apply +3.6%, finding 102): leave it. */
-    static_assert(SS_BLOCK_CUT <= 128u, "block-tier fields are packed in 8 bits");
-    for (uint32_t base = 0; base < nblk; base += 32u) {
+     * out and was measured SLOWER (apply +3.6%, finding 102): leave it.
+     *
+     * Entries [0, nlead) are not walked: k_apply added them at init
+     * (--tiny-fold's ss_fold_word, then --tiny-table's tables). nlead <= nblk:
+     * all are leading runs of the same table, and SS_FOLD_MAX and 9 below
+     * SS_BLOCK_CUT_MIN are static_asserts. */
+    static_assert(SS_BLOCK_CUT_MAX <= 128u, "block-tier fields are packed in 8 bits");
+    for (uint32_t base = nlead; base < nblk; base += 32u) {
         const uint32_t e = base + lane;
         uint32_t pk = 0;
         if (e < nblk) {
@@ -658,13 +1033,13 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
         }
     }
 
-    /* WARP TIER (SS_BLOCK_CUT <= m < SS_WARP_CUT), setup shared by shuffle
+    /* WARP TIER (the block cut <= m < the warp cut), setup shared by shuffle
      * too. Warp w still owns entries nblk + w + i*nwarps, but instead of
      * running each entry's setup as a whole-warp sequence for its 0.5-8 hits
      * per lane, lane k sets up the warp's k-th next entry and the warp walks
      * them: apply −7.0% on c183 (finding 102). c0 and mm are < 2m < 2^16. */
     {
-        static_assert(SS_WARP_CUT <= 32768u, "warp-tier c0/mm are packed in 16 bits");
+        static_assert(SS_WARP_CUT_MAX <= 32768u, "warp-tier c0/mm are packed in 16 bits");
         for (uint32_t base = 0; ; base += 32u) {
             const uint32_t e0 = nblk + warp + base * nwarps;
             if (e0 >= nwrp) break;
@@ -688,7 +1063,7 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
         }
     }
 
-    /* THREAD TIER (m >= SS_WARP_CUT): one thread per entry, so the setup is
+    /* THREAD TIER (m >= the warp cut): one thread per entry, so the setup is
      * already lane-parallel. The log is loaded with the setup's four words,
      * not after c0 is known: three dependent L2 round trips per entry became
      * one. At I16 this tier has ~6,500 entries per side, each paid in every
@@ -713,7 +1088,7 @@ __device__ void sieve_small(uint32_t *S, uint32_t region, int logI, int log_regi
      * at I16 for the same instructions. And testing e < nsplit in the I15
      * loop, where it is always true, cost apply +0.8% at c183 (finding 111).
      * An edit here should recount YIELD/BSSY per k_apply instance
-     * (oracle/ss-two-step-20261014/sass-structure.txt).
+     * (oracle/ss-two-step-20261014/sass-structure.txt, in commit cadcf3c).
      *
      * The one-step instance TRAPS on a table with a tail. Its entries past
      * nsplit carry magics proved only for the two-step form, and the
@@ -775,13 +1150,83 @@ __device__ __forceinline__ void apply_cell_side_effects(
     }
 }
 
+/* j is x's global row. The packed scan computes it once per 64 positions,
+ * which is why the row is a parameter rather than derived here. */
+__device__ __forceinline__ int apply_keep_row(uint32_t x, uint32_t j, uint32_t v,
+                                              uint32_t THRESH, int not_both_even)
+{
+    return (v >= THRESH) && !(not_both_even && pos_both_even(x, j));
+}
+
 template <bool SLABBED>
 __device__ __forceinline__ int apply_keep(uint32_t x, uint32_t v,
                                           uint32_t THRESH, int logI,
                                           uint32_t j_base, int not_both_even)
 {
-    return (v >= THRESH)
-        && !(not_both_even && pos_both_even(x, pos_row<SLABBED>(x, logI, j_base)));
+    return apply_keep_row(x, pos_row<SLABBED>(x, logI, j_base), v, THRESH,
+                          not_both_even);
+}
+
+/* Whether k_apply's threshold scan takes its store path, which writes EVERY
+ * survbits word of the regions it covers with a plain store, so a caller
+ * whose launch covers the whole bitmap need not clear it first. One
+ * definition, read by the kernel to pick its path and by the pipeline to
+ * skip the clear, so the two cannot disagree. 16-bit cells take 64 positions
+ * per warp step (two survbits words), 8-bit cells 32. The logI test is the
+ * packed scan's: it computes one row per 64 positions, which is exact only
+ * when 64 aligned positions never straddle a row. */
+template <int CELLBITS>
+__host__ __device__ __forceinline__ bool apply_scan_stores(int logI, int log_region,
+                                                           uint32_t nth)
+{
+    const int min_region = (CELLBITS == 16) ? 6 : 5;
+    return log_region >= min_region && (CELLBITS != 16 || logI >= 6)
+        && nth >= 32u && (nth & 31u) == 0u;
+}
+
+/* Exact single-position log norm for NORM_INTERP's knots and rare Pass-2
+ * fallback (row 57, finding 167). Same fp32 Horner + NORM_CANCEL_TOL fp64
+ * cancellation guard + log2f as NORM_HORNER; also returns the sign bit (bit 0)
+ * and cancellation flag (bit 1) for the span guard. */
+template <int DEG>
+__device__ __forceinline__ void apply_eval_norm(const norm_t &N, int32_t ii, uint32_t jj,
+                                                float *lg_out, uint32_t *flags_out)
+{
+    const int deg = DEG > 0 ? DEG : N.deg;
+    const float fi = (float)ii;
+    const float fj = (float)jj;
+    const float u = fmaf(N.ua, fi, N.ub * fj);
+    const float v = fmaf(N.va, fi, N.vb * fj);
+    float acc = N.d[deg], vp = 1.0f;
+    float aabs = fabsf(N.d[deg]), vpa = 1.0f;
+    const float au = fabsf(u), av = fabsf(v);
+    #pragma unroll
+    for (int k = BENCH_MAX_DEGREE - 1; k >= 0; k--)
+        if (k < deg) {
+            vp  *= v;  acc  = fmaf(acc,  u,  N.d[k] * vp);
+            vpa *= av; aabs = fmaf(aabs, au, fabsf(N.d[k]) * vpa);
+        }
+    float s = fabsf(acc);
+    uint32_t sign = (acc < 0.0f) ? 1u : 0u;
+    uint32_t bad  = (s < NORM_CANCEL_TOL * aabs) ? 2u : 0u;
+    if (bad) {
+        const double a = (double)((int64_t)ii * N.a0 + (int64_t)jj * N.b0);
+        const double b = (double)((int64_t)ii * N.a1 + (int64_t)jj * N.b1);
+        const double ud = a / N.A, vd = b / N.B;
+        double accd = N.dd[deg], vpd = 1.0;
+        #pragma unroll
+        for (int k = BENCH_MAX_DEGREE - 1; k >= 0; k--)
+            if (k < deg) { vpd *= vd; accd = accd * ud + N.dd[k] * vpd; }
+        s = (float)fabs(accd);
+        sign = (accd < 0.0) ? 1u : 0u;
+    }
+#ifdef NORM_FAST_LOG2
+    const float l2 = __log2f(fmaxf(s, 1e-30f));
+#else
+    const float l2 = log2f(fmaxf(s, 1e-30f));
+#endif
+    *lg_out = N.scale * (N.log2M + l2 - N.bias);
+    if (flags_out) *flags_out = sign | bad;
 }
 
 /* One block owns one bucket region for its entire life: it initialises the
@@ -803,9 +1248,18 @@ __device__ __forceinline__ int apply_keep(uint32_t x, uint32_t v,
  * price what correctness costs, since a byte cell overflows into its
  * neighbour (accumulated logs do exceed 255) and cannot be used for real.
  */
+/* A polynomial degree as a type, for k_apply's init (finding 144). */
+template <int D> struct deg_c { static constexpr int value = D; };
+
 template <int CELLBITS, int ATOMIC, int NORMMODE, bool SLABBED = false,
-          bool SSTAIL = true>
-/* __launch_bounds__(512, 3): ptxas otherwise settles on 45-46 registers, which
+          bool SSTAIL = true, bool NGATE = false>
+/* NGATE: --norm-gate's instance, which reads ngate (the init comment). A
+ * template parameter, not a test of ngate, because the test alone cost both
+ * sides' apply 2.5-4.0% with the gate off (finding 141) -- SSTAIL's lesson
+ * (td.cuh) again. Without it ngate is ignored and the kernel is the one
+ * that predates the option.
+ *
+ * __launch_bounds__(512, 3): ptxas otherwise settles on 45-46 registers, which
  * fits only TWO 512-thread blocks per SM and pins theoretical occupancy at
  * 66.67%. ncu on a 5070 (sm_120) reports the limiter explicitly -- Block Limit
  * Registers 2 against Block Limit Shared Mem 3 and Block Limit Warps 3 -- so
@@ -820,33 +1274,44 @@ template <int CELLBITS, int ATOMIC, int NORMMODE, bool SLABBED = false,
  * lands. Anyone reusing this recipe on another kernel must round DOWN to a
  * multiple of 8 before believing the arithmetic.
  *
- * ptxas lands on 40 with NO spill for all nine instantiations, on sm_120 and
- * sm_80 alike; total spill bytes across the whole TU stay at 0, as at HEAD.
+ * ptxas lands on 40 with NO spill for all 15 instantiations (nine before
+ * --norm-gate's NGATE doubled the pipeline's four; finding 141's fat build
+ * shows 30-40 registers and no stack or local memory for every one on all six
+ * targets, sm_75 to sm_120); total spill bytes across the whole TU stay at 0.
  * This is the mirror image of k_fill_l1, where the same annotation had to be
  * REVERTED because a widened walk pushed it past the cap into 12 spill stores:
  * check `-Xptxas -v` before assuming a cap is free, in both directions.
  *
  * **VALIDITY WINDOW -- the three-block premise is not universal.** Apply's
- * dynamic shared memory is (1 << log_region) * 2 + nslice_pow2 * 2, and three
- * blocks must fit the 100 KB per-SM budget. At the default --region 14 that
- * allows nslice_pow2 <= 512, which is exactly where the C194 sits today
- * (33792 B/block): one more slice tier doubles it to 1024, smem/block goes to
- * 34816, and only two blocks fit -- the whole -12.6% evaporates silently, with
- * no diagnostic. At --region 15 (~66 KB/block) only ONE block ever fits, so
- * the cap constrains ptxas for no occupancy gain there. It costs nothing in
- * either case, since there is no spill at 40, but do not assume the win
- * survives a larger region or a factor base that cuts to more slices --
- * re-measure occupancy with ncu if either changes.
+ * dynamic shared memory is k_apply_smem: the cells, (1 << log_region) *
+ * CELLBITS / 8, plus --tiny-table's 208 B of tables (finding 131) whenever
+ * that option is on. Three blocks must fit the SM's 102,400 B AFTER the
+ * driver adds 1,024 B to each block and rounds it up to a 128 B granule (the
+ * 5070 reports both; NVIDIA's cuda_occupancy.h applies them; sm_86 and sm_89
+ * have the same 100 KB, reserve and granule). That caps a block at 33,024 B:
+ * the default --region 14 is 32,976 B with the tables, **48 B to spare**
+ * (256 B without them). Bucket records carry log p itself (finding 130), so
+ * no factor base moves this any more. Until finding 128 a
+ * per-slice log table sat beside the cells and its slices grew with the
+ * factor base: I16, C194 and AS276 had zero bytes to spare and 2,1147+ ran on
+ * two blocks, apply 18% slower. (This comment once said 512 slices fit, which
+ * left out the reserve.) Anything that takes more than those 48 B costs the
+ * third block and the whole -12.6% with clean output -- run_pipeline's banner
+ * prints apply's blocks per SM and says when shared memory is the limit.
+ * At --region 15 (~64 KB/block) only ONE block ever fits, so the cap
+ * constrains ptxas for no occupancy gain there. It costs nothing in either
+ * case, since there is no spill at 40, but do not assume the win survives a
+ * larger region -- re-measure occupancy with ncu if it changes.
  *
  * The 512 is a hard ceiling, not a hint: a launch with more than 512 threads
  * per block fails outright, which is why --apply-threads is capped at
  * APPLY_THREADS_MAX rather than the 1024 a block could otherwise carry. */
-__global__ __launch_bounds__(512, 3)
-void k_apply(const uint32_t *__restrict buckets,
-                        const uint32_t *__restrict cnt, uint32_t cap,
+__device__ __forceinline__ void apply_region_dense(
+                        uint32_t *sm, uint32_t b,
+                        const uint32_t *__restrict buckets,
+                        const uint32_t *__restrict cnt, bklay_t lay,
                         int logI, int log_region,
-                        const uint16_t *__restrict slice_logp, uint32_t nslice,
-                        norm_t N, uint32_t CINIT, uint32_t THRESH, uint32_t tconst,
+                        const norm_t &N, uint32_t CINIT, uint32_t THRESH, uint32_t tconst,
                         uint8_t *__restrict dump,
                         uint32_t *__restrict nsurv,
                         uint16_t *__restrict dbg_cells,
@@ -855,20 +1320,18 @@ void k_apply(const uint32_t *__restrict buckets,
                         const uint32_t *__restrict sg, const uint16_t *__restrict slp,
                         const uint32_t *__restrict smag,
                         uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
-                        uint32_t nsplit,
+                        uint32_t nsplit, uint32_t nfold, uint32_t ntab,
                         uint32_t probe_x, uint32_t *__restrict probe_out,
                         uint32_t *__restrict survbits, int not_both_even,
                         int sieve_skip, uint32_t j_base,
-                        int lut_shift = 16)
+                        const uint32_t *__restrict ngate)
 {
-    extern __shared__ uint32_t sm[];
     const uint32_t ncell  = 1u << log_region;
     const uint32_t nword  = ncell / (32 / CELLBITS);
     const uint32_t CPW    = 32 / CELLBITS;          /* cells per 32-bit word */
-    uint32_t *S   = sm;
-    uint16_t *lut = (uint16_t *)(sm + nword);
+    uint32_t *S   = sm;               /* the cells are all of the shared memory */
 
-    const uint32_t b = blockIdx.x, tid = threadIdx.x, nth = blockDim.x;
+    const uint32_t tid = threadIdx.x, nth = blockDim.x;
     const uint32_t Imask = (1u << logI) - 1;
     const int32_t  Ihalf = 1 << (logI - 1);
     const uint32_t xbase = b << log_region;
@@ -878,105 +1341,300 @@ void k_apply(const uint32_t *__restrict buckets,
     const uint32_t jblk = pos_row<SLABBED>(xbase, logI, j_base);
     const int drop_both_even = not_both_even || sieve_skip;
 
-    for (uint32_t i = tid; i < nslice; i += nth) lut[i] = slice_logp[i];
+    /* --tiny-fold: the small sieve's power-of-two moduli <= 32, as one word
+     * this thread adds to every word it initialises (ss_fold_word). nfold is
+     * 0 without small primes or under --no-tiny-fold. */
+    const uint32_t fw = nfold
+        ? ss_fold_word<CELLBITS>(sp, srt, sg, slp, smag, nfold, jblk,
+                                 (int32_t)(xbase & Imask) - Ihalf, logI,
+                                 sieve_skip && !(jblk & 1u), tid)
+        : 0u;
+
+    /* --tiny-table: moduli 3, 5, 9 and 7 from two periodic tables built just
+     * past the cells (ss_table_build), read by every word init writes. ntab
+     * is a kernel argument, so the barrier is block-uniform; it is 0 without
+     * small primes, under --no-tiny-table, or when no tabled modulus hits. */
+    const uint32_t *T = sm + nword;
+    if (ntab) {
+        ss_table_build<CELLBITS>(sm + nword, sp, srt, sg, slp, smag, nfold, ntab,
+                                 jblk, (int32_t)(xbase & Imask) - Ihalf, logI,
+                                 sieve_skip && !(jblk & 1u), tid, nth);
+        __syncthreads();
+    }
 
     /* ---- init: log-norm bound, computed in shared memory ---- */
-    for (uint32_t w = tid; w < nword; w += nth) {
-        uint32_t word = 0;
-        #pragma unroll
-        for (uint32_t c = 0; c < CPW; c++) {
-            uint32_t t;
-            const uint32_t x = xbase + w * CPW + c;
-            /* Warp-uniform: cell c has the same parity in every word, because
-             * xbase and CPW are even. */
-            if (sieve_skip && pos_both_even(x, jblk)) {
-                t = CINIT;                       /* cell starts at 0 */
-            } else if (NORMMODE == NORM_CONST) {
-                t = tconst;
-            } else {
-                const int32_t  ii = (int32_t)(x & Imask) - Ihalf;
-                const uint32_t jlocal = x >> logI;
-                uint32_t jj = jlocal;
-                if constexpr (SLABBED) jj += j_base;
-                const float fi = (float)ii;
-                const float fj = (float)jj;
-                const float u = fmaf(N.ua, fi, N.ub * fj);
-                const float v = fmaf(N.va, fi, N.vb * fj);
-                float acc = N.d[N.deg], vp = 1.0f;
-                /* The same Horner on |.|, which bounds the cancellation. The
-                 * normalisation gives fp32 ample dynamic RANGE, but near a root
-                 * line of F the terms are O(1) and cancel to something tiny, so
-                 * what is left is mostly rounding noise. Measured before this
-                 * guard: 144 of 63,497 positions in a band along the three real
-                 * root lines rounded to the wrong sieve-log value, -3.31 to
-                 * +2.57 units and BOTH SIGNS -- false survivors and lost
-                 * relations alike. */
-                float aabs = fabsf(N.d[N.deg]), vpa = 1.0f;
-                const float au = fabsf(u), av = fabsf(v);
-                #pragma unroll
-                for (int k = BENCH_MAX_DEGREE - 1; k >= 0; k--)
-                    if (k < N.deg) {
-                        vp  *= v;  acc  = fmaf(acc,  u,  N.d[k] * vp);
-                        vpa *= av; aabs = fmaf(aabs, au, fabsf(N.d[k]) * vpa);
+    /* The degree as a compile-time constant (finding 144): the loop below is
+     * written once over DEG and the switch after it picks the copy for this
+     * side's N.deg, once per block. With DEG fixed the `k < deg` guards fold
+     * away, the first Horner step's vp and vpa start from 1.0 so its two
+     * multiplies fold (exactly: x * 1.0f == x), and N.d[deg] is a constant
+     * index. The arithmetic and its order are unchanged, so the cells are
+     * bit-identical. k_apply 5-11% faster under ncu, wall 1.5-3.0% on six
+     * jobs, for 17% more compile time. EVERY legal degree has its copy: a
+     * runtime-degree loop compiled beside them ran 4.5% slower than base's
+     * (C1147, degree 7, when only 1, 5 and 6 were specialised), so DEG 0 --
+     * the loop over N.deg -- is left only for a degree outside 1..8, which
+     * poly.c refuses. NORM_CONST evaluates no norm and keeps one copy. */
+    auto init_words = [&](auto degc) {
+        constexpr int DEG = decltype(degc)::value;
+        const int deg = DEG > 0 ? DEG : N.deg;
+        if constexpr (NORMMODE == NORM_INTERP && CELLBITS == 16 && !NGATE) {
+            /* Guarded 128-cell warp quadratic norm interpolation (row 57,
+             * finding 167): each warp owns a contiguous run of w_per_warp words
+             * (512 words = 1024 cells at R14/512 thr), preserving w % 32 ==
+             * tid % 32 so --tiny-fold (even-row period 64 cells = 32 words) is
+             * exact and S[w] stores are conflict-free. Pass 0 evaluates all
+             * 2*n_spans+1 knots (17 at R14) in one parallel warp step and packs
+             * sign/cancel flags with __ballot_sync. Pass 1 interpolates safe
+             * spans directly in cell space c(u) = CINIT - g(u) with incremental
+             * tiny-table indices (no per-word % 45 / % 7). Pass 2 runs exact
+             * Horner on any flagged span after the hot loop's state is dead. */
+            if (norm_interp_shape_ok(logI, log_region, nth)) {
+                const uint32_t lane = tid & 31u;
+                const uint32_t warp = tid >> 5;
+                const uint32_t w_per_warp = nword / (nth >> 5);
+                const uint32_t n_spans = w_per_warp >> 6;
+                const uint32_t w_warp0 = warp * w_per_warp;
+                const uint32_t x_warp0 = xbase + (w_warp0 << 1);
+                const int32_t  ii_warp0 = (int32_t)(x_warp0 & Imask) - Ihalf;
+                const bool skip_c0 = sieve_skip && !(jblk & 1u);
+
+                float k_lg = 0.0f;
+                uint32_t k_fl = 0u;
+                if (lane <= (n_spans << 1)) {
+                    apply_eval_norm<DEG>(N, ii_warp0 + (int32_t)(lane << 6), jblk,
+                                         &k_lg, &k_fl);
+                }
+                const uint32_t sgn_mask = __ballot_sync(0xFFFFFFFFu, (k_fl & 1u) != 0u);
+                const uint32_t bad_mask = __ballot_sync(0xFFFFFFFFu, (k_fl & 2u) != 0u);
+
+                const float u0 = ((float)((int)(lane << 1) - 64)) * (1.0f / 64.0f);
+                const float ctol = NORM_INTERP_CURV_TOL;
+                const float stol = NORM_INTERP_SLOPE_TOL;
+                const float margin_lo = stol + ctol + 2.0f;
+                const float margin_hi = (float)CINIT - margin_lo;
+                const float fCINIT = (float)CINIT;
+                uint32_t wL = w_warp0 + lane;
+                uint32_t ta = ntab ? (wL % SS_TAB_A_WORDS) : 0u;
+                uint32_t tb = ntab ? (wL % SS_TAB_B_WORDS) : 0u;
+                uint32_t fb_mask = 0u;
+
+                for (uint32_t s = 0; s < n_spans; s++) {
+                    const uint32_t taL = ta, tbL = tb;
+                    uint32_t taR = taL + (32u % SS_TAB_A_WORDS);
+                    if (taR >= SS_TAB_A_WORDS) taR -= SS_TAB_A_WORDS;
+                    uint32_t tbR = tbL + (32u % SS_TAB_B_WORDS);
+                    if (tbR >= SS_TAB_B_WORDS) tbR -= SS_TAB_B_WORDS;
+                    ta = taR + (32u % SS_TAB_A_WORDS);
+                    if (ta >= SS_TAB_A_WORDS) ta -= SS_TAB_A_WORDS;
+                    tb = tbR + (32u % SS_TAB_B_WORDS);
+                    if (tb >= SS_TAB_B_WORDS) tb -= SS_TAB_B_WORDS;
+
+                    const uint32_t kL = s << 1;
+                    const float gL = __shfl_sync(0xFFFFFFFFu, k_lg, (int)kL);
+                    const float gM = __shfl_sync(0xFFFFFFFFu, k_lg, (int)(kL + 1u));
+                    const float gR = __shfl_sync(0xFFFFFFFFu, k_lg, (int)(kL + 2u));
+
+                    const float a = 0.5f * (gL + gR) - gM;
+                    const float b = 0.5f * (gR - gL);
+                    const uint32_t m3 = 7u << kL;
+                    const uint32_t sm = sgn_mask & m3;
+                    const bool exact_span = ((sm != 0u) && (sm != m3)) ||
+                                            ((bad_mask & m3) != 0u) ||
+                                            (fabsf(a) > ctol) || (fabsf(b) > stol) ||
+                                            (gM < margin_lo) || (gM > margin_hi);
+                    if (exact_span) {
+                        fb_mask |= (1u << s);
+                        wL += 64u;
+                        continue;
                     }
-                float s = fabsf(acc);
-                if (s < NORM_CANCEL_TOL * aabs) {
-                    /* redo in fp64: (a,b) exactly in int64, sum at 2^-53.
-                     * Doubles are 1/64 rate on this part, but this fires on
-                     * well under one cell in a thousand. */
-                    const double a = (double)((int64_t)ii * N.a0 + (int64_t)jj * N.b0);
-                    const double b = (double)((int64_t)ii * N.a1 + (int64_t)jj * N.b1);
-                    const double ud = a / N.A, vd = b / N.B;
-                    double accd = N.dd[N.deg], vpd = 1.0;
+
+                    const float cM = fCINIT - gM;
+                    const float ca = -a;
+                    const float cb = -b;
+                    const float u1 = u0 + (1.0f / 64.0f);
+                    const float v0 = u0 + 1.0f;
+                    const float v1 = u1 + 1.0f;
+
+                    const uint32_t cL0 = skip_c0 ? 0u : (uint32_t)__float2int_rn(fmaf(u0, fmaf(ca, u0, cb), cM));
+                    const uint32_t cL1 = (uint32_t)__float2int_rn(fmaf(u1, fmaf(ca, u1, cb), cM));
+                    const uint32_t cR0 = skip_c0 ? 0u : (uint32_t)__float2int_rn(fmaf(v0, fmaf(ca, v0, cb), cM));
+                    const uint32_t cR1 = (uint32_t)__float2int_rn(fmaf(v1, fmaf(ca, v1, cb), cM));
+
+                    if (probe_out) {
+                        const uint32_t xL = xbase + (wL << 1);
+                        if (xL == probe_x) probe_out[0] = CINIT - cL0;
+                        if (xL + 1u == probe_x) probe_out[0] = CINIT - cL1;
+                        if (xL + 64u == probe_x) probe_out[0] = CINIT - cR0;
+                        if (xL + 65u == probe_x) probe_out[0] = CINIT - cR1;
+                    }
+
+                    const uint32_t wR = wL + 32u;
+                    S[wL] = (cL0 | (cL1 << 16)) + fw + (ntab ? (T[taL] + T[SS_TAB_A_WORDS + tbL]) : 0u);
+                    S[wR] = (cR0 | (cR1 << 16)) + fw + (ntab ? (T[taR] + T[SS_TAB_A_WORDS + tbR]) : 0u);
+                    wL += 64u;
+                }
+
+                if (fb_mask != 0u) {
+                    while (fb_mask != 0u) {
+                        const uint32_t s = (uint32_t)__ffs((int)fb_mask) - 1u;
+                        fb_mask &= fb_mask - 1u;
+                        for (uint32_t half = 0u; half < 2u; half++) {
+                            const uint32_t w = w_warp0 + (s << 6) + (half << 5) + lane;
+                            const uint32_t x0 = xbase + (w << 1);
+                            const int32_t ii0 = (int32_t)(x0 & Imask) - Ihalf;
+                            uint32_t t0, t1;
+                            if (skip_c0) {
+                                t0 = CINIT;
+                            } else {
+                                float ex0; apply_eval_norm<DEG>(N, ii0, jblk, &ex0, nullptr);
+                                const int ti0 = (int)floorf(ex0 + 0.5f);
+                                t0 = (ti0 < 0) ? 0u : ((uint32_t)ti0 > CINIT ? CINIT : (uint32_t)ti0);
+                            }
+                            float ex1; apply_eval_norm<DEG>(N, ii0 + 1, jblk, &ex1, nullptr);
+                            const int ti1 = (int)floorf(ex1 + 0.5f);
+                            t1 = (ti1 < 0) ? 0u : ((uint32_t)ti1 > CINIT ? CINIT : (uint32_t)ti1);
+                            if (probe_out) {
+                                if (x0 == probe_x) probe_out[0] = t0;
+                                if (x0 + 1u == probe_x) probe_out[0] = t1;
+                            }
+                            S[w] = ((CINIT - t0) | ((CINIT - t1) << 16)) + fw +
+                                   (ntab ? T[w % SS_TAB_A_WORDS] + T[SS_TAB_A_WORDS + w % SS_TAB_B_WORDS] : 0u);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for (uint32_t w = tid; w < nword; w += nth) {
+            uint32_t word = 0;
+            /* --norm-gate (NGATE): ngate is the OTHER side's survivor bitmap for
+             * this slab. A cell whose bit is clear can never be a two-sided
+             * survivor, so it gets no norm and starts at 0, like a both-even one;
+             * the intersection drops whatever it scans to. The word's CPW cells
+             * share one bitmap word, since CPW divides 32 and x is CPW-aligned.
+             * Not warp-uniform, and need not be: a warp runs the norm below when
+             * any lane's cell has a bit, and skips it when none does -- 84% of
+             * side 0's 64-position groups at c135, 77% at I16 (finding 140).
+             * One load per word, used at once: gathering 16 words' bits ahead in
+             * one batch of loads was slower (finding 141). */
+            const uint32_t xw = xbase + w * CPW;
+            const uint32_t gw = NGATE ? ngate[xw >> 5] >> (xw & 31u) : ~0u;
+            #pragma unroll
+            for (uint32_t c = 0; c < CPW; c++) {
+                uint32_t t;
+                const uint32_t x = xbase + w * CPW + c;
+                /* Warp-uniform: cell c has the same parity in every word, because
+                 * xbase and CPW are even. */
+                if (sieve_skip && pos_both_even(x, jblk)) {
+                    t = CINIT;                       /* cell starts at 0 */
+                } else if (NGATE && !((gw >> c) & 1u)) {
+                    t = CINIT;                       /* --norm-gate: likewise */
+                } else if (NORMMODE == NORM_CONST) {
+                    t = tconst;
+                } else {
+                    const int32_t  ii = (int32_t)(x & Imask) - Ihalf;
+                    const uint32_t jlocal = x >> logI;
+                    uint32_t jj = jlocal;
+                    if constexpr (SLABBED) jj += j_base;
+                    const float fi = (float)ii;
+                    const float fj = (float)jj;
+                    const float u = fmaf(N.ua, fi, N.ub * fj);
+                    const float v = fmaf(N.va, fi, N.vb * fj);
+                    float acc = N.d[deg], vp = 1.0f;
+                    /* The same Horner on |.|, which bounds the cancellation. The
+                     * normalisation gives fp32 ample dynamic RANGE, but near a root
+                     * line of F the terms are O(1) and cancel to something tiny, so
+                     * what is left is mostly rounding noise. Measured before this
+                     * guard: 144 of 63,497 positions in a band along the three real
+                     * root lines rounded to the wrong sieve-log value, -3.31 to
+                     * +2.57 units and BOTH SIGNS -- false survivors and lost
+                     * relations alike. */
+                    float aabs = fabsf(N.d[deg]), vpa = 1.0f;
+                    const float au = fabsf(u), av = fabsf(v);
                     #pragma unroll
                     for (int k = BENCH_MAX_DEGREE - 1; k >= 0; k--)
-                        if (k < N.deg) { vpd *= vd; accd = accd * ud + N.dd[k] * vpd; }
-                    s = (float)fabs(accd);
-                }
-                /* las: S = fb_log(|F|) = floor(log2|F| * scale + 0.5).
-                 * las clamps here at 255 because its cell IS a byte, and that
-                 * is the whole reason `scale` exists (1.28 * 196.61 = 251.7).
-                 * Our cell is 16 bits, so the ceiling is CINIT, not 255, and
-                 * scale becomes a free parameter rather than a constraint --
-                 * at scale 1.28 las discards 0.39 bits of resolution per
-                 * position that we can keep. Clamping at 255 threw that away
-                 * and, worse, would have silently flattened every norm above
-                 * 255/scale into one bucket the moment anyone raised scale. */
-                /* log2f, NOT __log2f. The fast intrinsic is ~2 ulp and has no
-                 * host equivalent, so the CPU replay could not mirror this
-                 * expression exactly and "0 cells differ" was measuring two
-                 * slightly different functions. Accurate log2f is reproducible
-                 * on both sides; norm init was 1.76 ms of a 27 ms apply, so the
-                 * difference is affordable and correctness is not. */
+                        if (k < deg) {
+                            vp  *= v;  acc  = fmaf(acc,  u,  N.d[k] * vp);
+                            vpa *= av; aabs = fmaf(aabs, au, fabsf(N.d[k]) * vpa);
+                        }
+                    float s = fabsf(acc);
+                    if (s < NORM_CANCEL_TOL * aabs) {
+                        /* redo in fp64: (a,b) exactly in int64, sum at 2^-53.
+                         * Doubles are 1/64 rate on this part, but this fires on
+                         * well under one cell in a thousand. */
+                        const double a = (double)((int64_t)ii * N.a0 + (int64_t)jj * N.b0);
+                        const double b = (double)((int64_t)ii * N.a1 + (int64_t)jj * N.b1);
+                        const double ud = a / N.A, vd = b / N.B;
+                        double accd = N.dd[deg], vpd = 1.0;
+                        #pragma unroll
+                        for (int k = BENCH_MAX_DEGREE - 1; k >= 0; k--)
+                            if (k < deg) { vpd *= vd; accd = accd * ud + N.dd[k] * vpd; }
+                        s = (float)fabs(accd);
+                    }
+                    /* las: S = fb_log(|F|) = floor(log2|F| * scale + 0.5).
+                     * las clamps here at 255 because its cell IS a byte, and that
+                     * is the whole reason `scale` exists (1.28 * 196.61 = 251.7).
+                     * Our cell is 16 bits, so the ceiling is CINIT, not 255, and
+                     * scale becomes a free parameter rather than a constraint --
+                     * at scale 1.28 las discards 0.39 bits of resolution per
+                     * position that we can keep. Clamping at 255 threw that away
+                     * and, worse, would have silently flattened every norm above
+                     * 255/scale into one bucket the moment anyone raised scale. */
+                    /* log2f, NOT __log2f. The fast intrinsic is ~2 ulp and has no
+                     * host equivalent, so the CPU replay could not mirror this
+                     * expression exactly and "0 cells differ" was measuring two
+                     * slightly different functions. Accurate log2f is reproducible
+                     * on both sides. It was priced when norm init was 1.76 ms of a
+                     * 27 ms apply; the norm is far more of apply now (32-41% of side
+                     * 0's launch before --norm-gate, finding 140), so re-price it
+                     * with NORM_FAST_LOG2 below -- parity keeps the accurate one
+                     * either way. */
 #ifdef NORM_FAST_LOG2
 #warning "NORM_FAST_LOG2: __log2f breaks CPU parity; --verify and dumpcmp will \
-report spurious cell mismatches. Pricing builds only, never for relations."
-                /* PRICING SWITCH, not a shipping option: __log2f is one MUFU
-                 * instruction against log2f's software sequence, and the point
-                 * of building with it is to measure what the accurate version
-                 * costs -- see the paragraph above for why the accurate one is
-                 * the default.
-                 *
-                 * This SILENTLY INVALIDATES THE PARITY GATE, which is why the
-                 * #warning above exists. poly.c's norm_target_host mirrors the
-                 * device expression deliberately -- same float type, same
-                 * clamp, same log2f -- so that "0 cells differ" means
-                 * something. Building with this breaks the mirror on the
-                 * device side only, and the ~2 ulp difference shows up as
-                 * scattered mismatches at threshold boundaries that read
-                 * exactly like a kernel regression. */
-                float lg = N.scale * (N.log2M + __log2f(fmaxf(s, 1e-30f)) - N.bias);
+    report spurious cell mismatches. Pricing builds only, never for relations."
+                    /* PRICING SWITCH, not a shipping option: __log2f is one MUFU
+                     * instruction against log2f's software sequence, and the point
+                     * of building with it is to measure what the accurate version
+                     * costs -- see the paragraph above for why the accurate one is
+                     * the default.
+                     *
+                     * This SILENTLY INVALIDATES THE PARITY GATE, which is why the
+                     * #warning above exists. poly.c's norm_target_host mirrors the
+                     * device expression deliberately -- same float type, same
+                     * clamp, same log2f -- so that "0 cells differ" means
+                     * something. Building with this breaks the mirror on the
+                     * device side only, and the ~2 ulp difference shows up as
+                     * scattered mismatches at threshold boundaries that read
+                     * exactly like a kernel regression. */
+                    float lg = N.scale * (N.log2M + __log2f(fmaxf(s, 1e-30f)) - N.bias);
 #else
-                float lg = N.scale * (N.log2M + log2f(fmaxf(s, 1e-30f)) - N.bias);
+                    float lg = N.scale * (N.log2M + log2f(fmaxf(s, 1e-30f)) - N.bias);
 #endif
-                int ti = (int)floorf(lg + 0.5f);
-                const uint32_t TMAX = (CELLBITS == 8) ? 255u : CINIT;
-                t = (ti < 0) ? 0u : ((uint32_t)ti > TMAX ? TMAX : (uint32_t)ti);
+                    int ti = (int)floorf(lg + 0.5f);
+                    const uint32_t TMAX = (CELLBITS == 8) ? 255u : CINIT;
+                    t = (ti < 0) ? 0u : ((uint32_t)ti > TMAX ? TMAX : (uint32_t)ti);
+                }
+                if (probe_out && x == probe_x) probe_out[0] = t;
+                word |= (CINIT - t) << (c * CELLBITS);
             }
-            if (probe_out && x == probe_x) probe_out[0] = t;
-            word |= (CINIT - t) << (c * CELLBITS);
+            S[w] = word + fw +
+                   (ntab ? T[w % SS_TAB_A_WORDS] + T[SS_TAB_A_WORDS + w % SS_TAB_B_WORDS] : 0u);
         }
-        S[w] = word;
+    };
+    static_assert(BENCH_MAX_DEGREE == 8,
+                  "one init_words copy per degree 1..BENCH_MAX_DEGREE");
+    if constexpr (NORMMODE == NORM_CONST || NORMMODE == NORM_INTERP) init_words(deg_c<0>{});
+    else switch (N.deg) {
+        case 1: init_words(deg_c<1>{}); break;
+        case 2: init_words(deg_c<2>{}); break;
+        case 3: init_words(deg_c<3>{}); break;
+        case 4: init_words(deg_c<4>{}); break;
+        case 5: init_words(deg_c<5>{}); break;
+        case 6: init_words(deg_c<6>{}); break;
+        case 7: init_words(deg_c<7>{}); break;
+        case 8: init_words(deg_c<8>{}); break;
+        default: init_words(deg_c<0>{}); break;
     }
     __syncthreads();
 
@@ -984,17 +1642,19 @@ report spurious cell mismatches. Pricing builds only, never for relations."
     if (nsmall)
         sieve_small<CELLBITS, ATOMIC, SLABBED, SSTAIL>(S, b, logI, log_region, sp, srt, sg, slp,
                                                smag,
-                                               nsmall, nblk, nwrp, nsplit, tid, nth,
-                                               j_base,
+                                               nsmall, nblk, nwrp, nsplit, nfold + ntab,
+                                               tid, nth, j_base,
                                                sieve_skip);
 
     /* ---- apply ---- */
+    uint32_t cap;
+    const uint32_t *const rec = buckets + bklay_base(lay, b, &cap);
     uint32_t n = cnt[b];
     if (n > cap) n = cap;
     for (uint32_t i = tid; i < n; i += nth) {
-        const uint32_t r = buckets[(size_t)b * cap + i];
+        const uint32_t r = rec[i];
         const uint32_t off = r & (ncell - 1);
-        const uint32_t lp  = lut[(r >> lut_shift) & (nslice - 1)];
+        const uint32_t lp  = r >> 16;               /* the prime's log (finding 130) */
         const uint32_t w   = off / CPW;
         const uint32_t sh  = (off % CPW) * CELLBITS;
         if (ATOMIC) atomicAdd(&S[w], lp << sh);
@@ -1004,11 +1664,12 @@ report spurious cell mismatches. Pricing builds only, never for relations."
 
     /* ---- threshold scan ----
      *
-     * A WARP covers 32 consecutive positions, which is exactly one survbits
-     * word, so the bitmap is written with ONE unconditional 32-bit store per
-     * group instead of one atomicOr per survivor. Adjacent lanes read the same
-     * shared word (CPW cells share a word), so the read broadcasts rather than
-     * conflicting.
+     * A WARP covers 32 consecutive positions per ballot, which is exactly one
+     * survbits word, so the bitmap is written with ONE unconditional 32-bit
+     * store per group instead of one atomicOr per survivor. (16-bit cells take
+     * two ballots per step, positions k and k + 32 in lane k; see below.)
+     * Adjacent lanes read the same shared word (CPW cells share a word), so
+     * the read broadcasts rather than conflicting.
      *
      * MEASURED idle, paired, relations byte-identical throughout:
      *
@@ -1031,20 +1692,27 @@ report spurious cell mismatches. Pricing builds only, never for relations."
      * no more to get by shaving the scan itself.
      *
      * The store is only race-free across blocks when a block owns whole
-     * survbits words -- log_region >= 5 -- so smaller regions keep the atomicOr
-     * form. (The full-warp half of the guard is belt-and-braces: bench_main
+     * survbits words -- log_region >= 5, and >= 6 for the packed 16-bit scan,
+     * whose step is two words -- so smaller regions keep the atomicOr form.
+     * (The full-warp half of the guard is belt-and-braces: bench_main
      * already rejects an --apply-threads that is not a multiple of 32, but this
-     * kernel is also launched directly by the standalone harness.) This is why
-     * the callers still clear survbits: the fast path makes the clear
-     * redundant, the fallback does not.
+     * kernel is also launched directly by the standalone harness.) The whole
+     * condition is apply_scan_stores, which the pipeline also reads to skip
+     * its clear: the fast path makes the clear redundant, the fallback does
+     * not. The standalone harness still clears unconditionally.
      *
      * **CALLER CONTRACT, unenforceable from inside the kernel.** The fast path
      * OVERWRITES survbits words rather than OR-ing into them, which is correct
-     * only when (a) blockIdx.x maps 1:1 onto regions, so `xbase = b <<
-     * log_region` makes each block's words private, and (b) exactly one launch
-     * writes a given bitmap. Both callers satisfy this today (`<<<nregion,
-     * athr>>>`, one launch per side per slab). A caller that grid-strides
-     * regions -- the pattern k_purge uses -- or that accumulates two slabs into
+     * only when every region `b` is written by at most one block and any
+     * multi-launch scheme writes disjoint sets of regions (words):
+     *   - `k_apply` launches `<<<nregion, athr>>>` with `b = blockIdx.x`,
+     *     covering the whole slab in one launch with private per-region words.
+     *   - `k_apply_sparse` + `k_apply_ovf_dense` partition the slab by whole
+     *     rows: non-overflowing blocks in `k_apply_sparse` overwrite their own
+     *     rows' words and overflowing blocks leave theirs untouched, after
+     *     which `k_apply_ovf_dense` grid-strides over only the disjoint
+     *     regions belonging to those overflowing rows.
+     * A caller that assigns the same region twice or accumulates two slabs into
      * one bitmap would get a bitmap where only the last-written words are
      * correct, and only when log_region >= 5, so it would pass --region 4 and
      * fail the default --region 14. The kernel cannot check this: it never
@@ -1057,29 +1725,70 @@ report spurious cell mismatches. Pricing builds only, never for relations."
      * non-returning red.global.add per warp.
      */
     const uint32_t CMASK = (CELLBITS == 16) ? 0xFFFFu : 0xFFu;
-    if (ncell >= 32u && nth >= 32u && (nth & 31u) == 0u) {
+    if (apply_scan_stores<CELLBITS>(logI, log_region, nth)) {
         const uint32_t lane = tid & 31u;
-        const uint32_t ngrp = ncell >> 5;
         uint32_t nlocal = 0;
-        for (uint32_t g = tid >> 5; g < ngrp; g += (nth >> 5)) {
-            const uint32_t off = (g << 5) + lane;
-            const uint32_t x   = xbase + off;
-            const uint32_t v   =
-                (S[off / CPW] >> ((off % CPW) * CELLBITS)) & CMASK;
-            const int keep = apply_keep<SLABBED>(x, v, THRESH, logI,
-                                                 j_base, drop_both_even);
-            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
-            if (lane == 0) {
-                if (survbits) survbits[x >> 5] = mask;
-                nlocal += __popc(mask);
+        if constexpr (CELLBITS == 16) {
+            /* TWO cells per lane, 32 positions apart: lane k takes positions
+             * k and k + 32 of a 64-position step, so each ballot is one
+             * survbits word as it stands and lanes 0 and 1 store the pair.
+             * Lane k's cells sit in the same half of their words (k & 1) in
+             * every step, so the shift is fixed per lane, and the row is one
+             * value per step (apply_scan_stores requires logI >= 6). One cell
+             * per lane spent 14-20% of this kernel's instructions at I16
+             * (finding 110); this is half the steps and half the per-step
+             * overhead. */
+            const uint32_t ngrp = ncell >> 6;
+            const uint32_t sh   = (lane & 1u) * 16u;
+            /* Only the standalone harness passes either. Tested once here, the
+             * per-cell pointer and position tests leave the step: they were
+             * ~11 of its ~51 warp instructions. */
+            const bool side_fx = probe_out || dump;
+            for (uint32_t g = tid >> 5; g < ngrp; g += (nth >> 5)) {
+                const uint32_t xg = xbase + (g << 6);
+                const uint32_t j  = pos_row<SLABBED>(xg, logI, j_base);
+                const uint32_t xa = xg + lane, xb = xa + 32u;
+                const uint32_t wa = (g << 5) + (lane >> 1);
+                const uint32_t va = (S[wa] >> sh) & CMASK;
+                const uint32_t vb = (S[wa + 16u] >> sh) & CMASK;
+                const uint32_t ma = __ballot_sync(0xFFFFFFFFu,
+                    apply_keep_row(xa, j, va, THRESH, drop_both_even));
+                const uint32_t mb = __ballot_sync(0xFFFFFFFFu,
+                    apply_keep_row(xb, j, vb, THRESH, drop_both_even));
+                /* The masks are warp-uniform, so every lane counts both and
+                 * lane 0 commits; the store is predicated, not a branch (a
+                 * lane-0/1 branch cost a BSSY/BSYNC pair per step). */
+                nlocal += __popc(ma) + __popc(mb);
+                if (survbits && lane < 2u)
+                    survbits[(xg >> 5) + lane] = lane ? mb : ma;
+                if (side_fx) {
+                    apply_cell_side_effects(xa, va, CINIT, probe_x, probe_out, dump);
+                    apply_cell_side_effects(xb, vb, CINIT, probe_x, probe_out, dump);
+                }
             }
-            apply_cell_side_effects(x, v, CINIT, probe_x, probe_out, dump);
+        } else {
+            const uint32_t ngrp = ncell >> 5;
+            for (uint32_t g = tid >> 5; g < ngrp; g += (nth >> 5)) {
+                const uint32_t off = (g << 5) + lane;
+                const uint32_t x   = xbase + off;
+                const uint32_t v   =
+                    (S[off / CPW] >> ((off % CPW) * CELLBITS)) & CMASK;
+                const int keep = apply_keep<SLABBED>(x, v, THRESH, logI,
+                                                     j_base, drop_both_even);
+                const uint32_t mask = __ballot_sync(0xFFFFFFFFu, keep);
+                if (lane == 0) {
+                    if (survbits) survbits[x >> 5] = mask;
+                    nlocal += __popc(mask);
+                }
+                apply_cell_side_effects(x, v, CINIT, probe_x, probe_out, dump);
+            }
         }
         if (lane == 0 && nlocal) atomicAdd(nsurv, nlocal);
     } else {
-        /* Fallback: log_region < 5, or a launch whose block is not whole warps.
-         * survbits words are then shared between blocks, so the store has to be an
-         * atomicOr into a pre-cleared bitmap. */
+        /* Fallback: the store path's launch-shape condition fails
+         * (apply_scan_stores). survbits words may then be shared between
+         * blocks, so the store has to be an atomicOr into a pre-cleared
+         * bitmap. */
         for (uint32_t w = tid; w < nword; w += nth) {
             const uint32_t word = S[w];
             #pragma unroll
@@ -1102,6 +1811,550 @@ report spurious cell mismatches. Pricing builds only, never for relations."
             dbg_cells[2 * w]     = (uint16_t)(S[w] & 0xFFFFu);
             dbg_cells[2 * w + 1] = (uint16_t)(S[w] >> 16);
         }
+}
+
+template <int CELLBITS, int ATOMIC, int NORMMODE, bool SLABBED = false,
+          bool SSTAIL = true, bool NGATE = false>
+__global__ __launch_bounds__(512, 3)
+void k_apply(const uint32_t *__restrict buckets,
+             const uint32_t *__restrict cnt, bklay_t lay,
+             int logI, int log_region,
+             norm_t N, uint32_t CINIT, uint32_t THRESH, uint32_t tconst,
+             uint8_t *__restrict dump,
+             uint32_t *__restrict nsurv,
+             uint16_t *__restrict dbg_cells,
+             uint32_t dbg_region,
+             const uint32_t *__restrict sp, const uint32_t *__restrict srt,
+             const uint32_t *__restrict sg, const uint16_t *__restrict slp,
+             const uint32_t *__restrict smag,
+             uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
+             uint32_t nsplit, uint32_t nfold, uint32_t ntab,
+             uint32_t probe_x, uint32_t *__restrict probe_out,
+             uint32_t *__restrict survbits, int not_both_even,
+             int sieve_skip, uint32_t j_base,
+             const uint32_t *__restrict ngate)
+{
+    extern __shared__ uint32_t sm[];
+    apply_region_dense<CELLBITS, ATOMIC, NORMMODE, SLABBED, SSTAIL, NGATE>(
+        sm, blockIdx.x, buckets, cnt, lay, logI, log_region,
+        N, CINIT, THRESH, tconst, dump, nsurv, dbg_cells, dbg_region,
+        sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab,
+        probe_x, probe_out, survbits, not_both_even, sieve_skip, j_base, ngate);
+}
+
+/* ---- --sparse-apply (row 53): row-wide sparse side-0 apply + fallback --- *
+ *
+ * Under --norm-gate, side 1's survivors are known before side 0's apply runs
+ * (0.24-0.56% of positions on GNFS, 1.8-3.0% on SNFS deg-6). Dense k_apply
+ * still runs per-quarter-row blocks (--region 14), repeating all ~6,500
+ * thread-tier ss_setup calls 4x per row, walking block/warp atomics into
+ * dead cells, and diverging in norm init when a 64-position group holds 1-2
+ * survivors.
+ *
+ * k_apply_sparse gives one 512-thread block NROWS whole rows in <= 32.2 KB
+ * static shared memory (3 blocks/SM on 100 KB SMEM, 40 regs):
+ *   NROWS=1, MAX_NS=9728 -> 32,160 B smem (SNFS deg-6: ~0.1% row fallback)
+ *   NROWS=2, MAX_NS=3328 -> 31,968 B smem (GNFS & logI<=15: ~0.0% fallback)
+ * Any block whose survivor count exceeds MAX_NS appends its row base to
+ * d_ovf_rows and returns; k_apply_ovf_dense runs apply_region_dense on only
+ * those regions (zero host sync; exits immediately when *d_novf == 0). */
+
+template <bool SLABBED, bool SSTAIL>
+__global__ __launch_bounds__(512, 3)
+void k_apply_ovf_dense(const uint32_t *__restrict d_novf,
+                       const uint32_t *__restrict d_ovf_rows,
+                       uint32_t nrows_per_blk,
+                       const uint32_t *__restrict buckets,
+                       const uint32_t *__restrict cnt, bklay_t lay,
+                       int logI, int log_region,
+                       norm_t N, uint32_t CINIT, uint32_t THRESH, uint32_t tconst,
+                       uint32_t *__restrict nsurv,
+                       const uint32_t *__restrict sp, const uint32_t *__restrict srt,
+                       const uint32_t *__restrict sg, const uint16_t *__restrict slp,
+                       const uint32_t *__restrict smag,
+                       uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
+                       uint32_t nsplit, uint32_t nfold, uint32_t ntab,
+                       uint32_t *__restrict survbits, int not_both_even,
+                       int sieve_skip, uint32_t j_base,
+                       const uint32_t *__restrict ngate)
+{
+    const uint32_t novf = *d_novf;
+    if (!novf) return;
+    extern __shared__ uint32_t sm[];
+    const uint32_t rpr = 1u << (logI - log_region);
+    const uint32_t regs_per_blk = nrows_per_blk * rpr;
+    const uint32_t total = novf * regs_per_blk;
+    for (uint32_t idx = blockIdx.x; idx < total; idx += gridDim.x) {
+        const uint32_t r0 = d_ovf_rows[idx / regs_per_blk];
+        const uint32_t b  = (r0 << (logI - log_region)) + (idx % regs_per_blk);
+        apply_region_dense<16, 1, NORM_HORNER, SLABBED, SSTAIL, true>(
+            sm, b, buckets, cnt, lay, logI, log_region,
+            N, CINIT, THRESH, tconst, nullptr, nsurv, nullptr, 0xFFFFFFFFu,
+            sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab,
+            0xFFFFFFFFu, nullptr, survbits, not_both_even, sieve_skip, j_base, ngate);
+        __syncthreads();
+    }
+}
+
+/* Exact norm evaluation for one survivor (ii, jj): bit-identical to k_apply. */
+template <int DEG>
+__device__ __forceinline__ uint32_t sparse_norm_eval(const norm_t &N, int32_t ii,
+                                                     uint32_t jj, uint32_t CINIT)
+{
+    const int deg = DEG > 0 ? DEG : N.deg;
+    const float fi = (float)ii;
+    const float fj = (float)jj;
+    const float u = fmaf(N.ua, fi, N.ub * fj);
+    const float v = fmaf(N.va, fi, N.vb * fj);
+    float acc = N.d[deg], vp = 1.0f;
+    float aabs = fabsf(N.d[deg]), vpa = 1.0f;
+    const float au = fabsf(u), av = fabsf(v);
+    #pragma unroll
+    for (int k = BENCH_MAX_DEGREE - 1; k >= 0; k--)
+        if (k < deg) {
+            vp  *= v;  acc  = fmaf(acc,  u,  N.d[k] * vp);
+            vpa *= av; aabs = fmaf(aabs, au, fabsf(N.d[k]) * vpa);
+        }
+    float s = fabsf(acc);
+    if (s < NORM_CANCEL_TOL * aabs) {
+        const double a = (double)((int64_t)ii * N.a0 + (int64_t)jj * N.b0);
+        const double b = (double)((int64_t)ii * N.a1 + (int64_t)jj * N.b1);
+        const double ud = a / N.A, vd = b / N.B;
+        double accd = N.dd[deg], vpd = 1.0;
+        #pragma unroll
+        for (int k = BENCH_MAX_DEGREE - 1; k >= 0; k--)
+            if (k < deg) { vpd *= vd; accd = accd * ud + N.dd[k] * vpd; }
+        s = (float)fabs(accd);
+    }
+#ifdef NORM_FAST_LOG2
+    const float lg = N.scale * (N.log2M + __log2f(fmaxf(s, 1e-30f)) - N.bias);
+#else
+    const float lg = N.scale * (N.log2M + log2f(fmaxf(s, 1e-30f)) - N.bias);
+#endif
+    const int ti = (int)floorf(lg + 0.5f);
+    return (ti < 0) ? 0u : ((uint32_t)ti > CINIT ? CINIT : (uint32_t)ti);
+}
+
+__device__ __forceinline__ void sparse_add(const uint32_t *s_gate,
+                                           const uint16_t *s_rank,
+                                           uint32_t *s_sum,
+                                           uint32_t w_off, uint32_t c,
+                                           uint32_t lp)
+{
+    const uint32_t w = w_off + (c >> 5);
+    const uint32_t bit = 1u << (c & 31u);
+    const uint32_t gw = s_gate[w];
+    if (!(gw & bit)) return;
+    const uint32_t idx = (uint32_t)s_rank[w] + __popc(gw & (bit - 1u));
+    atomicAdd(&s_sum[idx >> 1], lp << ((idx & 1u) * 16u));
+}
+
+/* Row 61: sparse warp-tier cutoff shift (wcut = I >> SPARSE_WRP_SHIFT, e.g.
+ * 1024 at I16 -> >=64 hits/row = >=2 iters/lane in warp tier, balancing the
+ * serpentine warp tier against the stripe-0-reversed thread tier with zero
+ * atomics). Clamped to [nwrp, nsplit]. */
+#ifndef SPARSE_WRP_SHIFT
+#define SPARSE_WRP_SHIFT 6
+#endif
+static_assert(SPARSE_WRP_SHIFT >= 1 && SPARSE_WRP_SHIFT <= 16,
+              "SPARSE_WRP_SHIFT must be in [1, 16]");
+
+/* TEST-ONLY (0 everywhere else): cap k_apply_sparse's survivor limit to a
+ * smaller value so k_apply_ovf_dense runs on ordinary jobs without raising
+ * the survivor threshold. Set through DEFS (pricing build). */
+#ifndef PIPE_TEST_SPARSE_MAX_NS
+#define PIPE_TEST_SPARSE_MAX_NS 0
+#endif
+
+/* Caller contract: blockDim.x == 512, logI in [12, 16], log_region <= logI,
+ * and gridDim.x * NROWS == rows (so rows must be even for NROWS == 2). */
+template <int NROWS, int MAX_NS, bool SLABBED, bool SSTAIL>
+__global__ __launch_bounds__(512, 3)
+void k_apply_sparse(const uint32_t *__restrict buckets,
+                    const uint32_t *__restrict cnt, bklay_t lay,
+                    int logI, int log_region,
+                    norm_t N, uint32_t CINIT, uint32_t THRESH,
+                    uint32_t *__restrict nsurv,
+                    const uint32_t *__restrict sp, const uint32_t *__restrict srt,
+                    const uint32_t *__restrict sg, const uint16_t *__restrict slp,
+                    const uint32_t *__restrict smag,
+                    uint32_t nsmall, uint32_t nblk, uint32_t nwrp,
+                    uint32_t nsplit,
+                    uint32_t *__restrict survbits, int not_both_even,
+                    int sieve_skip, uint32_t j_base,
+                    const uint32_t *__restrict ngate,
+                    uint32_t *__restrict d_novf,
+                    uint32_t *__restrict d_ovf_rows)
+{
+    __shared__ uint32_t s_gate[NROWS * 2048];
+    __shared__ uint16_t s_rank[NROWS * 2048];
+    __shared__ union {
+        uint16_t pos[MAX_NS];
+        uint32_t sum[(MAX_NS + 1) / 2];
+    } s_buf;
+    __shared__ uint32_t s_warp[20];
+    __shared__ uint32_t s_tiny_c0mm[NROWS * 32];
+    __shared__ uint32_t s_tiny_inv[NROWS * 32];
+    __shared__ uint16_t s_tiny_lp[NROWS * 32];
+    __shared__ uint32_t s_ntiny[NROWS];
+    __shared__ uint32_t s_base_add[NROWS];
+
+    const uint32_t tid = threadIdx.x, nth = 512u;
+    const uint32_t lane = tid & 31u, warp = tid >> 5;
+    const uint32_t I = 1u << logI;
+    const int32_t  Ihalf = (int32_t)(1u << (logI - 1));
+    const uint32_t wpr = 1u << (logI - 5);          /* words per row (2048 at I16) */
+    const uint32_t nw = (uint32_t)NROWS * wpr;
+    const uint32_t r_base = blockIdx.x * (uint32_t)NROWS;
+    const uint32_t j0 = (SLABBED ? j_base : 0u) + r_base;
+    const uint32_t wbase = r_base * wpr;
+    const int drop_both_even = not_both_even || sieve_skip;
+    const uint32_t kshift = SS_KSHIFT(logI);
+    const uint32_t ntiny_lim = (nblk < 32u) ? nblk : 32u;
+
+    /* ---- Phase 0: coalesced s_gate load, prefix popcount, overflow check ---- */
+    for (uint32_t w = tid; w < nw; w += nth) {
+        const uint32_t rr = (NROWS == 2 && w >= wpr) ? 1u : 0u;
+        uint32_t gw = ngate[wbase + w];
+        if (drop_both_even && !((j0 + rr) & 1u)) gw &= 0xAAAAAAAAu;
+        s_gate[w] = gw;
+    }
+    __syncthreads();
+
+    const uint32_t ngrp4 = nw >> 2;
+    const uint32_t K = (ngrp4 > 512u) ? 2u : 1u;
+    const uint32_t g0 = tid * K;
+    uint32_t gc0 = 0u, gc1 = 0u;
+    if (g0 < ngrp4) {
+        const uint32_t w0 = g0 << 2;
+        gc0 = __popc(s_gate[w0]) + __popc(s_gate[w0 + 1u])
+            + __popc(s_gate[w0 + 2u]) + __popc(s_gate[w0 + 3u]);
+    }
+    if (K == 2u && (g0 + 1u) < ngrp4) {
+        const uint32_t w1 = (g0 + 1u) << 2;
+        gc1 = __popc(s_gate[w1]) + __popc(s_gate[w1 + 1u])
+            + __popc(s_gate[w1 + 2u]) + __popc(s_gate[w1 + 3u]);
+    }
+    const uint32_t tsum = gc0 + gc1;
+    uint32_t wscan = tsum;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t v = __shfl_up_sync(0xFFFFFFFFu, wscan, off);
+        if (lane >= (uint32_t)off) wscan += v;
+    }
+    if (lane == 31u) s_warp[warp] = wscan;
+    __syncthreads();
+
+    if (warp == 0u) {
+        const uint32_t v = (lane < 16u) ? s_warp[lane] : 0u;
+        uint32_t inc = v;
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= (uint32_t)off) inc += u;
+        }
+        if (lane < 16u) s_warp[lane] = inc - v;
+        if (lane == 15u) s_warp[16] = inc;
+    }
+    __syncthreads();
+
+    const uint32_t ns_tot = s_warp[16];
+    if (ns_tot == 0u) {
+        for (uint32_t w = tid; w < nw; w += nth) survbits[wbase + w] = 0u;
+        return;
+    }
+    constexpr uint32_t ovf_lim =
+        (PIPE_TEST_SPARSE_MAX_NS > 0 && PIPE_TEST_SPARSE_MAX_NS < MAX_NS)
+        ? (uint32_t)PIPE_TEST_SPARSE_MAX_NS : (uint32_t)MAX_NS;
+    if (ns_tot > ovf_lim) {
+        if (tid == 0u) {
+            const uint32_t slot = atomicAdd(d_novf, 1u);
+            d_ovf_rows[slot] = r_base;
+        }
+        return;
+    }
+
+    /* Write per-word s_rank and compact survivor column offsets into s_buf.pos. */
+    const uint32_t rbase = s_warp[warp] + (wscan - tsum);
+    if (g0 < ngrp4) {
+        uint32_t pos = rbase;
+        const uint32_t w0 = g0 << 2;
+        if (gc0) {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) {
+                s_rank[w0 + u] = (uint16_t)pos;
+                uint32_t gw = s_gate[w0 + u];
+                const uint32_t col_hi = ((w0 + u) & (wpr - 1u)) << 5;
+                while (gw) {
+                    const uint32_t bit = (uint32_t)__ffs((int)gw) - 1u;
+                    gw &= gw - 1u;
+                    s_buf.pos[pos++] = (uint16_t)(col_hi | bit);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) s_rank[w0 + u] = (uint16_t)pos;
+        }
+    }
+    if (K == 2u && (g0 + 1u) < ngrp4) {
+        uint32_t pos = rbase + gc0;
+        const uint32_t w1 = (g0 + 1u) << 2;
+        if (gc1) {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) {
+                s_rank[w1 + u] = (uint16_t)pos;
+                uint32_t gw = s_gate[w1 + u];
+                const uint32_t col_hi = ((w1 + u) & (wpr - 1u)) << 5;
+                while (gw) {
+                    const uint32_t bit = (uint32_t)__ffs((int)gw) - 1u;
+                    gw &= gw - 1u;
+                    s_buf.pos[pos++] = (uint16_t)(col_hi | bit);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) s_rank[w1 + u] = (uint16_t)pos;
+        }
+    }
+
+    /* Piggyback sparse warp-tier cutoff search on the same barrier. */
+    if (tid == 0u) {
+        uint32_t lo = nwrp;
+        uint32_t wcut = I >> SPARSE_WRP_SHIFT;
+        if (wcut > SS_WARP_CUT_MAX) wcut = SS_WARP_CUT_MAX;
+        if (wcut > 256u && nsplit > nwrp) {
+            uint32_t hi = nsplit;
+            while (lo < hi) {
+                const uint32_t mid = (lo + hi) >> 1;
+                if (sp[mid] < wcut) lo = mid + 1u;
+                else hi = mid;
+            }
+        }
+        s_warp[19] = lo;
+    }
+
+    /* Piggyback tiny-prime setup ([0, ntiny_lim)) on the same barrier.
+     * For col < 65536 and 2 <= mm <= 65535, inv = ceil(2^32 / mm) gives exact
+     * floor(col / mm) = __umulhi(col, inv) with no correction step. */
+    if (warp < (uint32_t)NROWS) {
+        const uint32_t rr = warp;
+        const uint32_t jr = j0 + rr;
+        const int evenrow_r = sieve_skip && !(jr & 1u);
+        uint32_t c0 = 0u, mm = 0u, lp = 0u;
+        if (nsmall && lane < ntiny_lim) {
+            c0 = ss_setup(lane, sp, srt, sg, smag, jr, -Ihalf, kshift, evenrow_r, &mm);
+            if (mm) lp = slp[lane];
+        }
+        uint32_t badd = (mm == 1u) ? lp : 0u;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            badd += __shfl_down_sync(0xFFFFFFFFu, badd, off);
+        if (lane == 0u) s_base_add[rr] = badd;
+
+        const uint32_t act = __ballot_sync(0xFFFFFFFFu, mm >= 2u);
+        if (mm >= 2u) {
+            const uint32_t slot = rr * 32u + (uint32_t)__popc(act & ((1u << lane) - 1u));
+            s_tiny_c0mm[slot] = c0 | (mm << 16);
+            s_tiny_inv[slot]  = (uint32_t)((0x100000000ull + mm - 1u) / mm);
+            s_tiny_lp[slot]   = (uint16_t)lp;
+        }
+        if (lane == 0u) s_ntiny[rr] = (uint32_t)__popc(act);
+    }
+    __syncthreads();
+
+    const uint32_t ns0 = (NROWS == 2) ? (uint32_t)s_rank[wpr] : ns_tot;
+
+    /* ---- Phase 1: compacted norm init + tiny-prime register accumulation ----
+     * One survivor per thread halves tail imbalance at the Phase-1 barrier
+     * (especially on 2-row blocks with ns_tot ~ 600-1400). Writes uint16_t sum
+     * directly over s_buf.pos[idx] (little-endian alias of s_buf.sum[idx>>1]). */
+    auto init_sparse = [&](auto degc) {
+        constexpr int DEG = decltype(degc)::value;
+        for (uint32_t idx = tid; idx < ns_tot; idx += nth) {
+            const uint32_t col = s_buf.pos[idx];
+            const uint32_t rr  = (NROWS == 2 && idx >= ns0) ? 1u : 0u;
+            const uint32_t t   = sparse_norm_eval<DEG>(N, (int32_t)col - Ihalf,
+                                                       j0 + rr, CINIT);
+            uint32_t val = (CINIT - t) + s_base_add[rr];
+            const uint32_t nt = s_ntiny[rr];
+            const uint32_t tb = rr * 32u;
+            for (uint32_t k = 0; k < nt; k++) {
+                const uint32_t cm  = s_tiny_c0mm[tb + k];
+                const uint32_t c0  = cm & 0xFFFFu;
+                const uint32_t mm  = cm >> 16;
+                const uint32_t inv = s_tiny_inv[tb + k];
+                if (col - __umulhi(col, inv) * mm == c0)
+                    val += s_tiny_lp[tb + k];
+            }
+            s_buf.pos[idx] = (uint16_t)val;
+        }
+    };
+    /* Side 0 is degree 1 on every standard GNFS/SNFS job; specialise deg 1
+     * and keep the generic loop for higher-degree side-0 polynomials so ptxas
+     * holds 40 registers without spilling the 2-row instance. */
+    if (N.deg == 1) init_sparse(deg_c<1>{});
+    else            init_sparse(deg_c<0>{});
+    __syncthreads();
+
+    /* ---- Phase 2: batched serpentine warp tier ([ntiny_lim, nwrp_sp)) &
+     * dynamic warp-stolen thread tier ([nwrp_sp, nsmall)) -- keeps 32-wide
+     * parallel ss_setup while eliminating the 33-40% barrier tail. */
+    if (nsmall) {
+        const uint32_t nwrp_sp = s_warp[19];
+        const uint32_t nwarps = 16u;
+        if (ntiny_lim < nwrp_sp) {
+            const uint32_t w_even = warp;
+            const uint32_t w_odd  = (nwarps - 1u) - warp;
+            const uint32_t my_w   = (lane & 1u) ? w_odd : w_even;
+            #pragma unroll
+            for (uint32_t rr = 0; rr < (uint32_t)NROWS; rr++) {
+                const uint32_t jr = j0 + rr;
+                const int evenrow_r = sieve_skip && !(jr & 1u);
+                const uint32_t w_off = rr * wpr;
+                for (uint32_t base = 0; ; base += 32u) {
+                    const uint32_t b0 = ntiny_lim + base * nwarps;
+                    if (b0 >= nwrp_sp) break;
+                    const uint32_t e = b0 + lane * nwarps + my_w;
+                    uint32_t pk = 0u, lp = 0u;
+                    if (e < nwrp_sp) {
+                        uint32_t mm;
+                        const uint32_t c0 = ss_setup(e, sp, srt, sg, smag, jr, -Ihalf,
+                                                     kshift, evenrow_r, &mm);
+                        if (mm) { pk = c0 | (mm << 16); lp = slp[e]; }
+                    }
+                    const uint32_t left = (nwrp_sp - b0 + nwarps - 1u) / nwarps;
+                    const uint32_t ne = left < 32u ? left : 32u;
+                    for (uint32_t k = 0; k < ne; k++) {
+                        const uint32_t q  = __shfl_sync(0xFFFFFFFFu, pk, k);
+                        const uint32_t kl = __shfl_sync(0xFFFFFFFFu, lp, k);
+                        const uint32_t mm = q >> 16;
+                        if (!mm) continue;
+                        for (uint32_t c = (q & 0xFFFFu) + lane * mm; c < I; c += 32u * mm)
+                            sparse_add(s_gate, s_rank, s_buf.sum, w_off, c, kl);
+                    }
+                }
+            }
+        }
+
+        if constexpr (!SSTAIL) {
+            if (nsplit < nsmall) __trap();
+        }
+        /* Thread tier: static 512-prime stripes, coalesced per warp. Stripe 0
+         * reverses warp order so warp 15 takes the smallest thread-tier m
+         * while warp 0 carried the heaviest warp-tier m; remaining stripes run
+         * forward. Cuts 16-warp skew from ~60% to ~11% with zero atomics. */
+        const uint32_t tid_rev = ((15u - warp) << 5) | lane;
+        for (uint32_t base = nwrp_sp; base < nsmall; base += nth) {
+            const uint32_t e = base + ((base == nwrp_sp) ? tid_rev : tid);
+            if (e >= nsmall) continue;
+            const uint32_t lp = slp[e];
+            const uint32_t m = sp[e], g = sg[e], rt = srt[e];
+            const uint32_t mg = smag ? smag[e] : 0u;
+            uint32_t c0_0 = 0u, mm_0 = 0u, c0_1 = 0u, mm_1 = 0u;
+            if (g == 1u) {
+                uint32_t raw = (SSTAIL && e >= nsplit)
+                    ? ss_first<true>(m, rt, j0, -Ihalf, mg, kshift)
+                    : ss_first<false>(m, rt, j0, -Ihalf, mg, kshift);
+                c0_0 = raw; mm_0 = m;
+                if (sieve_skip && !(j0 & 1u)) {
+                    if (m & 1u) { if (!(c0_0 & 1u)) c0_0 += m; mm_0 = 2u * m; }
+                    else if (!(c0_0 & 1u)) mm_0 = 0u;
+                }
+                if constexpr (NROWS == 2) {
+                    raw += rt; if (raw >= m) raw -= m;
+                    c0_1 = raw; mm_1 = m;
+                    if (sieve_skip && !((j0 + 1u) & 1u)) {
+                        if (m & 1u) { if (!(c0_1 & 1u)) c0_1 += m; mm_1 = 2u * m; }
+                        else if (!(c0_1 & 1u)) mm_1 = 0u;
+                    }
+                }
+            } else {
+                if ((j0 % g) == 0u) {
+                    c0_0 = (SSTAIL && e >= nsplit)
+                        ? ss_first<true>(m, rt, j0 / g, -Ihalf, mg, kshift)
+                        : ss_first<false>(m, rt, j0 / g, -Ihalf, mg, kshift);
+                    mm_0 = m;
+                    if (sieve_skip && !(j0 & 1u)) {
+                        if (m & 1u) { if (!(c0_0 & 1u)) c0_0 += m; mm_0 = 2u * m; }
+                        else if (!(c0_0 & 1u)) mm_0 = 0u;
+                    }
+                }
+                if constexpr (NROWS == 2) {
+                    const uint32_t j1 = j0 + 1u;
+                    if ((j1 % g) == 0u) {
+                        c0_1 = (SSTAIL && e >= nsplit)
+                            ? ss_first<true>(m, rt, j1 / g, -Ihalf, mg, kshift)
+                            : ss_first<false>(m, rt, j1 / g, -Ihalf, mg, kshift);
+                        mm_1 = m;
+                        if (sieve_skip && !(j1 & 1u)) {
+                            if (m & 1u) { if (!(c0_1 & 1u)) c0_1 += m; mm_1 = 2u * m; }
+                            else if (!(c0_1 & 1u)) mm_1 = 0u;
+                        }
+                    }
+                }
+            }
+            if (mm_0) {
+                for (uint32_t c = c0_0; c < I; c += mm_0)
+                    sparse_add(s_gate, s_rank, s_buf.sum, 0u, c, lp);
+            }
+            if constexpr (NROWS == 2) {
+                if (mm_1) {
+                    for (uint32_t c = c0_1; c < I; c += mm_1)
+                        sparse_add(s_gate, s_rank, s_buf.sum, wpr, c, lp);
+                }
+            }
+        }
+    }
+
+    /* ---- Phase 3: bucket records across all NROWS * RPR regions ---- */
+    {
+        const uint32_t ncell = 1u << log_region;
+        const uint32_t rpr = 1u << (logI - log_region);
+        #pragma unroll
+        for (uint32_t rr = 0; rr < (uint32_t)NROWS; rr++) {
+            const uint32_t b_start = (r_base + rr) << (logI - log_region);
+            const uint32_t w_off = rr * wpr;
+            for (uint32_t q = 0; q < rpr; q++) {
+                const uint32_t b = b_start + q;
+                uint32_t cap;
+                const uint32_t *const rec = buckets + bklay_base(lay, b, &cap);
+                uint32_t n = cnt[b];
+                if (n > cap) n = cap;
+                const uint32_t col_base = q << log_region;
+                for (uint32_t i = tid; i < n; i += nth) {
+                    const uint32_t r  = rec[i];
+                    const uint32_t c  = col_base + (r & (ncell - 1u));
+                    const uint32_t lp = r >> 16;
+                    sparse_add(s_gate, s_rank, s_buf.sum, w_off, c, lp);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    /* ---- Phase 4: direct threshold scan over s_gate (no s_pos, no atomicOr,
+     * two fewer barriers; s_rank[w] gives exact starting compacted index). ---- */
+    uint32_t nlocal = 0u;
+    for (uint32_t w = tid; w < nw; w += nth) {
+        uint32_t gw = s_gate[w];
+        uint32_t out = 0u;
+        if (gw) {
+            uint32_t idx = s_rank[w];
+            do {
+                const uint32_t bit = (uint32_t)__ffs((int)gw) - 1u;
+                gw &= gw - 1u;
+                const uint32_t sw = s_buf.sum[idx >> 1];
+                const uint32_t v = (sw >> ((idx & 1u) * 16u)) & 0xFFFFu;
+                if (v >= THRESH) { out |= (1u << bit); nlocal++; }
+                idx++;
+            } while (gw);
+        }
+        survbits[wbase + w] = out;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        nlocal += __shfl_down_sync(0xFFFFFFFFu, nlocal, off);
+    if (lane == 0u && nlocal) atomicAdd(nsurv, nlocal);
 }
 
 /* ---- stage (c) level 1: shared-memory staged split into super-buckets -- */
@@ -1320,7 +2573,7 @@ struct dev_bufs {
     unsigned long long *nlost;
     plat_t   *plat;
     uint8_t  *out;
-    uint16_t *slice, *slice_logp;
+    uint8_t  *logp;          /* each entry's log, written into its bucket records */
     uint32_t *nsurv, *probe;
     uint16_t *dbg;
     uint32_t *sp, *srt, *sg;
@@ -1362,6 +2615,23 @@ static float time_kernel(cudaEvent_t a, cudaEvent_t b)
  * relations were non-primitive, and every one had q = 1 (mod 7) -- the
  * condition for that F to split completely.
  *
+ * ROW j = 0 IS DROPPED OUTRIGHT (finding 156). Its only primitive points are
+ * (+-1, 0), which give the same relation up to sign, so the row is worth at
+ * most one relation per special-q -- 12 in ~530K q at c135 -- and every one
+ * of them was emitted twice. Worse, a bucketed prime whose transformed root is
+ * projective hits only that row and gets no walk (k_transform), so trial
+ * division at (+-1, 0) never saw it and the cofactoriser could list two such
+ * primes as one composite "large prime". Dropping the row costs at most one
+ * relation per q and removes both faults; fixing its trial division instead
+ * would be more code for the same dozen relations.
+ *
+ * The drop comes after the gcd and q | b tests, and the points it drops are
+ * counted in *nrow0 rather than vanishing. Two readers need that count. The
+ * --other-bits print's "CADO-comparable" figure is the gcd-only population,
+ * which dumpcmp --and reproduces with (+-1, 0) in it. And the pipeline's
+ * "no survivors at this q" rule would otherwise turn a q whose only
+ * two-sided survivors were on row 0, which used to pass, into a fatal error.
+ *
  * The list carries BOTH the sieve index x and the pair (a,b). Emitting only
  * (a,b) would be the natural-looking choice and it is the wrong one: every
  * downstream stage -- resieve under either layout, trial division, the
@@ -1374,8 +2644,8 @@ static float time_kernel(cudaEvent_t a, cudaEvent_t b)
  */
 __device__ __forceinline__ uint32_t bgcd(uint32_t u, uint32_t v)
 {
-    /* gcd(u,0) = u, which is what makes j = 0 fall out correctly: only
-     * i = +-1 is primitive on that row. */
+    /* gcd(u,0) = u. k_intersect_compact drops row j = 0 before it gets here
+     * (finding 156), but the function stays a plain gcd. */
     if (!u) return v;
     if (!v) return u;
     int s = __ffs(u | v) - 1;
@@ -1394,8 +2664,9 @@ __device__ __forceinline__ uint32_t bgcd(uint32_t u, uint32_t v)
  * A: re-walk the factor base and test each hit against a hierarchical
  *    survivor filter. Touches no bucket memory at all.
  * B: stream the retained bucket array and keep the records that land on a
- *    survivor -- CADO's `purge`. Our 4 B record carries a slice index rather
- *    than a within-slice offset, so it cannot name the prime; that is a
+ *    survivor -- CADO's `purge`. Our 4 B record carries log p (finding 130;
+ *    a slice index before) rather than a within-slice offset, so it cannot
+ *    name the prime; that is a
  *    correctness gap, NOT a cost one. The memory traffic being measured here
  *    is exactly the traffic layout B would have, because the record is 4 B
  *    either way and every record is read exactly once.
@@ -1502,18 +2773,20 @@ __global__ void k_purge(const uint32_t *__restrict recs,
 }
 
 
-/* Slice cut for LAYOUT B. Two differences from fb_build_slices(), and both
- * are forced by the record format rather than chosen:
+/* Slice cut for LAYOUT B, a harness experiment with its own record format:
+ * the record's high 16 bits hold the offset WITHIN a slice, where production
+ * records hold the prime's log (finding 130). Both differences from how the
+ * production path used to slice are forced by that format:
  *
- *  - the cap is 65536, not 262144, because the record's high 16 bits hold the
- *    offset WITHIN the slice. CADO has the same constraint and asserts on it
+ *  - slices hold at most 65536 entries, because a 16-bit offset can address
+ *    no more. CADO has the same constraint and asserts on it
  *    (`fb.hpp:356`: size() <= numeric_limits<slice_offset_t>::max()).
  *  - the slice start indices are kept, because the fill is launched one slice
  *    at a time and the purge needs them to turn (slice, offset) back into a
  *    factor-base index.
  *
- * The tighter cap is what makes B's segment count ~3x the 39 that the looser
- * cut produces -- see the launch-cost discussion.
+ * The cap is what makes B's segment count ~3x the 39 that the production
+ * path's old 262,144-entry slices made -- see the launch-cost discussion.
  */
 static uint32_t build_slices_b(const fb_t *fb, uint32_t **starts_out)
 {
@@ -1631,7 +2904,8 @@ __global__ void k_intersect_compact(const uint32_t *__restrict A,
                                     unsigned long long *__restrict npre,
                                     uint32_t *__restrict twosided,
                                     unsigned long long *__restrict nqb,
-                                    uint32_t j_base)
+                                    uint32_t j_base,
+                                    uint32_t *__restrict nrow0)
 {
     const uint32_t Imask = (1u << logI) - 1;
     const int32_t  Ihalf = (int32_t)(1u << (logI - 1));
@@ -1671,6 +2945,13 @@ __global__ void k_intersect_compact(const uint32_t *__restrict A,
              * modulo per two-sided survivor, which is ~1 position in 400. */
             if (q > 1 && ((int64_t)i * a1 + (int64_t)j * b1) % q == 0) {
                 qbrej++;
+                continue;
+            }
+            /* row 0, after both tests: see "ROW j = 0 IS DROPPED OUTRIGHT"
+             * above. What reaches here is (+-1, 0), at most 2 per q, so the
+             * atomic is all but free; it is counted, not emitted. */
+            if (j == 0) {
+                if (nrow0) atomicAdd(nrow0, 1u);
                 continue;
             }
             keep |= 1u << k;
@@ -1769,29 +3050,55 @@ static int td_build_poly(tdpoly_t *T, const poly_t *P, int side)
  * instead of malloc/free-ing 85 KB on every q of a band. Returns the entry
  * count, or 0 with a message if the m*g invariant fails. */
 static uint32_t td_fill_small(const fb_t *fbs, const qlat_t *L, int logI,
-                              tdsmall_t *t)
+                              tdsmall_t *t, uint4 *t_fast = NULL,
+                              uint32_t *nfast_out = NULL)
 {
     const uint32_t Ihalf = 1u << (logI - 1);
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < fbs->n; i++) {
+    uint32_t nf = 0, ns = 0;
+    const uint32_t cap = fbs->n;
+    for (uint32_t i = 0; i < cap; i++) {
         uint32_t rt, g, m;
         if (FB_ISPOW(fbs, i)) continue;
-        m = pl_transform_enc(fbs->primes[i], fbs->roots[i],
-                             L->a0, L->a1, L->b0, L->b1, &rt, &g);
+        m = pl_transform_fast(fbs->primes[i], fbs->roots[i],
+                              L->a0, L->a1, L->b0, L->b1, &rt, &g);
         if (m * g != fbs->primes[i]) {          /* the invariant above */
             fprintf(stderr, "td_build_small: m*g != p at entry %u"
                             " (p=%u m=%u g=%u)\n", i, fbs->primes[i], m, g);
             return 0;
         }
-        t[n].m = m; t[n].rt = rt; t[n].g = g;
-        t[n].cst = Ihalf % m;
-        t[n].recip = bn_recip_u32(fbs->primes[i]);
-        td_magic_build(m, &t[n].magic, &t[n].sh);
-        n++;
+        tdsmall_t e;
+        e.m = m; e.rt = rt; e.g = g;
+        e.cst = Ihalf % m;
+        e.recip = bn_recip_u32(fbs->primes[i]);
+        td_magic_build(m, &e.magic, &e.sh);
+        if (t_fast && g == 1u && (m & 1u) != 0u && m >= 3u && m <= (1u << 30)) {
+            t[nf] = e;
+            const uint32_t nc = (e.cst == 0u) ? 0u : (m - e.cst);
+            t_fast[nf] = make_uint4(rt, nc, td_inv_odd32(m), 0xFFFFFFFFu / m);
+            nf++;
+        } else if (t_fast) {
+            t[cap - 1u - ns] = e;
+            ns++;
+        } else {
+            t[nf++] = e;
+        }
     }
+    if (t_fast && ns) {
+        const uint32_t tail = cap - ns;
+        for (uint32_t k = 0; k < ns / 2u; k++) {
+            tdsmall_t tmp = t[tail + k];
+            t[tail + k] = t[cap - 1u - k];
+            t[cap - 1u - k] = tmp;
+        }
+        if (tail != nf)
+            memmove(t + nf, t + tail, (size_t)ns * sizeof(tdsmall_t));
+    }
+    if (nfast_out) *nfast_out = t_fast ? nf : 0u;
+    const uint32_t n = nf + ns;
     if (getenv("TD_DUMP_SMALL")) {
         uint32_t c2 = 0;
-        fprintf(stderr, "td_fill_small: %u entries from %u fb rows; first 6:", n, fbs->n);
+        fprintf(stderr, "td_fill_small: %u entries (%u fast, %u slow) from %u fb rows; first 6:",
+                n, t_fast ? nf : 0u, ns, fbs->n);
         for (uint32_t i = 0; i < n && i < 6; i++)
             fprintf(stderr, " p=%u(m=%u,g=%u,rt=%u,magic=%u)",
                     t[i].m * t[i].g, t[i].m, t[i].g, t[i].rt, t[i].magic);
@@ -2684,28 +3991,29 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     CK(cudaMemcpy(D.primes, fb->primes, (size_t)fb->n * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(D.roots,  fb->roots,  (size_t)fb->n * 4, cudaMemcpyHostToDevice));
 
-    /* ---- slices: bucket record hint -> log p ---- */
-    uint16_t *hslice = NULL, *hlogp = NULL;
-    uint32_t nslice_pow2 = 1;
-    int32_t nslice_rc = fb_build_slices(fb, &hslice, &hlogp, &nslice_pow2);
-    if (nslice_rc < 0) {
-        report_slice_build_error();
+    /* ---- logs: each bucket record carries its prime's log (finding 130) ---- */
+    if (!fb->logp || !fb->n) {
+        fprintf(stderr, "run_bench: %s\n", fb->n ? "factor base has no log table"
+                : "no bucket-sieved primes (the factor base ends below --bkthresh)");
         cudaFree(D.primes); cudaFree(D.roots); cudaFree(D.plat);
         cudaFree(D.overflow); cudaFree(D.nproj); cudaFree(D.nlost);
         return -1;
     }
-    uint32_t nslice = (uint32_t)nslice_rc;
-    printf("  factor base cut into %u slices (padded to %u), log p in [%u,%u] bits\n",
-           nslice, nslice_pow2, hlogp[0], hlogp[nslice - 1]);
-    CK(cudaMalloc(&D.slice, (size_t)fb->n * 2));
-    CK(cudaMalloc(&D.slice_logp, (size_t)nslice_pow2 * 2));
-    CK(cudaMemcpy(D.slice, hslice, (size_t)fb->n * 2, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(D.slice_logp, hlogp, (size_t)nslice_pow2 * 2, cudaMemcpyHostToDevice));
+    {
+        uint32_t lo = 255, hi = 0;
+        for (uint32_t k = 0; k < fb->n; k++) {
+            if (fb->logp[k] < lo) lo = fb->logp[k];
+            if (fb->logp[k] > hi) hi = fb->logp[k];
+        }
+        printf("  log p in [%u,%u], carried in each bucket record\n", lo, hi);
+    }
+    CK(cudaMalloc(&D.logp, (size_t)fb->n));
+    CK(cudaMemcpy(D.logp, fb->logp, (size_t)fb->n, cudaMemcpyHostToDevice));
 
     /* ---- small primes: transform on the host (a few thousand entries) and
      * split into the three load-balance tiers. Entries arrive sorted by p, so
      * the tier boundaries are just two indices. ---- */
-    uint32_t nsmall = 0, nblk = 0, nwrp = 0, nsplit = 0;
+    uint32_t nsmall = 0, nblk = 0, nwrp = 0, nsplit = 0, nfold = 0, ntab = 0;
     uint32_t *hsp = NULL, *hsrt = NULL, *hsg = NULL; uint16_t *hslp = NULL;
     uint32_t *hsmag = NULL;
     /* per-q HOST work, billed separately: it is invisible to cudaEvent timing
@@ -2727,7 +4035,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         h_ms_transform = host_ms();
         for (i = 0; i < fbs->n; i++) {
             uint32_t q = fbs->primes[i], r = fbs->roots[i], rt, g, m;
-            m = pl_transform_enc(q, r, L->a0, L->a1, L->b0, L->b1, &rt, &g);
+            m = pl_transform_fast(q, r, L->a0, L->a1, L->b0, L->b1, &rt, &g);
             if (g > 1) nrow++;
             if (r >= q) nprj++;
             hsp[k] = m; hsrt[k] = rt; hsg[k] = g;
@@ -2761,8 +4069,11 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
              * stable, and ties in m are common (many entries share a modulus).
              * Stability keeps the output bit-identical to the old code, which
              * is what makes the bitmap regression test meaningful. */
+            const int fold = cfg->tiny_fold, tab = cfg->tiny_table;
             std::stable_sort(idx, idx + nsmall,
-                             [hsp](uint32_t a, uint32_t b) { return hsp[a] < hsp[b]; });
+                             [hsp, fold, tab](uint32_t a, uint32_t b) {
+                                 return ss_order_before(hsp[a], hsp[b], fold, tab);
+                             });
             for (i = 0; i < nsmall; i++) {
                 uint32_t s = idx[i];
                 tp[i] = hsp[s]; trt[i] = hsrt[s]; tg[i] = hsg[s]; tlp[i] = hslp[s];
@@ -2779,8 +4090,18 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
          * building them earlier would mean permuting them too, for no gain.
          * And after the tiers, because the thread tier's two-step range
          * starts at nsplit and each magic is proved for the form its index
-         * gets (ss_bound_ok). */
-        ss_tiers(hsp, nsmall, &nblk, &nwrp);
+         * gets (ss_bound_ok). The sort put --tiny-fold's and --tiny-table's
+         * entries first, as the pipeline's does, so --verify's cell parity and
+         * the survivor-bitmap gates run the fold and the tables -- all of both
+         * except --sieve-skip's even-row rule: this harness passes sieve_skip
+         * 0, so the even-row branches of ss_fold_word and of the tables (steps
+         * 6, 10, 18, 14 in a table) are covered only by relation-level
+         * identity (abcheck's pipeline cases, the 2,1147+ runs of findings
+         * 129-131); ss_tab_set_ok checks the periods at compile time. The
+         * rule therefore leaves out the 3/4 even-row factor here. */
+        nfold = ss_fold_count(hsp, nsmall, cfg->tiny_fold);
+        ntab = ss_tab_count(hsp, hsg, nsmall, nfold, cfg->tiny_table, 0);
+        ss_tiers(hsp, nsmall, cfg, &nblk, &nwrp);
         nsplit = ss_two_step_from(hsp, nsmall, nwrp, cfg->J, cfg->logI);
         for (i = 0; i < nsmall; i++)
             ss_magic_build(hsp[i],
@@ -2810,8 +4131,14 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
             printf("  small sieve: %u entries (%u block-tier m<%u, %u warp-tier m<%u,"
                    " %u thread-tier), %u with a row divisor, %u projective,"
                    " %.3e updates\n",
-                   nsmall, nblk, SS_BLOCK_CUT, nwrp - nblk, SS_WARP_CUT,
+                   nsmall, nblk, ss_block_cut(cfg), nwrp - nblk, ss_warp_cut(cfg),
                    nsmall - nwrp, nrow, nprj, upd);
+            if (nfold)
+                printf("  --tiny-fold: %u block-tier entries (power-of-two m <= 32)"
+                       " added at init, not walked\n", nfold);
+            if (ntab)
+                printf("  --tiny-table: %u block-tier entries (m = 3, 5, 7, 9)"
+                       " added at init from two tables, not walked\n", ntab);
         }
     }
 
@@ -2840,7 +4167,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
 
     int blocks = cfg->blocks ? cfg->blocks : 48 * 6;
     /* Fill's grid is absolute, not per-SM -- see FILL_BLOCKS_DEFAULT. */
-    const int fblocks = cfg->fill_blocks ? cfg->fill_blocks : FILL_BLOCKS_DEFAULT;
+    const int fblocks = fill_blocks_auto(cfg);
     const int fthreads = cfg->fill_threads ? cfg->fill_threads : FILL_THREADS_DEFAULT;
     float t_trans = 0, t_fill = 0, t_l1 = 0, t_l2 = 0;
 
@@ -2886,10 +4213,14 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
 
     uint32_t cap = 0;               /* records per region, set by the fill path */
     if (cfg->fill_mode == FILL_ATOMIC) {
-        cap = (uint32_t)(est / nregion) + 256;
+        cap = (uint32_t)(est / nregion) + BKLAY_MARGIN;
         size_t need = (size_t)nregion * cap * cfg->record_bytes;
         printf("  single-level: %u buckets x cap %u x %d B = %.2f GB\n",
                nregion, cap, cfg->record_bytes, need / 1073741824.0);
+        /* k_fill_atomic and k_apply address a slot in 32 bits (bklay_base) */
+        if (!bklay_fits(bklay_uniform(cap), nregion)) {
+            printf("  SKIP: 2^32 or more bucket slots\n"); return 1;
+        }
         if (need + 64u * 1024 * 1024 > freeB) {
             printf("  SKIP: does not fit in free device memory\n"); return 1;
         }
@@ -2903,16 +4234,16 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     do {                                                                     \
         if (cfg->record_bytes == 2)                                          \
             k_fill_atomic<2, false><<<(GRID), fthreads, 0, (STREAM)>>>(      \
-                (PLAT), D.slice, fb->n, xmax, cfg->logI, log_region,         \
-                (CUR), (OUT), cap, (OVF), NULL, NULL, 0, 0u);                       \
+                (PLAT), D.logp, fb->n, xmax, cfg->logI, log_region,          \
+                (CUR), (OUT), bklay_uniform(cap), (OVF), NULL, NULL, 0, 0u);                       \
         else if (cfg->record_bytes == 4)                                     \
             k_fill_atomic<4, false><<<(GRID), fthreads, 0, (STREAM)>>>(      \
-                (PLAT), D.slice, fb->n, xmax, cfg->logI, log_region,         \
-                (CUR), (OUT), cap, (OVF), NULL, NULL, 0, 0u);                       \
+                (PLAT), D.logp, fb->n, xmax, cfg->logI, log_region,          \
+                (CUR), (OUT), bklay_uniform(cap), (OVF), NULL, NULL, 0, 0u);                       \
         else                                                                 \
             k_fill_atomic<8, false><<<(GRID), fthreads, 0, (STREAM)>>>(      \
-                (PLAT), D.slice, fb->n, xmax, cfg->logI, log_region,         \
-                (CUR), (OUT), cap, (OVF), NULL, NULL, 0, 0u);                       \
+                (PLAT), D.logp, fb->n, xmax, cfg->logI, log_region,          \
+                (CUR), (OUT), bklay_uniform(cap), (OVF), NULL, NULL, 0, 0u);                       \
     } while (0)
 
         cudaEventRecord(e2);
@@ -2960,7 +4291,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
          * WHAT THE WORKSPACES DO AND DO NOT MODEL. Each gets its own plat,
          * cursor and bucket arrays, so the concurrent arm streams N x 42 B per
          * entry from DISTINCT addresses -- sharing one plat would hand it an
-         * L2 advantage no pair of real special-q enjoys. `slice` stays shared
+         * L2 advantage no pair of real special-q enjoys. `logp` stays shared
          * because two real q on one factor base share it too. But the copies
          * hold IDENTICAL plat values, and the values are the walk: two real q
          * would write different per-region distributions, while these march
@@ -3219,7 +4550,8 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         } else {
             const int CB = cfg->cell_bits;
             const uint32_t ncell = 1u << log_region;
-            const size_t smem = (size_t)ncell * CB / 8 + (size_t)nslice_pow2 * 2;
+            const size_t smem = k_apply_smem(log_region, CB,
+                                             cfg->tiny_table && cfg->small_sieve && nsmall);
             const uint32_t maxsurv = 1u << 22;
             /* gate 5: the one position whose pipeline-produced cell we read back */
             const uint32_t probe_x = (cfg->probe_j != 0xFFFFFFFFu)
@@ -3255,7 +4587,8 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                    " %d threads, %s, norm=%s\n",
                    nregion, ncell, CB, smem, athr,
                    cfg->apply_atomic ? "smem atomicAdd" : "PLAIN (racy probe)",
-                   cfg->norm_mode == NORM_CONST ? "const" : "horner");
+                   cfg->norm_mode == NORM_CONST ? "const"
+                   : cfg->norm_mode == NORM_INTERP ? "interp" : "horner");
             if (smem > optin_smem_limit) {
                 printf("  SKIP: %zu B exceeds this device's %zu B opt-in"
                        " shared-memory limit\n", smem, optin_smem_limit);
@@ -3277,14 +4610,15 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                     if (D.survbits)                                            \
                         CK(cudaMemset(D.survbits, 0, (size_t)nbitword * 4));   \
                     k_apply<CBV, AT, NM, false, ST><<<nregion, athr, smem>>>(  \
-                        (const uint32_t *)D.out, D.cursor, cap,                \
-                        cfg->logI, log_region, D.slice_logp, nslice_pow2,      \
+                        (const uint32_t *)D.out, D.cursor, bklay_uniform(cap), \
+                        cfg->logI, log_region,                                 \
                         N, CINIT, CINIT - BOUND, tconst, D.dumpbuf,            \
                         D.nsurv,                                               \
                         D.dbg, dbgreg, D.sp, D.srt, D.sg, D.slp,             \
                         D.smag,                                               \
-                        nsmall, nblk, nwrp, nsplit, probe_x, D.probe,          \
-                        D.survbits, cfg->not_both_even, 0, 0u);                   \
+                        nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x,      \
+                        D.probe,                                               \
+                        D.survbits, cfg->not_both_even, 0, 0u, NULL);             \
                 }                                                              \
                 cudaEventRecord(e4);                                           \
                 CK(cudaEventSynchronize(e4));                                  \
@@ -3295,7 +4629,12 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
             if (CB == 16) {
                 if (cfg->apply_atomic) {
                     if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(16, 1, NORM_CONST, true);
-                    else if (ss_needs_tail(nsplit, nsmall))
+                    else if (cfg->norm_mode == NORM_INTERP) {
+                        if (ss_needs_tail(nsplit, nsmall))
+                            LAUNCH_APPLY(16, 1, NORM_INTERP, true);
+                        else
+                            LAUNCH_APPLY(16, 1, NORM_INTERP, false);
+                    } else if (ss_needs_tail(nsplit, nsmall))
                                                       LAUNCH_APPLY(16, 1, NORM_HORNER, true);
                     else                              LAUNCH_APPLY(16, 1, NORM_HORNER, false);
                 } else {
@@ -3354,7 +4693,8 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                         CK(cudaMalloc(&d_x, (size_t)icap * 4));
                         CK(cudaMalloc(&d_a, (size_t)icap * 8));
                         CK(cudaMalloc(&d_b, (size_t)icap * 8));
-                        CK(cudaMalloc(&d_n, 4));   CK(cudaMemset(d_n, 0, 4));
+                        /* d_n[1]: the row-0 points the kernel drops */
+                        CK(cudaMalloc(&d_n, 8));   CK(cudaMemset(d_n, 0, 8));
                         CK(cudaMalloc(&d_pre, 8)); CK(cudaMemset(d_pre, 0, 8));
                         CK(cudaMalloc(&d_qb, 8));  CK(cudaMemset(d_qb, 0, 8));
                         CK(cudaMalloc(&d_two, (size_t)nbitword * 4));
@@ -3365,14 +4705,15 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                          * steady-state per-q price. Report the best. */
                         t_isect = 1e30f;
                         for (int rep = 0; rep < 3; rep++) {
-                            CK(cudaMemset(d_n, 0, 4));
+                            CK(cudaMemset(d_n, 0, 8));
                             CK(cudaMemset(d_pre, 0, 8));
                             CK(cudaMemset(d_qb, 0, 8));
                             cudaEventRecord(e3);
                             k_intersect_compact<1, false><<<blocks, cfg->threads>>>(
                                 D.survbits, dother, nbitword, cfg->logI,
                                 L->a0, L->a1, L->b0, L->b1, (int64_t)L->q,
-                                d_x, d_a, d_b, icap, d_n, d_pre, d_two, d_qb, 0u);
+                                d_x, d_a, d_b, icap, d_n, d_pre, d_two, d_qb, 0u,
+                                d_n + 1);
                             cudaEventRecord(e4);
                             CK(cudaEventSynchronize(e4));
                             CK(cudaGetLastError());
@@ -3384,21 +4725,28 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                         CK(cudaMemcpy(&hn, d_n, 4, cudaMemcpyDeviceToHost));
                         CK(cudaMemcpy(&hpre, d_pre, 8, cudaMemcpyDeviceToHost));
                         CK(cudaMemcpy(&hqb, d_qb, 8, cudaMemcpyDeviceToHost));
+                        uint32_t hr0 = 0;
+                        CK(cudaMemcpy(&hr0, d_n + 1, 4, cudaMemcpyDeviceToHost));
 
                         printf("\n  intersect+gcd+compact vs %s\n", cfg->other_bits);
                         printf("  %-26s %8llu\n", "two-sided, pre-gcd",
                                (unsigned long long)hpre);
                         /* THIS is the number to compare against dumpcmp --and
                          * and CADO's after_sieve: both apply the gcd(i,j) test
-                         * and nothing else. */
+                         * and nothing else. The q | b and row-0 drops come
+                         * after it, so both are added back. */
+                        const unsigned long long hprim =
+                            (unsigned long long)hn + hqb + hr0;
                         printf("  %-26s %8llu  (%.1f%% of pre-gcd survive)"
                                "  <- CADO-comparable\n",
-                               "primitive gcd(i,j)=1",
-                               (unsigned long long)hn + hqb,
-                               hpre ? 100.0 * (hn + hqb) / (double)hpre : 0.0);
+                               "primitive gcd(i,j)=1", hprim,
+                               hpre ? 100.0 * hprim / (double)hpre : 0.0);
                         printf("  %-26s %8llu  (q | b: (a,b) = q*(a',b'),"
                                " finding 68)\n",
                                "  of which dropped", (unsigned long long)hqb);
+                        printf("  %-26s %8u  (row j = 0, (+-1, 0):"
+                               " finding 156)\n",
+                               "  of which dropped", hr0);
                         printf("  %-26s %8u\n", "emitted", hn);
                         if (hn > icap)
                             printf("  ** OVERFLOW: %u > cap %u, list truncated\n", hn, icap);
@@ -3542,10 +4890,9 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                             float tfillB = 1e30f, tpurgeB = 1e30f;
 
                             printf("\n  --- layout B, built ---\n");
-                            printf("  slices at the 65536 cap: %u  (the 262144 cut"
-                                   " gives %u, but a 16-bit within-slice offset\n"
-                                   "    cannot address it -- CADO asserts the same"
-                                   " bound at fb.hpp:356)\n", nsl, nslice);
+                            printf("  slices at the 65536 cap: %u  (a 16-bit within-slice"
+                                   " offset cannot address more -- CADO asserts the\n"
+                                   "    same bound at fb.hpp:356)\n", nsl);
                             CK(cudaMalloc(&d_starts, (size_t)(nsl + 1) * 4));
                             CK(cudaMemcpy(d_starts, hstarts, (size_t)(nsl + 1) * 4,
                                           cudaMemcpyHostToDevice));
@@ -3759,7 +5106,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                               cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(hgpu, D.dbg, (size_t)ncell * 2, cudaMemcpyDeviceToHost));
                 uint32_t nr = hcnt[dbgreg] > cap ? cap : hcnt[dbgreg];
-                uint32_t rs = verify_apply_region(hrec, nr, hlogp, &N, cfg->logI,
+                uint32_t rs = verify_apply_region(hrec, nr, &N, cfg->logI,
                         log_region, dbgreg, cfg->norm_mode, CINIT, tconst,
                         hsp, hsrt, hsg, hslp, nsmall, href);
                 uint32_t bad = 0, first = 0xFFFFFFFFu;
@@ -3814,7 +5161,6 @@ after_apply:
             printf("  %-26s %8.2f\n", "ns per record (apply)", t_apply * 1e6 / landed);
     }
 
-    free(hslice); free(hlogp);
     if (hsp)  cudaFreeHost(hsp);
     if (hsrt) cudaFreeHost(hsrt);
     if (hsmag) cudaFreeHost(hsmag);
@@ -3822,7 +5168,7 @@ after_apply:
     if (hslp) cudaFreeHost(hslp);
     cudaFree(D.primes); cudaFree(D.roots); cudaFree(D.plat); cudaFree(D.cursor);
     cudaFree(D.out); cudaFree(D.overflow); cudaFree(D.nproj); cudaFree(D.nlost);
-    cudaFree(D.l1); cudaFree(D.l1cnt); cudaFree(D.slice); cudaFree(D.slice_logp);
+    cudaFree(D.l1); cudaFree(D.l1cnt); cudaFree(D.logp);
     cudaFree(D.nsurv); cudaFree(D.dbg); cudaFree(D.probe);
     cudaFree(D.smag);
     cudaFree(D.sp); cudaFree(D.srt); cudaFree(D.sg); cudaFree(D.slp); cudaFree(D.dumpbuf); cudaFree(D.survbits);

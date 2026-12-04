@@ -93,15 +93,6 @@ static inline int fb_log_delta_checked(uint32_t p, int nexp, int oldexp,
     return 0;
 }
 
-/* Build the bucket-record slice map. Each record carries a 16-bit slice ID,
- * so at most 65,536 slices can be represented. On success, returns the actual
- * slice count and allocates both output arrays for the caller to free. The log
- * table is zero-padded to a power of two for the device-side mask. With valid
- * output arguments, failure returns -1, leaves both pointers NULL and
- * nslice_pow2 zero, and sets errno. */
-int32_t fb_build_slices(const fb_t *fb, uint16_t **slice_out,
-                        uint16_t **logp_tab_out, uint32_t *nslice_pow2);
-
 /* The root transform is only valid for prime-power moduli; these keep that
  * assumption honest. fb_check_prime_powers returns the first bad index, or -1. */
 int     fb_is_prime_power(uint32_t q);
@@ -511,44 +502,57 @@ int  bench_boinc_finish(enum bench_outcome outcome, int status);
 #define CF_LMAX 4
 #endif
 #if CF_LMAX != 3 && CF_LMAX != 4
-#error "CF_LMAX must be 3 (96-bit cofactors) or 4 (128-bit)"
+#error "CF_LMAX must be 3 (96-bit cofactors) or 4 (up to 127-bit)"
 #endif
-/* 2 limbs is back for a side whose mfb fits 64 bits -- the rational side of
- * most GNFS jobs (lpbr <= 32, mfbr <= 64). It was the rational side's width
- * until lpb 33 needed a third limb; keeping 3 for everything cost those jobs
- * a Montgomery multiply half again as wide on every rho step. */
+/* 2 limbs for a side whose mfb fits 64 bits -- the rational side of most GNFS
+ * jobs (lpbr <= 32, mfbr <= 64). It was the rational side's width until lpb 33
+ * needed a third limb; keeping 3 for everything cost those jobs a Montgomery
+ * multiply half again as wide on every rho step and every ECM curve. Rho and
+ * ECM are Montgomery-domain algorithms whose sequence does not depend on
+ * R = 2^(32L), so the narrower width changes the cost and nothing else. */
 #define CF_LMIN 2
 
+/* The widest residual, in bits, that an L-limb width's ARITHMETIC accepts --
+ * not always the 32*L bits it stores. mz_mul<4>'s even/odd product needs the
+ * modulus below R/2 = 2^127 (cofac.cuh, "THE BOUND"); mz_mul<3> keeps a carry
+ * word and takes the full 96. Every fit test and mfb bound goes through this,
+ * so the two can never disagree. A macro as well as a function because the
+ * device-side fit tests need it as a constant and this header is also C. */
+#define CF_WIDTH_BITS(L) ((L) == 4 ? 127u : 32u * (uint32_t)(L))
+static inline uint32_t cf_width_bits(int L)
+{
+    return CF_WIDTH_BITS(L);
+}
+
 /* Narrowest width that can hold an mfb-bit residual, or 0 if this build has
- * none. Not `(mfb + 31) / 32` clamped up: there is no 1-limb instantiation,
- * so the answer is never below CF_LMIN. */
+ * none. Not `(mfb + 31) / 32` clamped up: there is no 1-limb instantiation, so
+ * the answer is never below CF_LMIN. The 3 rung is spelled out rather than
+ * derived because CF_LMIN and CF_LMAX are the two ends of the build's range
+ * and 3 is neither once CF_LMIN is 2. */
 static inline int cf_limbs_for_mfb(uint32_t mfb)
 {
-    if (mfb <= 32u * CF_LMIN) return CF_LMIN;
-    if (mfb <= 32u * 3u) return 3;
-    if (mfb <= 32u * CF_LMAX) return CF_LMAX;
+    if (mfb <= cf_width_bits(CF_LMIN)) return CF_LMIN;
+    if (mfb <= cf_width_bits(3)) return 3;
+    if (mfb <= cf_width_bits(CF_LMAX)) return CF_LMAX;
     return 0;
 }
 
 
 /* ---- cofactorisation METHOD, per side ----------------------------------- *
  *
- * Measured (RESULTS finding 70), cheapest configuration of each method that
- * reaches saturated relation yield, both swept from below:
+ * AUTO is ECM on every side since 2026-10-21 (RESULTS finding 125). Finding 70
+ * had rho winning 2LP by ~1.1x and ECM winning 3LP by 2-4x, so AUTO used to
+ * pick per side by large-prime count. Two things moved since: the PTX carry
+ * chains in cofac.cuh sped ECM up ~2.7x and rho ~1.8x, and finding 70 had
+ * priced 2LP only at lpb 29/30. Swept over lpb 29-35 at the effort below, ECM
+ * beats rho at 2LP too, by 1.2x at lpb 29 rising to 3.3x at 35, at the same
+ * relations.
  *
- *   2LP  (mfb ~ 2*lpb)      rho 2.4-2.8 ms/q vs ECM 2.6-3.2   -> rho, by ~1.1x
- *   3LP  (mfb ~ 3*lpb - 3)  ECM 12.6-394     vs rho 28-1226   -> ECM, by 2-4x
- *
- * The discriminant is the LARGE-PRIME COUNT, not lpb: at 2LP one split of a
- * semiprime costs rho ~sqrt(2^lpb) on a data-dependent cost, so easy lanes
- * exit early; at 3LP two successive splits of a much larger composite make rho
- * pay that square root twice while ECM's B1 barely moves.
- *
- * Per side, because a real job is usually one of each -- AS276 is 2LP rational
- * and 3LP algebraic -- so a per-job choice is wrong on one side of nearly
- * every job.
+ * The per-side machinery stays: --cof-rho still forces rho, the run still
+ * prints what each side resolved to, and the ECM parameters below still
+ * depend on each side's shape.
  */
-#define COF_METHOD_AUTO (-1)   /* per side, by the rule below       */
+#define COF_METHOD_AUTO (-1)   /* ECM on every side (finding 125)  */
 #define COF_METHOD_RHO    0    /* --cof-rho:  force rho, both sides */
 #define COF_METHOD_ECM    1    /* --cof-ecm:  force ECM, both sides */
 
@@ -558,50 +562,53 @@ static inline unsigned cof_parts(unsigned mfb, unsigned lpb)
     return lpb ? (mfb + lpb - 1u) / lpb : 0u;
 }
 
-/* AND BY lpb AT THE TOP: rho's sqrt(2^lpb) is what a 2LP split costs, and at
- * large lpb it is no longer cheap. Measured on the 2,1147+ SNFS job (lpbr 36,
- * mfbr 72, 2LP rational side), RTX 4090, 420 q: rho 31.6 ms/q on the rational
- * queue with 3,271 records stuck, ECM 11.5 ms/q with 7 -- 215.5 -> 202.7 ms/q
- * wall and 33 more relations, none lost. Finding 70's rho win was at lpb 33.
- * 34 is unmeasured; 35 is the conservative cut. --cof-rho still forces rho. */
-#define COF_ECM_2LP_MIN_LPB 35u
+/* ECM effort for one side, from the 2026-10-21 sweep (finding 125): 8 curves
+ * per round over 4 rounds, B2 = 30*B1, and B1 on a sqrt(2) ladder that climbs
+ * one step every two bits of lpb, with a 3LP side one step above a 2LP side of
+ * the same lpb (a 3LP side as cof_is_3lp below decides):
+ *
+ *   lpb    29   30-31  32-33  34-35  36-37  38-39  40-41  42+
+ *   2LP   100    140    200    280    400    560    800  1120
+ *   3LP   140    200    280    400    560    800   1120  1120
+ *
+ * Measured on c135, c183 and the NFS@Home I16 at every lpb 29-36: within
+ * 0.067% of saturated yield, at 0.66-0.92x the ECM time of the rule it
+ * replaced (12 curves; B1 200 to lpb 33, 300 at 34-35, 500 at 36). One ladder
+ * step lower, or 6 curves instead of 8, costs 4-16x as many relations. lpb 37
+ * shares 36's row as 31, 33 and 35 share theirs (all measured); 38 and up
+ * continue the ladder unmeasured -- too high a B1 only costs time. The rounds
+ * are the pipeline's default 4; standalone --cofac defaults to 6 and so does a
+ * little more. */
+#define COF_AUTO_CURVES 8u
 
-static inline int cof_auto_method(unsigned mfb, unsigned lpb)
+/* The abort rule's default (cf_sched_t's abort_after, finding 126): every
+ * unresolved record on a 3LP ECM side gets this many rounds, and after that
+ * only records that have split once are run again. 2 rather than 3: in
+ * finding 126 it was the most relations per second on every job with a 3LP
+ * side, for 0.09-0.24% of relations against 3's 0.01-0.04%. */
+#define COF_AUTO_ABORT 2
+
+/* Can this side's cofactor need TWO splits -- is it a 3LP side? Both:
+ * mfb above 2*lpb (cof_parts >= 3), so a relation can carry three large
+ * primes; and mfb above 3*log2(lim), so three primes above the factor-base
+ * bound fit at all. ceil(mfb/lpb) alone calls lpb 31 / mfb 64 3LP, but with
+ * every prime above lim ~2^27 its cofactors are at most two primes: a 2LP side
+ * in all but name, where the abort rule would drop unsplit records that go on
+ * to split ~60% of the time. */
+static inline int cof_is_3lp(unsigned mfb, unsigned lpb, uint64_t lim)
 {
-    if (cof_parts(mfb, lpb) >= 3u) return COF_METHOD_ECM;
-    return lpb >= COF_ECM_2LP_MIN_LPB ? COF_METHOD_ECM : COF_METHOD_RHO;
+    return cof_parts(mfb, lpb) >= 3u && lim > 1u &&
+           3.0 * log2((double)lim) < (double)mfb;
 }
 
-/* B1 for a side's lpb, from the measured optima: 200 at lpb 31-33, 300 at
- * 34-35, 500 at 36 and above. Flat below 31 because 2LP runs rho anyway and
- * never consults this. B2 = 30*B1 and 12 curves held across the whole range. */
-static inline uint32_t cof_auto_b1(unsigned lpb)
+static inline uint32_t cof_auto_b1(int three_lp, unsigned lpb)
 {
-    if (lpb >= 36u) return 500u;
-    if (lpb >= 34u) return 300u;
-    return 200u;
+    static const uint32_t ladder[] = { 100u, 140u, 200u, 280u, 400u, 560u, 800u, 1120u };
+    unsigned k = lpb <= 29u ? 0u : (lpb - 28u) / 2u;   /* 29:0 30-31:1 ... 36-37:4 */
+    if (three_lp) k++;
+    if (k > 7u) k = 7u;
+    return ladder[k];
 }
-
-/* ECM stage 2's baby-step/giant-step modulus (cofac.cuh): 30, 60, 120 or 210.
- * The baby steps are the odd u < D/2 coprime to D, phi(D)/2 of them, and a
- * curve walks (B2-B1)/D giant steps. 210 measured best -- RTX 4090, ECM device
- * time vs 30: -22% on 2,1147+ (483 -> 70 giant steps), -18% on c187's
- * algebraic side, relations byte-identical on both. */
-#ifndef CF_ECM_D
-#define CF_ECM_D       210u
-#endif
-#if CF_ECM_D == 30 || CF_ECM_D == 60 || CF_ECM_D == 120
-#define CF_ECM_NBABY   (CF_ECM_D / 30u * 4u)          /* phi(D)/2: 4, 8, 16 */
-#elif CF_ECM_D == 210
-#define CF_ECM_NBABY   24u
-#else
-#error "CF_ECM_D must be 30, 60, 120 or 210"
-#endif
-/* Stage 2 runs only for B1 >= this, at every D. Its first giant step covers
- * primes above D/2, so with B1 < D/2 the primes in (B1, D/2] are folded into
- * stage 1 instead (cofac.cuh, cf_ecm_s2_lo) and every prime to B2 is still
- * covered. */
-#define CF_ECM_B1_MIN  30u
 
 /* ---- GPU entry points ------------------------------------------------- */
 
@@ -609,6 +616,15 @@ typedef struct {
     int      logI;          /* 15 for I15e */
     uint32_t J;             /* 16384 for I15e */
     uint32_t slab_j;        /* 0 = auto; otherwise force rows/slab (pipeline) */
+    /* --slab-vram: let run_pipeline raise the auto slab target to the
+     * largest that free VRAM allows (vram_model.h). OFF BY DEFAULT, and the
+     * default is the measurement, not caution: on a V100 (sm_70) the
+     * up-size costs 37% of wall and on an A10 (sm_86) 56%, with identical
+     * relations, while the RTX 4090 it was built on gained. Both losers have
+     * 6 MB of L2 against the 4090's 72 MB. A free-VRAM figure says what
+     * FITS; it does not say what is fast, and slab size is a card
+     * performance property -- bench/tune.sh is the mechanism for those. */
+    int      slab_vram;
     int      log_region;    /* bucket region = 2^log_region positions */
     int      record_bytes;  /* 2, 4 or 8 */
     int      fill_mode;     /* see FILL_* below */
@@ -627,7 +643,12 @@ typedef struct {
      * knee it is flat (<=1.7% to 9216 blocks on two of three cards), so
      * overshooting is cheap and undershooting is not. See RESULTS.md
      * finding 52. */
-    int      fill_blocks;   /* 0 = auto (FILL_BLOCKS_DEFAULT) */
+    int      fill_blocks;   /* 0 = auto (fill_blocks_auto()) */
+    /* This card's automatic grid for k_fill_atomic (tuned_card_defaults,
+     * --pipeline only; 0 = FILL_BLOCKS_DEFAULT). Kept apart from fill_blocks
+     * so 0 there still means "auto" at every launch site: k_fill_l1 has its
+     * own default and must not inherit this one. */
+    int      fill_blocks_card;
     int      fill_threads;  /* 0 = auto (FILL_THREADS_DEFAULT) */
     /* Item 1's decisive test, benchmark-only: run N independent fill
      * workspaces concurrently on N streams and compare against the same N
@@ -646,34 +667,36 @@ typedef struct {
      * sharing forbids. Off by default, and refused with a message rather than
      * silently when the second array does not fit. */
     int      fill_concurrent; /* 0 = sides run back to back (default) */
-    /* Flush the cross-q cofactor queue from a host thread on its own
-     * non-blocking stream, double-buffered, so the flush overlaps the sieving
-     * of the next special-q instead of stalling the q loop (after glas). On by
-     * default; --no-cof-async restores the inline flush. Same relations. */
-    int      cof_async;
-    /* --slab-fixed: the original fixed SLAB_PERF_REGIONS slab target instead
-     * of the largest one free VRAM admits. */
-    int      slab_fixed;
-    /* Resieve bucketed primes from the bucket records that survive to trial
-     * division (side 0 serial, both under --fill-concurrent) instead of
-     * re-walking their lattices. On by default; --no-bucket-resieve. */
-    int      bucket_resieve;
-    /* Serial arm: a second bucket array when VRAM allows, so side 1 also
-     * resieves from its records. On by default; --no-dual-bucket. */
-    int      dual_bucket;
+    /* --fill-rows N: bucketed moduli q < N*I are filled row by row in bands
+     * (k_fill_rows) instead of one thread walking all xmax/q of their hits,
+     * which is what sets k_fill_atomic's tail (finding 105 follow-up).
+     * Output-identical by construction. 0 = off; default 4 at logI <= 15, and
+     * at logI 16 the card's call (FILL_ROWS_I16_MIN_SMS: bench_main resolves
+     * -1 to FILL_ROWS_CARD, and that to 4 or 0 once the device is known).
+     * --fill-row-bands sets the bands per slab;
+     * 0 = one per FILL_ROW_RUN rows. */
+    int      fill_rows;
+    int      fill_row_bands;
+    /* --fill-merge (finding 150): on a one-slab plan the row tier and the walk
+     * run as ONE launch, k_fill_merged, their blocks interleaved. The walk is
+     * bound by L2 requests and the row tier by issue, so they share a card
+     * that two launches in turn do not (finding 148). The fill's row tier
+     * then reaches q < fill_merge_cut * I; --resieve-rows keeps --fill-rows'
+     * cut. Output-identical. Resolved in bench_main: on wherever the row tier
+     * is, except under --fill-concurrent; several slabs per q turn it off. */
+    int      fill_merge;
+    int      fill_merge_cut;    /* 0 = FILL_MERGE_CUT_DEFAULT */
+    /* --fill-skip57 (finding 148): fill also drops positions where 5 or 7
+     * divides both i and j, which k_intersect_compact's gcd test rejects
+     * anyway: ~5.5% of the records and gate probes. Needs --sieve-skip 2.
+     * Output-identical. -1 = on for several slabs per q, where fill sits on
+     * the sieve chain; on one-slab plans it cost up to 1% of wall. */
+    int      fill_skip57;
     /* --instances N (1..4) or auto (0): N whole pipelines on one GPU, each
      * on its own host thread and its own share of a bounded q range. The
      * request; what actually runs is `inst` below (NULL = one pipeline). */
     int      instances;
     struct pipe_inst_plan *inst;   /* run_pipeline fills a fresh band's split */
-    /* --fill-rows N: bucketed moduli q < N*I are filled row by row in bands
-     * (k_fill_rows) instead of one thread walking all xmax/q of their hits,
-     * which is what sets k_fill_atomic's tail (finding 105 follow-up).
-     * Output-identical by construction. 0 = off; default 4 at logI <= 15
-     * (bench_main resolves FILL_ROWS_UNSET). --fill-row-bands sets the bands per slab;
-     * 0 = one per FILL_ROW_RUN rows. */
-    int      fill_rows;
-    int      fill_row_bands;
     /* --resieve-rows: k_resieve_scatter's walk of the same --fill-rows tier
      * goes to k_resieve_rows, banded by row. Same (survivor, prime) pairs. */
     int      resieve_rows;
@@ -684,6 +707,52 @@ typedef struct {
      * --fill-concurrent, where an explicit --fill-gate is refused. */
     int      fill_gate;
     int      fill_gate_shift;
+    /* --resieve-scan (finding 118): side 0's resieve takes its (survivor,
+     * prime) pairs from its own gated bucket records instead of walking its
+     * factor base. Side 0's fill also stores each record's factor-base index,
+     * and after the intersection a scan copies out the records that landed on
+     * two-sided survivors. Output-identical by construction: under the gate
+     * those records ARE the walk's pairs. A slab whose index or pair list ran
+     * out of room is resieved by the walk instead. Needs the gate: default on
+     * with it, off without, and refused explicitly without it.
+     * --resieve-scan-cap is the most index slots a region has (0 = all of
+     * the bucket region's, finding 132) and --resieve-scan-pairs the pair
+     * list's first capacity (0 = PIPE_RS_PAIRS_INIT); both exist to drive the
+     * fallback and the growth in tests. */
+    int      resieve_scan;
+    uint32_t resieve_scan_cap, resieve_scan_pairs;
+    /* --norm-gate (findings 140-141): side 0's apply computes the log norm only
+     * where side 1 has a survivor; elsewhere the cell starts at 0, as a
+     * both-even one does, and the intersection discards it. Reads the gate's
+     * bitmap, so it needs the gate: default on with it, off without, and
+     * refused explicitly without it. Output-identical by construction. */
+    int      norm_gate;
+    /* --sparse-apply (row 53, finding 164): side 0's apply runs a row-wide
+     * sparse kernel over side 1's survivors (compacted norms, register
+     * tiny-prime checks, s_gate-filtered small-sieve/bucket adds, and
+     * out-of-line dense fallback for rows exceeding MAX_NS). Needs --norm-gate
+     * and a supported launch shape (logI in 12..16, region in 6..logI, 512
+     * apply threads): default on for sm_86 (Ampere), sm_89 (Ada) and sm_120
+     * (Blackwell, tuned_card_defaults), off elsewhere until timed on
+     * Turing/Hopper/A100; refused explicitly without --norm-gate or on an
+     * unsupported shape. Output-identical by
+     * construction. sparse_apply_default says the value came from the card
+     * default, not a flag. sparse_apply_rows: 0 = auto per slab from side 1's
+     * per-row survivor mean (<= SPARSE_APPLY_AUTO_2ROW -> 2-row,
+     * <= SPARSE_APPLY_AUTO_1ROW -> 1-row, else dense), 1 = force 1-row,
+     * 2 = force 2-row (1-row on odd-row slabs). */
+#define SPARSE_APPLY_LOGI_MIN       12
+#define SPARSE_APPLY_LOGI_MAX       16
+#define SPARSE_APPLY_REGION_MIN      6   /* matches apply_scan_stores<16> */
+#define SPARSE_APPLY_AUTO_2ROW   750.0
+#define SPARSE_APPLY_AUTO_1ROW  4200.0
+    int      sparse_apply;
+    int      sparse_apply_default;
+    int      sparse_apply_rows;
+    /* --row-cap (default; --no-row-cap): each bucket region holds its row
+     * class's share of the capacity, by the positions --sieve-skip keeps in
+     * its row (slab.h, bklay_t; finding 132). Output-identical. */
+    int      row_cap;
     /* --q-pipeline: the next unit of sieving is issued on its own stream
      * after this one's intersection -- the next slab of a slabbed q, or the
      * next q -- so it runs under this one's trial division, cofactorisation
@@ -693,6 +762,46 @@ typedef struct {
      * Output-identical by construction. Default on (bench_main resolves -1);
      * off under --fill-concurrent and --qspan. */
     int      q_pipeline;
+    /* --q-prep: where --q-pipeline prepares the next special-q -- before this
+     * q's last join (JOIN), during its trial division (TD), or TD only when
+     * the sieve has already finished by then and there is no wait to hide
+     * the work in (AUTO). Output-identical; finding 121. */
+    int      q_prep;        /* PIPE_QPREP_* */
+    /* --fill-ahead: under --q-pipeline, one slab per q, the next q's
+     * transforms and side-1 fill run as soon as it is prepared, on their own
+     * stream into a second bucket array, under this q's sieve and TD.
+     * Output-identical; finding 123. Default on wherever --q-pipeline is
+     * (bench_main resolves -1). */
+    int      fill_ahead;
+    /* --slab-fill-ahead: under --q-pipeline on a plan of several slabs per
+     * q, each slab's side-1 fill after the q's first runs beside the previous
+     * slab's side-1 apply, on a stream of the device's greatest priority,
+     * into a second bucket array and a fourth side-1 walk-cursor buffer
+     * (STATUS row 50, findings 158-160). Output-identical. -1 = this card's
+     * default, resolved by bench_main once the device is known: on only on
+     * the architecture where it won, sm_120 (the RTX 5070 -7.2% at I16,
+     * finding 160; the 5060 -4.44%, STATUS row 44; tuned_card_defaults),
+     * under --q-pipeline and with no row tier, whose kernels it does not
+     * confine; off elsewhere.
+     * slab_fill_default says the value came from that default, not a flag.
+     * slab_fill_blocks is its grid, 0 = SLAB_FILL_BLOCKS_DEFAULT scaled by
+     * the SM count: confined, because the full fill grid takes every block
+     * slot the apply frees and the apply stops (findings 148, 158). */
+    int      slab_fill_ahead;
+    int      slab_fill_default;
+    int      slab_fill_blocks;
+    /* Saved tuning (tuned.h): slab_fill_saved says slab_fill_ahead and its
+     * grid came from the file, so run_pipeline_impl's on/off line can say
+     * so; tuned_nslab is the applied entry's slabs per q (0 = no entry
+     * applied), for run_pipeline's check against the real plan. */
+    int      slab_fill_saved;
+    int      tuned_nslab;
+    /* --td-ahead: under --q-pipeline, TD's record pass and k_cof_enqueue are
+     * queued ahead of its counter readback, on a count the device gates as
+     * the host would. Output-identical; finding 135. Default on wherever
+     * --q-pipeline is (bench_main resolves -1); --no-td-ahead falls back to
+     * the host's count without giving up the rest of the pipeline. */
+    int      td_ahead;
     /* --qspan: bracket each special-q's GPU work with two events and report
      * the span, splitting `unaccounted` into host-with-no-GPU-work versus
      * idle-between-stages. Diagnostic; STATUS item 19 step 2. */
@@ -702,7 +811,8 @@ typedef struct {
     /* ---- Path 2 ---- */
     int      stage;         /* STAGE_* below */
     int      cell_bits;     /* 16 = safe (doc default), 8 = unsafe, for cost   */
-    int      norm_mode;     /* NORM_* below */
+    int      norm_mode;     /* NORM_* below (-1 until resolved in bench_main)  */
+    int      norm_mode_default; /* 1 = resolved by default (interp under --pipeline when shape fits, else horner) */
     int      apply_atomic;  /* 1 = smem atomicAdd, 0 = racy plain += (probe)   */
     int      apply_threads; /* 0 = auto (APPLY_THREADS_DEFAULT), max APPLY_THREADS_MAX */
     /* A/B switch for the candidate recording pass: 1 restores the old
@@ -711,6 +821,12 @@ typedef struct {
      * comparison is worth being able to make in one binary. */
     int      td_record_scalar;
     int      small_sieve;   /* 1 = line-sieve p < bkthresh into the region      */
+    int      tiny_fold;     /* 1 = moduli 2^k <= 32 folded into apply's init     */
+    int      tiny_table;    /* 1 = moduli 3, 5, 7, 9 from per-region tables      */
+    uint32_t ss_block_cut;  /* small-sieve tier cuts (ss_block_cut()); 0 = the  */
+    uint32_t ss_warp_cut;   /* defaults                                         */
+    uint32_t ss_warp_cut_card; /* this card's default warp cut (tuned_card_defaults,
+                                * --pipeline only); 0 = SS_WARP_CUT_DEFAULT  */
     int      side;          /* 1 = algebraic (special-q side), 0 = rational     */
     double   allowance;     /* bits of cofactor tolerated (lambda*lpb)         */
     double   scale;         /* las byte scale for this side; 1.0 = raw bits    */
@@ -752,6 +868,7 @@ typedef struct {
     int      cofactor;      /* split the cofactors inline, cross-q queue        */
     int      cof_rounds;    /* rho requeue rounds                               */
     uint32_t cof_budget;    /* rho iterations in the first round                */
+    int      cof_budget_set;/* --cof-budget was given (it applies to rho only)  */
     /* Records per cofactor launch. 0 = AUTO: size it from the device and the
      * measured stage time, never below one record per thread. A positive value
      * pins it and disables the steering; any value at or above the batch is one
@@ -766,14 +883,29 @@ typedef struct {
      * floor. */
     uint32_t cof_chunk;
     uint64_t target_rels;   /* stop the band once this many relations exist     */
-    /* TRI-STATE, not a boolean: COF_METHOD_AUTO (-1) is the default and means
-     * "decide per side by LP count", so `if (cfg->cof_ecm)` is TRUE for AUTO
-     * and would force ECM on both sides. Read cof_meth0/cof_meth1 instead --
-     * this field is only the user's override. */
+    /* TRI-STATE, not a boolean: COF_METHOD_AUTO (-1) is the default and
+     * resolves to ECM on both sides (it was per side by LP count until
+     * finding 125), so `if (cfg->cof_ecm)` happens to agree with it today --
+     * do not rely on that. Read cof_meth0/cof_meth1 instead; this field is
+     * only the user's override. */
     int      cof_ecm;       /* COF_METHOD_AUTO / _RHO / _ECM                    */
-    uint32_t ecm_b1;        /* ECM stage-1 bound                                */
-    uint32_t ecm_b2;        /* ECM stage-2 bound (0 disables stage 2)            */
-    uint32_t ecm_curves;    /* ECM curves attempted per round                   */
+    /* ECM plan PER SIDE, [0] = side 0 (rational), [1] = side 1 (finding 126:
+     * a 2LP side next to a 3LP one needs about half the 3LP side's B1). */
+    uint32_t ecm_b1[2];     /* ECM stage-1 bound                                */
+    uint32_t ecm_b2[2];     /* ECM stage-2 bound (0 disables stage 2)            */
+    uint32_t ecm_curves;    /* ECM curves attempted per round, both sides       */
+    /* The abort rule (cf_sched_t's abort_after): after this many rounds a 3LP
+     * ECM side reruns only records that have split once. 0 = off. cof_abort
+     * is the setting, cof_abort_side[] what each side resolved to (0 on a 2LP
+     * or rho side, where it does not apply). */
+    int      cof_abort, cof_abort_set, cof_abort_side[2];
+    /* --cof-async: flush the cofactor queue from a host thread while the q
+     * loop sieves on. Identical output -- flushes stay serialised. _set
+     * distinguishes the default from an explicit flag, because the second
+     * set of queue buffers can fail to allocate and the two want opposite
+     * answers: a default degrades to the inline flush, an explicitly
+     * requested flag refuses rather than quietly running serial. */
+    int      cof_async, cof_async_set;
     uint32_t nq_max;        /* stop after this many q (0 = all)                 */
     int      td_verify;     /* run the factors x cofactor == norm reconstruction */
     double   scale0, allowance0;
@@ -784,13 +916,13 @@ typedef struct {
      * run can be measured against. See CF_LMAX above. */
     int      cof_limbs0, cof_limbs;
     /* Resolved cofactorisation method per side, 0 = rho, 1 = ECM. Filled in by
-     * resolve_and_check_cofactor_config from cof_method below; see cof_auto_method. */
+     * resolve_and_check_cofactor_config from cof_ecm above; see COF_METHOD_AUTO. */
     int      cof_meth0, cof_meth1;
     /* "The user asked for this", as distinct from "it is still zero". Needed
      * because 0 is already MEANINGFUL for these: --ecm-b2 0 is the documented
      * way to DISABLE stage 2, and --ecm-curves 0 must stay an error. Deriving
      * a default from "is it zero" silently overrode both. */
-    int      ecm_b1_set, ecm_b2_set, ecm_curves_set;
+    int      ecm_b1_set[2], ecm_b2_set[2], ecm_curves_set;
     const char *relations;  /* complete relations, needing no cofactorisation   */
     const char *candidates; /* the cofactorisation batch                        */
     uint32_t lim;           /* factor-base bound for this side (rlim / alim)    */
@@ -824,6 +956,32 @@ typedef struct {
      * cfg.qmin is already the original. */
     uint64_t resume_qmin;
 } bench_cfg_t;
+
+/* The small sieve's tier cuts on the modulus m (bench_kernels.cu, "Three
+ * tiers"; RESULTS finding 145): the whole block walks m < the block cut, a
+ * warp per entry m < the warp cut, a thread per entry the rest. Set by
+ * --ss-block-cut / --ss-warp-cut. They change which tier walks an entry and
+ * no output, so they are not in the resume fingerprint. The device code never
+ * sees a cut, only the tier counts ss_tiers derives from it, so the limits
+ * are the packing's: the block tier packs c0 and the step (< 2m) in 8 bits,
+ * the warp tier in 16, and --tiny-fold's moduli (<= SS_FOLD_MAX, 32) and
+ * --tiny-table's (<= 9) must sit in the block tier. The defaults were measured
+ * on an RTX 5070, which is why they are flags; Ada's pipeline runs take a warp
+ * cut of 1024 instead (ss_warp_cut_card, tuned_card_defaults in tuned.h). */
+#define SS_BLOCK_CUT_DEFAULT  36u
+#define SS_WARP_CUT_DEFAULT  256u
+#define SS_BLOCK_CUT_MIN      33u
+#define SS_BLOCK_CUT_MAX     128u
+#define SS_WARP_CUT_MAX    32768u
+static inline uint32_t ss_block_cut(const bench_cfg_t *cfg)
+{
+    return cfg->ss_block_cut ? cfg->ss_block_cut : SS_BLOCK_CUT_DEFAULT;
+}
+static inline uint32_t ss_warp_cut(const bench_cfg_t *cfg)
+{
+    return cfg->ss_warp_cut ? cfg->ss_warp_cut
+         : cfg->ss_warp_cut_card ? cfg->ss_warp_cut_card : SS_WARP_CUT_DEFAULT;
+}
 
 #define FILL_ATOMIC   0     /* (a) direct global atomicAdd per record   */
 #define FILL_TWOLEVEL 1     /* (c) smem-staged, flush full cache lines  */
@@ -947,6 +1105,44 @@ typedef struct {
  * data-driven (one block per super-bucket) and has no grid to tune. */
 #define FILL_BLOCKS_DEFAULT  4608
 #define FILL_THREADS_DEFAULT 32
+/* k_fill_atomic's grid: --fill-blocks, else this card's default (sm_86 and
+ * sm_89 at logI 16 under --pipeline take 589824: tuned_card_defaults in
+ * tuned.h, STATUS row 44), else FILL_BLOCKS_DEFAULT. */
+static inline int fill_blocks_auto(const bench_cfg_t *cfg)
+{
+    return cfg->fill_blocks ? cfg->fill_blocks
+         : cfg->fill_blocks_card ? cfg->fill_blocks_card : FILL_BLOCKS_DEFAULT;
+}
+/* --slab-fill-ahead's grid, x FILL_THREADS_DEFAULT (the ahead fill launches
+ * that many threads whatever --fill-threads says: no other shape was timed,
+ * and wider blocks would undo the confinement). The fill is released at
+ * one slab's side-1 apply and needed at the next one's, about a slab later;
+ * from 384 blocks up it finishes with time to spare, and the wall follows the
+ * apply's total, which grows with the fill's share of each SM (65 ms/q at 384,
+ * 67 at 512, 70 at 768, 78 at 1536). At 256 the fill runs out the slab. So the
+ * rule is the narrowest grid whose fill still finishes inside a slab: 512 on
+ * the 5070's 48 SMs, 1.2-1.9 ms/q ahead of the probe's 768 in every round,
+ * 640 level (finding 160, the I16 NFS@Home job). That is a count of slots per
+ * SM, so the default is SLAB_FILL_BLOCKS_DEFAULT per SLAB_FILL_DEFAULT_SMS
+ * SMs, scaled by the card's count (at 1536 the option lost to off). Since
+ * 2026-11-24 the pair is the RTX 5060's best, 384 on its 30 SMs (12.8 per SM;
+ * 256 lost most of the gain, 512 a third of it), which gives 614 on the 5070's
+ * 48: level with 512 there on the NFS@Home job at J 16384, as 640 was at
+ * J 32768 (work/sfagrid-20261124/, STATUS row 44). On the 5080's 84 SMs the
+ * rule's 1075 was best or level: 768 and 1024 within 0.2%, 512 1.9% slower
+ * (2026-11-26, work/tune5080-20261126/). On by default on every sm_120 card
+ * (tuned_card_defaults); bench/tune.sh times the grid on others. */
+#define SLAB_FILL_BLOCKS_DEFAULT 384
+#define SLAB_FILL_DEFAULT_SMS    30
+/* --fill-merge: the row tier's cut, and threads per block. 8 beat 4 and 16 on
+ * C135, C143, C148 and C183; 64 and 128 threads were level and 32 lost, the
+ * row tier needing warps the walk does not (findings 148, 150; sm_120 only).
+ * --fill-threads overrides the block. The walk keeps its threads,
+ * --fill-blocks x --fill-threads (auto 32), either way: the merged grid has
+ * fewer, wider blocks of them, so --fill-merge on and off compare one launch
+ * against two and nothing else. */
+#define FILL_MERGE_CUT_DEFAULT 8
+#define FILL_MERGE_THREADS     128
 /* --fill-rows auto bands: rows per band. ~ the visits of an average
  * k_fill_atomic thread, so a row-tier warp is no longer than the rest. */
 #define FILL_ROW_RUN         256
@@ -955,15 +1151,33 @@ typedef struct {
 #define ROWRT_NONE           0xFFFFFFFFu
 /* --resieve-rows is on by default at logI <= this (finding 107). */
 #define RESIEVE_ROWS_LOGI_MAX   13
-/* The fewest SMs at which --fill-rows defaults on at logI 16 (see bench_main).
- * Measured off-side at 48 (RTX 5070) and on-side at 128 (RTX 4090); 64 is a
- * guess between them, to be moved when a card in between is measured. */
+/* --fill-rows at logI 16 is the CARD's call and not logI's, so bench_main
+ * parks cfg.fill_rows at FILL_ROWS_CARD through the argument defaults and
+ * settles it at the device query, where the card is first known.
+ *
+ * The tail the row tier removes is one thread's walk of xmax/I dependent
+ * steps -- the same time on any card -- while the bulk of the fill finishes
+ * sooner the more SMs there are. So the tier pays at logI 16 on a wide card
+ * and not on a narrow one: measured neutral to +1-3% fill on a 48-SM RTX 5070
+ * (c194, finding 107) and -15% fill, -8.7% band on a 128-SM RTX 4090
+ * (2,1147+, 420 q, byte-identical; 2 / 4 / 8 / 16 rows measured 142.2 / 139.5
+ * / 140.5 / 143.2 ms/q). 64 is a GUESS between the two measured cards, to be
+ * moved when one in between is timed.
+ *
+ * An SM count rather than a tuned_card_defaults row, which is where this
+ * build's other card-dependent defaults live: the two measured cards differ
+ * in architecture AND in width, and the mechanism above is the width one.
+ * Keying it on compute capability would record the measurement as a fact
+ * about sm_89 against sm_120, which it is not.
+ *
+ * Overridable, like the tree's other measured-not-derived constants: a
+ * threshold whose own comment calls it a guess has to be movable from a -D
+ * for the sweep that moves it, and a bare #define would silently WIN against
+ * that -D rather than being overridden by it. */
+#ifndef FILL_ROWS_I16_MIN_SMS
 #define FILL_ROWS_I16_MIN_SMS   64
-/* cfg.fill_rows before it is settled. bench_main resolves UNSET from logI
- * after parsing and BY_DEVICE from the SM count once the card is known;
- * run_pipeline refuses either, so neither can reach a kernel as a count. */
-#define FILL_ROWS_UNSET         (-1)
-#define FILL_ROWS_BY_DEVICE     (-2)
+#endif
+#define FILL_ROWS_CARD          (-2)
 #define BENCH_STR_(x) #x
 #define BENCH_STR(x)  BENCH_STR_(x)
 /* Concurrency test only (item 1). Each workspace is a full bucket array, so
@@ -1065,8 +1279,44 @@ static __device__ __forceinline__ uint64_t bench_grid_stride_x(void)
 #define STAGE_BOTH    1
 #define STAGE_APPLY   2     /* fill still runs; only apply is reported */
 
+#define PIPE_QPREP_JOIN 0   /* --q-prep: see bench_cfg_t.q_prep */
+#define PIPE_QPREP_AUTO 1
+#define PIPE_QPREP_TD   2
+
 #define NORM_CONST    0     /* flat initial value -- isolates apply cost */
 #define NORM_HORNER   1     /* real per-position log2|F(a,b)| in fp32    */
+#define NORM_INTERP   2     /* guarded 128-cell quadratic (side 1, approx; row 57) */
+
+/* Guard thresholds for --norm interp (row 57, finding 167): fall back to exact
+ * Horner on any 128-cell span with a sign change, cancellation flag, curvature
+ * |a| > NORM_INTERP_CURV_TOL, slope |b| > NORM_INTERP_SLOPE_TOL, or midpoint
+ * too close to [0, CINIT]. Measured over 17.7B cells (nfs, snfs301, de222):
+ * 99.976-99.987% exact, max|d| = 1, 0 cells with |d| >= 2, 0/136,276 relation
+ * diffs. */
+#define NORM_INTERP_CURV_TOL   0.25f
+#define NORM_INTERP_SLOPE_TOL  4.0f
+
+/* Whether a 16-bit k_apply launch shape fits NORM_INTERP's 128-cell warp
+ * layout (one row per region, each warp covering a whole multiple of 64 words
+ * = 128 cells up to 15 spans = 31 knots fitting in one 32-lane warp). Shared
+ * by bench_main (refusal), pipeline.cuh, and bench_kernels.cu so none can
+ * disagree. */
+#ifdef __CUDACC__
+static __host__ __device__ __forceinline__
+#else
+static inline
+#endif
+int norm_interp_shape_ok(int logI, int log_region, uint32_t nth)
+{
+    if (log_region < 7 || log_region > logI) return 0;
+    if (nth < 32u || (nth & 31u) != 0u) return 0;
+    const uint32_t nword = 1u << (log_region - 1);
+    const uint32_t nwarps = nth >> 5;
+    const uint32_t w_per_warp = nword / nwarps;
+    return nwarps * w_per_warp == nword &&
+           (w_per_warp & 63u) == 0u &&
+           w_per_warp >= 64u && w_per_warp <= 960u;
+}
 
 /* Runs transform -> plattice -> fill -> apply and prints a timing breakdown.
  * Returns 0 on success. */
@@ -1163,17 +1413,18 @@ int check_relations(const char *path, const poly_t *poly, uint32_t lpb0,
  * polynomial and nothing else -- the checkpoint fingerprint covers the sieve
  * parameters, which a valid-looking line cannot. Returns bad lines, or -1. */
 /* `limit` bounds the sample to the checkpointed prefix, since a torn final line
- * past it is normal after a crash and is about to be truncated away; 0 means
- * the whole file. */
+ * past it is normal after a crash and is about to be truncated away; 0 checks
+ * nothing, as none of the file is kept. */
 int check_relations_sample(const char *path, const poly_t *poly, uint32_t lpb0,
                            uint32_t lpb1, uint32_t n, unsigned long long limit,
                            uint32_t *checked);
 
 int run_cofac(const char *path, const char *out, uint32_t lim0, uint32_t lpb0,
               uint32_t lim1, uint32_t lpb1, int rounds, uint32_t budget,
-              int blocks, int threads, int meth0, int meth1, uint32_t ecm_b1,
-              uint32_t ecm_b2, uint32_t ecm_curves, int limbs0, int limbs1,
-              uint32_t chunk);
+              int blocks, int threads, int meth0, int meth1,
+              const uint32_t ecm_b1[2], const uint32_t ecm_b2[2],
+              uint32_t ecm_curves, const int abort_after[2], int limbs0,
+              int limbs1, uint32_t chunk);
 
 int run_bench(const fb_t *fb, const fb_t *small, const qlat_t *L,
               const poly_t *P, const bench_cfg_t *cfg);
@@ -1182,7 +1433,6 @@ int run_bench(const fb_t *fb, const fb_t *small, const qlat_t *L,
  * This is the ground truth for the apply kernel, including the norm init and
  * the threshold test. Returns the number of survivors found. */
 uint32_t verify_apply_region(const uint32_t *records, uint32_t nrec,
-                             const uint16_t *slice_logp,
                              const norm_t *N, int logI, int log_region,
                              uint32_t region, int norm_mode,
                              uint32_t Cinit, uint32_t tconst,
@@ -1197,6 +1447,8 @@ int verify_transform(const qlat_t *L, int ncheck);
 /* The same set-equality gate driven by a real factor base: checks every entry
  * with q <= maxq against the definition. Returns entries checked, or -1. */
 int verify_fb_transform(const fb_t *fb, const qlat_t *L, uint32_t maxq);
+/* pl_transform_fast == pl_transform_enc exactly; returns comparisons or -1 */
+int verify_transform_fast(const fb_t *fb, const qlat_t *L, uint64_t *nfast);
 
 /* Does factor-base entry (q, r_enc) hit position (i,j)? Straight from the
  * definition -- no lattice algebra. Ground truth for the gates and for

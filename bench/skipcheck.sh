@@ -142,7 +142,7 @@ echo "  build width: $LIMIT bits (BN_LIMBS*32)"
 #     truncated factor list; norm overflow is fatal) is counted in nq_lost and
 #     passed over instead. Only an explained zero is tolerated; a q that actually
 #     sieved and found nothing still dies. (The one other explained zero is a
-#     degenerate q-lattice -- qlat_degenerate, RESULTS finding 116 -- decided
+#     degenerate q-lattice -- qlat_degenerate, RESULTS finding 171 -- decided
 #     from the lattice alone; it cannot rescue this gate's job, whose q are
 #     ordinary.) So the generated job must actually yield relations, not
 #     merely overflow.

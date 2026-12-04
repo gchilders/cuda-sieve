@@ -74,12 +74,13 @@ expect_rel "ECM, inline queue"             37 --cofactor --cof-ecm --ecm-b1 2000
 expect_rel "rho, chunked launches"         37 --cofactor --cof-rho --cof-rounds 2 --cof-budget 65536 --cof-chunk 256
 expect_rel "ECM, chunked launches"         37 --cofactor --cof-ecm --ecm-b1 2000 --ecm-curves 48 --cof-chunk 256
 expect_refused "chunk below one block"     --cofactor --cof-rho --cof-chunk 1
-# --cof-rounds 2 pinned: the default became 4 on 2026-08-19, and at 4 rounds
-# stage 1 alone (64 curves) finds the relation this control exists to show
-# stage 2 finding. The case tests stage 2, so it must hold the curve budget
-# still.
-expect_rel "ECM stage 2 control, disabled" 36 --cofactor --cof-ecm --cof-rounds 2 --ecm-b1 1000 --ecm-b2 0 --ecm-curves 16
-expect_rel "ECM stage 2, inline queue"     37 --cofactor --cof-ecm --cof-rounds 2 --ecm-b1 1000 --ecm-b2 10000 --ecm-curves 16
+# --cof-rounds 2 and --ecm-b1 500 pinned: the default became 4 on 2026-08-19,
+# and PRAC stage 1 (finding 168) visits intermediate multiple 107 inside
+# PRAC(431) at B1=1000, catching the 107^2 | #E bonus split on round 1 without
+# stage 2. At B1=500 stage 1 alone finds 36 and stage 2 (B2=10000) lifts it to
+# 37, keeping the control testing stage 2 itself.
+expect_rel "ECM stage 2 control, disabled" 36 --cofactor --cof-ecm --cof-rounds 2 --ecm-b1 500 --ecm-b2 0 --ecm-curves 16
+expect_rel "ECM stage 2, inline queue"     37 --cofactor --cof-ecm --cof-rounds 2 --ecm-b1 500 --ecm-b2 10000 --ecm-curves 16
 # The method switch must actually REACH the queue. B1 = 2 with one curve can
 # split essentially nothing, so this must fall back to the trial-division count;
 # 37 here would mean rho ran despite --cof-ecm, which is exactly the defect the
@@ -89,9 +90,10 @@ expect_refused "zero ECM curves"               --cofactor --cof-ecm --ecm-curves
 # B2 is DERIVED (30*B1) when --ecm-b2 is absent, so --ecm-b1 alone now runs
 # stage 2 where it used to run stage 1 only. Deliberate, and pinned here
 # because it silently changes the cost and yield of any script passing B1 alone.
+# --ecm-b1 sets both sides, so both plans say so (one line per side).
 got=$(run --cofactor --cof-ecm --ecm-b1 2000 --relations $TMP/b2d.txt \
       | grep -c 'ECM B1 = 2000, .*B2 = 60000' || true)
-if [ "$got" = "1" ]; then
+if [ "$got" = "2" ]; then
     printf 'PASS   %-34s B2 = 30*B1\n' "B2 derived from B1"
 else
     printf 'FAIL   %-34s no derived B2 line\n' "B2 derived from B1"; fail=1
@@ -103,22 +105,6 @@ if run --cofactor --cof-ecm --ecm-b1 400000 --nq 1 --relations $TMP/b1hi.txt \
     printf 'PASS   %-34s accepted\n' "large B1 with derived B2"
 else
     printf 'FAIL   %-34s refused itself\n' "large B1 with derived B2"; fail=1
-fi
-# A B1 below D/2 (105 at D=210) with stage 2. Stage 2's first giant step covers
-# primes above D/2 only, so (B1, D/2] is folded into stage 1. Before the fold,
-# raising D silently turned stage 2 off here (and refused an explicit --ecm-b2).
-# It must run, report its stage 2, and never find fewer relations than stage 1
-# alone at the same B1 and curves.
-s1=$(run --cofactor --cof-ecm --cof-rounds 2 --ecm-b1 50 --ecm-b2 0 --ecm-curves 16 \
-         --relations $TMP/lb1.txt | grep 'total relations' | tail -1 | awk '{print $NF}')
-out=$(run --cofactor --cof-ecm --cof-rounds 2 --ecm-b1 50 --ecm-b2 1500 --ecm-curves 16 \
-          --relations $TMP/lb2.txt || true)
-s2=$(printf '%s' "$out" | grep 'total relations' | tail -1 | awk '{print $NF}')
-if printf '%s' "$out" | grep -qE 'ECM B1 = 50, .*B2 = 1500 \([1-9][0-9]* giant steps\)' &&
-   [ -n "$s1" ] && [ -n "$s2" ] && [ "$s2" -ge "$s1" ]; then
-    printf 'PASS   %-34s stage 1 %s, with stage 2 %s\n' "B1 below D/2 keeps stage 2" "$s1" "$s2"
-else
-    printf 'FAIL   %-34s stage 1 %s, with stage 2 %s\n' "B1 below D/2 keeps stage 2" "$s1" "$s2"; fail=1
 fi
 # --ecm-b2 without --cof-ecm is NO LONGER an error: since 2026-08-19 the method
 # is chosen per side, and this job's algebraic side is 3LP, so ECM is selected
@@ -203,6 +189,67 @@ fi
 
 expect_refused "sq-side out of range"         --cofactor --sq-side 2
 
+# ---- small-sieve tier cuts ------------------------------------------------
+# --ss-block-cut and --ss-warp-cut only move entries between the small sieve's
+# tiers (RESULTS finding 146), so the extremes must give the defaults'
+# relations byte for byte. The refusals guard the packing -- block-tier fields
+# hold m <= 128 in 8 bits, warp-tier ones m <= 32768 in 16 -- and the resolved
+# pair: a warp cut at or below the block cut, default or not, is refused.
+TC="--cofactor --cof-rho --cof-rounds 2 --cof-budget 65536"
+run $TC --relations $TMP/t0.txt >/dev/null || true
+for cuts in "33 34" "128 32768"; do
+    set -- $cuts
+    rm -f $TMP/t1.txt $TMP/t1.txt.*
+    if run $TC --ss-block-cut $1 --ss-warp-cut $2 --relations $TMP/t1.txt >/dev/null &&
+       [ -s $TMP/t0.txt ] && cmp -s $TMP/t0.txt $TMP/t1.txt; then
+        printf 'PASS   %-34s byte-identical\n' "tier cuts $1/$2"
+    else
+        printf 'FAIL   %-34s relations differ from the defaults\n' "tier cuts $1/$2"; fail=1
+    fi
+done
+expect_refused "block cut below 33"           --ss-block-cut 32
+expect_refused "block cut above 128"          --ss-block-cut 129
+expect_refused "warp cut above 32768"         --ss-warp-cut 32769
+expect_refused "warp cut at the block cut"    --ss-block-cut 64 --ss-warp-cut 64
+expect_refused "warp cut at the default block" --ss-warp-cut 36
+expect_refused "tier cuts with no small sieve" --no-smallsieve --ss-block-cut 40
+
+# ---- fill: one launch, and the gcd skip on 5 and 7 ------------------------
+# --fill-merge changes how the fill is launched and --fill-skip57 drops only
+# positions k_intersect_compact rejects, so neither may change a relation
+# (RESULTS findings 148, 150). A cut and block that are not the defaults go
+# through the block interleave differently: it once lost the last row block.
+FC="--cofactor --cof-rho --cof-rounds 2 --cof-budget 65536"
+run $FC --no-fill-merge --no-fill-skip57 --relations $TMP/f0.txt >/dev/null || true
+for arm in "--fill-merge" "--fill-merge --fill-merge-cut 32 --fill-threads 64" \
+           "--fill-merge --fill-merge-cut 5 --fill-threads 256" "--fill-skip57" \
+           "--fill-merge --fill-skip57"; do
+    rm -f $TMP/f1.txt $TMP/f1.txt.*
+    name=$(echo "$arm" | sed 's/--fill-//g; s/--//g' | cut -c1-34)
+    if ! run $FC $arm --relations $TMP/f1.txt >$TMP/fo; then
+        printf 'FAIL   %-34s exited nonzero\n' "$name"; fail=1
+    elif ! { [ -s $TMP/f0.txt ] && cmp -s $TMP/f0.txt $TMP/f1.txt; }; then
+        printf 'FAIL   %-34s relations differ\n' "$name"; fail=1
+    else
+        # An arm that fell back to two launches would pass without testing this
+        case "$arm" in
+            --fill-merge*) if grep -q -- '--fill-merge: .*one launch' $TMP/fo; then
+                               printf 'PASS   %-34s byte-identical\n' "$name"
+                           else
+                               printf 'FAIL   %-34s did not run as one launch\n' "$name"; fail=1
+                           fi ;;
+            *) printf 'PASS   %-34s byte-identical\n' "$name" ;;
+        esac
+    fi
+done
+expect_refused "merge cut with the merge off" --no-fill-merge --fill-merge-cut 8
+expect_refused "merge with no row tier"       --fill-rows 0 --fill-merge
+expect_refused "merge cut out of range"       --fill-merge-cut 257
+expect_refused "merge with concurrent fill"   --fill-concurrent --fill-merge
+expect_refused "skip57 without skip level 2"  --sieve-skip 1 --fill-skip57
+expect_refused "fill threads under a warp"    --fill-threads 16
+expect_refused "fill threads, a partial warp" --fill-threads 48
+
 # ---- survivor allowance policy -------------------------------------------
 # The DERIVED default (mfb + ~1.5 bits, from our own quantisation) is tighter
 # than the old CADO-rule value, and on this single q that costs one relation:
@@ -280,25 +327,87 @@ else
     printf 'FAIL   %-34s lpb 32 accepted a 33-bit factor\n' "lpb bound is enforced"; fail=1
 fi
 
-# ---- automatic per-side METHOD --------------------------------------------
-# rho for a 2LP side, ECM for a 3LP one. This job is mfbr 60 / lpbr 31 (2 parts)
-# and mfba 92 / lpba 32 (3 parts), so it must resolve to rho / ECM -- the same
-# mixed shape a real job has, and the reason the choice is per side at all.
-got=$(run --cofactor --relations $TMP/m.txt | grep -c 'cofactor method: side 0 rho, side 1 ECM' || true)
-if [ "$got" = "1" ]; then
-    printf 'PASS   %-34s rho / ECM\n' "auto method, 2LP and 3LP sides"
+# ---- automatic METHOD and ECM effort --------------------------------------
+# ECM on every side since finding 125 (it was rho for a 2LP side until then).
+# This job is mfbr 60 / lpbr 31 (2 parts) and mfba 92 / lpba 32 (3 parts), the
+# mixed shape a real job has. Each side gets its own plan (finding 126): 2LP at
+# lpb 31 is B1 140, 3LP at lpb 32 is B1 280; B2 = 30*B1, 8 curves. The abort
+# rule is on for the 3LP side only, after round 2 by default.
+out=$(run --cofactor --relations $TMP/m.txt || true)
+got=$(printf '%s\n' "$out" | grep -c 'cofactor method: side 0 ECM, side 1 ECM' || true)
+e0=$(printf '%s\n' "$out" | grep -c 'side 0 ECM B1 = 140, .* B2 = 4200 .* 8 curves per round' || true)
+e1=$(printf '%s\n' "$out" | grep -c 'side 1 ECM B1 = 280, .* B2 = 8400 .* 8 curves per round' || true)
+ab=$(printf '%s\n' "$out" | grep -c 'cofactor abort: side 1 .* after round 2' || true)
+ab0=$(printf '%s\n' "$out" | grep -c 'cofactor abort: side 0' || true)
+if [ "$got" = "1" ] && [ "$e0" = "1" ] && [ "$e1" = "1" ] && [ "$ab" = "1" ] && [ "$ab0" = "0" ]; then
+    printf 'PASS   %-34s ECM/ECM, B1 140 / 280, abort side 1\n' "auto method and effort, mixed"
 else
-    printf 'FAIL   %-34s did not resolve to rho / ECM\n' "auto method, 2LP and 3LP sides"; fail=1
+    printf 'FAIL   %-34s method=%s side0=%s side1=%s abort1=%s abort0=%s\n' \
+           "auto method and effort, mixed" "$got" "$e0" "$e1" "$ab" "$ab0"; fail=1
 fi
-# ...unless the 2LP side's lpb is large: rho's sqrt(2^lpb) stops being cheap,
-# so at lpb >= COF_ECM_2LP_MIN_LPB (35) a 2LP side goes to ECM too. Same job
-# with the rational side widened to lpb 36 / mfb 72 (still 2 parts).
-got=$(run --cofactor --lpb0 36 --mfb0 72 --relations $TMP/m36.txt | grep -c 'cofactor method: side 0 ECM, side 1 ECM' || true)
-if [ "$got" = "1" ]; then
-    printf 'PASS   %-34s ECM / ECM\n' "auto method, 2LP at lpb 36"
+# Both sides 2LP (mfba 64 / lpba 32): the 2LP ladder on each, and no abort.
+out=$(run --cofactor --mfb 64 --relations $TMP/m.txt || true)
+e0=$(printf '%s\n' "$out" | grep -c 'side 0 ECM B1 = 140, .* B2 = 4200 .* 8 curves per round' || true)
+e1=$(printf '%s\n' "$out" | grep -c 'side 1 ECM B1 = 200, .* B2 = 6000 .* 8 curves per round' || true)
+ab=$(printf '%s\n' "$out" | grep -c 'cofactor abort:' || true)
+if [ "$e0" = "1" ] && [ "$e1" = "1" ] && [ "$ab" = "0" ]; then
+    printf 'PASS   %-34s B1 140 / 200, no abort\n' "auto effort, 2LP both sides"
 else
-    printf 'FAIL   %-34s did not resolve to ECM / ECM\n' "auto method, 2LP at lpb 36"; fail=1
+    printf 'FAIL   %-34s side0=%s side1=%s abort=%s\n' "auto effort, 2LP both sides" \
+           "$e0" "$e1" "$ab"; fail=1
 fi
+# One side's flag reaches that side only.
+out=$(run --cofactor --ecm-b1-0 100 --ecm-b2-1 9000 --relations $TMP/m.txt || true)
+e0=$(printf '%s\n' "$out" | grep -c 'side 0 ECM B1 = 100, .* B2 = 3000 ' || true)
+e1=$(printf '%s\n' "$out" | grep -c 'side 1 ECM B1 = 280, .* B2 = 9000 ' || true)
+if [ "$e0" = "1" ] && [ "$e1" = "1" ]; then
+    printf 'PASS   %-34s side 0 B1, side 1 B2\n' "per-side --ecm-b1-0 / --ecm-b2-1"
+else
+    printf 'FAIL   %-34s side0=%s side1=%s\n' "per-side --ecm-b1-0 / --ecm-b2-1" "$e0" "$e1"; fail=1
+fi
+# Each side's plan must reach that side's KERNEL, not just its banner: a B1 of
+# 2 on one side splits almost nothing there, so the count falls to what that
+# side needed no split for -- and a plan wired to the wrong side would leave
+# all 37. The two counts differ, so a swap is caught as well.
+expect_rel "side 1 plan reaches side 1"     10 --cofactor --ecm-b1-1 2
+expect_rel "side 0 plan reaches side 0"     17 --cofactor --ecm-b1-0 2
+# The abort rule. At or beyond the round count it never fires, so it must be
+# byte-identical to off. Earlier it can only DROP records -- a record that is
+# run sees the same sigmas whatever else was selected -- so its relations must
+# be a subset of the rule-off run's, and on a plan weak enough that late rounds
+# matter it must drop some: B1 70 x 2 curves on the 3LP side over 8 rounds,
+# where off finds 23 (was 24 under D=30, whose v=59 giant step caught a bonus
+# 59^2 | #E curve that D=60's vmax=35 does not visit; finding 168) and after
+# round 1 finds 13, abandoning 1,507 records (was 1,506).
+WEAK="--cofactor --ecm-b1-1 70 --ecm-curves 2 --cof-rounds 8"
+run $WEAK --cof-abort 0 --relations $TMP/ab0.txt >/dev/null || true
+run $WEAK --cof-abort 8 --relations $TMP/ab8.txt >/dev/null || true
+out=$(run $WEAK --cof-abort 1 --relations $TMP/ab1.txt || true)
+if [ -s $TMP/ab0.txt ] && cmp -s $TMP/ab0.txt $TMP/ab8.txt; then
+    printf 'PASS   %-34s identical to off\n' "--cof-abort at the round count"
+else
+    printf 'FAIL   %-34s differs from --cof-abort 0\n' "--cof-abort at the round count"; fail=1
+fi
+# Guarded: under set -e a sort of a file a refused run never wrote would end
+# the suite here with no FAIL line.
+n0=$(wc -l < $TMP/ab0.txt 2>/dev/null || echo 0)
+n1=$(wc -l < $TMP/ab1.txt 2>/dev/null || echo 0)
+extra=missing
+if [ -s $TMP/ab0.txt ] && [ -s $TMP/ab1.txt ]; then
+    sort $TMP/ab0.txt > $TMP/ab0.s; sort $TMP/ab1.txt > $TMP/ab1.s
+    extra=$(comm -23 $TMP/ab1.s $TMP/ab0.s | wc -l)
+fi
+abn=$(printf '%s\n' "$out" | grep -c 'left by the abort rule *1507 ' || true)
+if [ "$n0" = "23" ] && [ "$n1" = "13" ] && [ "$extra" = "0" ] && [ "$abn" = "1" ]; then
+    printf 'PASS   %-34s 13 of 23, a subset, 1507 abandoned\n' "--cof-abort 1 drops, and only drops"
+else
+    printf 'FAIL   %-34s off=%s abort1=%s not-in-off=%s abandoned-line=%s\n' \
+           "--cof-abort 1 drops, and only drops" "$n0" "$n1" "$extra" "$abn"; fail=1
+fi
+# Nothing to apply it to: refused, as --ecm-b2 is under rho. 0 stays legal.
+expect_refused "abort rule on a 2LP-only job"   --cofactor --mfb 64 --cof-abort 2
+expect_rel "--cof-abort 0 on a 2LP-only job" 23 --cofactor --mfb 64 --cof-abort 0
+expect_refused "abort rule out of range"       --cofactor --cof-abort 25
 # Forcing must override the automatic choice in both directions.
 got=$(run --cofactor --cof-rho --relations $TMP/m.txt | grep -c 'side 0 rho, side 1 rho' || true)
 got2=$(run --cofactor --cof-ecm --relations $TMP/m.txt | grep -c 'side 0 ECM, side 1 ECM' || true)
@@ -310,18 +419,50 @@ fi
 
 # ---- cofactor WIDTH (3 limbs vs 4) ----------------------------------------
 # The width is now a per-side run-time choice: 3 limbs (96 bits) covers this
-# job and a C194, 4 limbs (128) is what a C208's algebraic mfb needs. Which
-# widths a build carries is a compile-time knob (CF_LMAX), so the cases below
-# ask the binary what it has rather than assuming, and the boundary case is
-# computed from the answer instead of being pinned at 97.
-LMAX=$(run --cofactor --cof-rounds 1 --cof-budget 4096 --relations $TMP/w.txt \
-       | sed -n 's/.*this build carries [0-9]*\.\.\([0-9]*\).*/\1/p' | head -1)
+# job and a C194, 4 limbs (to 127 bits) is what a C208's algebraic mfb needs.
+# Which widths a build carries is a compile-time knob (CF_LMAX), and since
+# finding 153 the widest width's ARITHMETIC stops short of its storage (the
+# 4-limb product needs n < 2^127), so the cases below ask the binary for both
+# -- its widest width and the bits that width takes -- rather than assuming,
+# and the boundary cases are computed from the answer.
+out=$(run --cofactor --cof-rounds 1 --cof-budget 4096 --relations $TMP/w.txt || true)
+LMAX=$(printf '%s' "$out" | sed -n 's/.*this build carries [0-9]*\.\.\([0-9]*\).*/\1/p' | head -1)
+WBITS=$(printf '%s' "$out" | sed -n 's/.*this build carries [0-9]*\.\.[0-9]*, up to \([0-9]*\) bits.*/\1/p' | head -1)
 case "$LMAX" in
     3|4) printf 'PASS   %-34s %s limbs\n' "build reports its widest cofactor" "$LMAX" ;;
     *)   printf 'FAIL   %-34s no width line in the output\n' "build reports its widest cofactor"
          fail=1; LMAX=3 ;;
 esac
-expect_refused "mfb above the widest cofactor" --cofactor --mfb $((32 * LMAX + 1))
+case "$WBITS" in
+    ''|*[!0-9]*) printf 'FAIL   %-34s no "up to N bits" in the width line\n' "build reports its widest bits"
+                 fail=1; WBITS=$((32 * LMAX)) ;;
+    *)           printf 'PASS   %-34s %s bits\n' "build reports its widest bits" "$WBITS" ;;
+esac
+expect_refused "mfb above the widest cofactor" --cofactor --mfb $((WBITS + 1))
+
+# The same boundary through a .job file, the path an NFS@Home work unit takes:
+# the CLI parser never sees it, so this is resolve_and_check_cofactor_config's
+# refusal and nobody else's. lpba 43 keeps the parts rule out of the way
+# (ceil(128/43) = 3), so the refusal must carry the WIDTH's reason, which is
+# checked by its text and not just by the exit status. mfb = WBITS itself must
+# then RUN, at the widest width -- or the boundary is merely somewhere below.
+sed -e "s/^lpba:.*/lpba: 43/" -e "s/^mfba:.*/mfba: $((WBITS + 1))/" ../oracle/input.job > $TMP/wide.job
+if ./bench --pipeline --cadofb $FB --poly $TMP/wide.job $Q $PIN --cofactor \
+           --relations $TMP/wide.txt > $TMP/o 2>&1; then
+    printf 'FAIL   %-34s accepted, should have been refused\n' "job-file mfb above the widest"; fail=1
+elif grep -q "side-1 mfb $((WBITS + 1)): .*cofactor" $TMP/o; then
+    printf 'PASS   %-34s refused for the width\n' "job-file mfb above the widest"
+else
+    printf 'FAIL   %-34s refused, but not for the width\n' "job-file mfb above the widest"; fail=1
+fi
+sed -e "s/^lpba:.*/lpba: 43/" -e "s/^mfba:.*/mfba: $WBITS/" ../oracle/input.job > $TMP/edge.job
+out=$(./bench --pipeline --cadofb $FB --poly $TMP/edge.job $Q $PIN --cofactor --cof-rounds 1 \
+              --cof-budget 4096 --relations $TMP/edge.txt 2>&1) && rc=0 || rc=$?
+if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q "side 1 $LMAX limbs ($WBITS bits)"; then
+    printf 'PASS   %-34s runs at %s limbs\n' "job-file mfb at the widest ($WBITS)" "$LMAX"
+else
+    printf 'FAIL   %-34s exit %s, or not at %s limbs\n' "job-file mfb at the widest ($WBITS)" "$rc" "$LMAX"; fail=1
+fi
 
 if [ "$LMAX" -ge 4 ]; then
     # THE case for the 4-limb work, and the only one that can be run without a
@@ -367,11 +508,11 @@ if [ "$LMAX" -ge 4 ]; then
     # asymmetry: side 1 wide, side 0 narrow, chosen by nobody.
     out=$(run --cofactor --cof-rounds 2 --cof-budget 65536 --lpb 33 --mfb 99 \
               --relations $TMP/w99.txt || true)
-    got=$(printf '%s' "$out" | grep -c 'side 0 2 limbs (64 bits), side 1 4 limbs (128 bits)' || true)
+    got=$(printf '%s' "$out" | grep -c 'side 0 2 limbs (64 bits), side 1 4 limbs (127 bits)' || true)
     n99=$(printf '%s' "$out" | grep 'total relations' | tail -1 | awk '{print $NF}')
     # Not pinned to a number: mfb 99 admits candidates the pinned lpb-33 case
     # (mfb 92) never saw, so the count is a property of the wider gate and not
-    # of the width. What must hold is that the width was DERIVED as 4/3, that
+    # of the width. What must hold is that the width was DERIVED as 4/2, that
     # relations came out, and that every one of them reconstructs its norm --
     # which is the assertion a truncated high limb would fail.
     if [ "$got" = "1" ] && [ "${n99:-0}" -ge 59 ] && \
@@ -404,7 +545,8 @@ else
     printf 'FAIL   %-34s width not 2, or output differs from 3 limbs\n' "side 0 derived at 2 limbs"; fail=1
 fi
 # The same for ECM, whose 2-limb curve arithmetic is a separate instantiation
-# (cf_run_side_dyn case 2) that the rho case above never runs.
+# (cf_run_side_dyn case 2) that the rho case above never runs -- and which is
+# the DEFAULT path here, since AUTO is ECM on every side (finding 125).
 run --cofactor --cof-ecm --ecm-b1 1000 --ecm-b2 10000 --ecm-curves 16 \
     --relations $TMP/ne2.txt > $TMP/ne2.out 2>&1 || true
 run --cofactor --cof-ecm --ecm-b1 1000 --ecm-b2 10000 --ecm-curves 16 \
@@ -416,7 +558,9 @@ else
     printf 'FAIL   %-34s width not 2, or output differs from 3 limbs\n' "ECM side 0 derived at 2 limbs"; fail=1
 fi
 
-expect_refused "zero rho budget"              --cofactor --cof-budget 0
+# --cof-rho: the budget is validated only when a side runs rho, and since
+# finding 125 AUTO runs ECM on both.
+expect_refused "zero rho budget"              --cofactor --cof-rho --cof-budget 0
 expect_refused "rho rounds overflowing shift" --cofactor --cof-rounds 40
 expect_refused "lambda in the typo window"    --cofactor --lambda1 0.01
 expect_refused "lambda absurdly large"        --cofactor --lambda1 99
@@ -529,6 +673,132 @@ for sj in 0 4095; do
                "sieve-skip output identity" "$shape" "$got"; fail=1
     fi
 done
+# --norm-gate is output-identical by construction (RESULTS finding 141): side
+# 0 skips its norm only where side 1 has no survivor, which k_intersect_compact
+# drops anyway. The default runs it, so this pins --no-norm-gate, the kernel
+# that predates it, to the same 37 byte for byte, and checks each run's banner
+# says which it got. Both slab shapes, as for --sieve-skip: the gate's bit
+# index is slab-relative.
+for sj in 0 4095; do
+    case $sj in
+        0) sjarg=""            ; shape="unslabbed"       ;;
+        *) sjarg="--slab-j $sj"; shape="odd slab starts" ;;
+    esac
+    run --cofactor $sjarg --relations $TMP/ng1.txt > $TMP/ng1.out || true
+    run --cofactor $sjarg --no-norm-gate --relations $TMP/ng0.txt > $TMP/ng0.out || true
+    n1=$(grep 'total relations' $TMP/ng1.out | tail -1 | awk '{print $NF}') || true
+    n0=$(grep 'total relations' $TMP/ng0.out | tail -1 | awk '{print $NF}') || true
+    if [ "$n1" = "37" ] && [ "$n0" = "37" ] && cmp -s $TMP/ng1.txt $TMP/ng0.txt &&
+       grep -q -- '--norm-gate: side 0' $TMP/ng1.out &&
+       ! grep -q -- '--norm-gate: side 0' $TMP/ng0.out; then
+        printf 'PASS   %-34s %s, 37 on and off, byte-identical\n' "norm-gate output identity" "$shape"
+    else
+        printf 'FAIL   %-34s %s, expected 37/37 identical with the gate on/off, got %s/%s\n' \
+               "norm-gate output identity" "$shape" "${n1:-none}" "${n0:-none}"; fail=1
+    fi
+done
+# The refusals keep side 0's apply from reading side 1's bitmap when the fill
+# gate is off: under --fill-concurrent the two sides of a q overlap, so it
+# would be read while side 1 writes it. The message is checked too, so a run
+# refused for some other reason does not pass for this one.
+for off in --no-fill-gate --fill-concurrent; do
+    if ./bench --pipeline --cadofb $FB --poly $POLY $Q --cofactor --norm-gate $off \
+               --relations $TMP/r.txt >$TMP/o 2>&1; then
+        printf 'FAIL   %-34s %s accepted, should have been refused\n' "norm-gate without the fill gate" "$off"; fail=1
+    elif grep -q 'norm-gate reads side 1' $TMP/o; then
+        printf 'PASS   %-34s %s refused\n' "norm-gate without the fill gate" "$off"
+    else
+        printf 'FAIL   %-34s %s refused, but not for the gate\n' "norm-gate without the fill gate" "$off"; fail=1
+    fi
+done
+# --sparse-apply (row 53, finding 164): row-wide sparse side-0 apply + dense
+# overflow fallback, output-identical to dense --norm-gate across unslabbed,
+# odd slab row counts, and an odd slab start with an even row count (so 2-row
+# runs at an odd global j0). Explicit --sparse-apply on every sparse arm so the
+# gate exercises it on non-sm_120 cards too, and asserts the joined slab counts
+# in `--sparse-apply used` rather than only the startup banner.
+for shape_spec in \
+    "unslabbed||37|2-row 1, 1-row 0, dense 0|2-row 0, 1-row 1, dense 0|2-row 1, 1-row 0, dense 0" \
+    "odd slab rows|--slab-j 4095|37|2-row 1, 1-row 4, dense 0|2-row 0, 1-row 5, dense 0|2-row 1, 1-row 4, dense 0" \
+    "odd start 2-row|--J 4097 --slab-j 2049|any|2-row 0, 1-row 2, dense 0|2-row 0, 1-row 2, dense 0|2-row 1, 1-row 1, dense 0"; do
+    IFS='|' read -r shape sjarg want want_a want_1 want_2 <<EOF
+$shape_spec
+EOF
+    run --cofactor $sjarg --no-sparse-apply                     --relations $TMP/sp0.txt > $TMP/sp0.out || true
+    run --cofactor $sjarg --sparse-apply                        --relations $TMP/spa.txt > $TMP/spa.out || true
+    run --cofactor $sjarg --sparse-apply --sparse-apply-rows 1  --relations $TMP/sp1.txt > $TMP/sp1.out || true
+    run --cofactor $sjarg --sparse-apply --sparse-apply-rows 2  --relations $TMP/sp2.txt > $TMP/sp2.out || true
+    n0=$(grep 'total relations' $TMP/sp0.out | tail -1 | awk '{print $NF}') || true
+    na=$(grep 'total relations' $TMP/spa.out | tail -1 | awk '{print $NF}') || true
+    n1=$(grep 'total relations' $TMP/sp1.out | tail -1 | awk '{print $NF}') || true
+    n2=$(grep 'total relations' $TMP/sp2.out | tail -1 | awk '{print $NF}') || true
+    ok_n=0
+    if [ "$want" = "any" ]; then
+        [ -n "$n0" ] && [ "$n0" -gt 0 ] 2>/dev/null && [ "$na" = "$n0" ] && [ "$n1" = "$n0" ] && [ "$n2" = "$n0" ] && ok_n=1
+    else
+        [ "$n0" = "$want" ] && [ "$na" = "$want" ] && [ "$n1" = "$want" ] && [ "$n2" = "$want" ] && ok_n=1
+    fi
+    if [ "$ok_n" -eq 1 ] &&
+       cmp -s $TMP/sp0.txt $TMP/spa.txt && cmp -s $TMP/sp0.txt $TMP/sp1.txt && cmp -s $TMP/sp0.txt $TMP/sp2.txt &&
+       ! grep -q -- '--sparse-apply used' $TMP/sp0.out &&
+       grep -q -- "--sparse-apply used.*$want_a" $TMP/spa.out &&
+       grep -q -- "--sparse-apply used.*$want_1" $TMP/sp1.out &&
+       grep -q -- "--sparse-apply used.*$want_2" $TMP/sp2.out; then
+        printf 'PASS   %-34s %s, %s dense/auto/1-row/2-row, byte-identical\n' "sparse-apply output identity" "$shape" "$n0"
+    else
+        printf 'FAIL   %-34s %s, got %s/%s/%s/%s\n' \
+               "sparse-apply output identity" "$shape" "${n0:-none}" "${na:-none}" "${n1:-none}" "${n2:-none}"; fail=1
+    fi
+done
+# Overflow fallback (k_apply_ovf_dense): raise side 1's allowance on a 512-row
+# slab so 1-row mixes sparse and overflowing blocks (0 < ov1 < 512) and 2-row
+# overflows too, while keeping side 0 tight. Compares both emitted candidates
+# and complete relations byte-for-byte against dense --no-sparse-apply.
+./bench --pipeline --cadofb $FB --poly $POLY $Q --J 512 --allowance 128 --allowance0 68.1 \
+    --no-sparse-apply                    --candidates $TMP/ov0.cand --relations $TMP/ov0.txt > $TMP/ov0.out 2>&1 || true
+./bench --pipeline --cadofb $FB --poly $POLY $Q --J 512 --allowance 128 --allowance0 68.1 \
+    --sparse-apply --sparse-apply-rows 1 --candidates $TMP/ov1.cand --relations $TMP/ov1.txt > $TMP/ov1.out 2>&1 || true
+./bench --pipeline --cadofb $FB --poly $POLY $Q --J 512 --allowance 128 --allowance0 68.1 \
+    --sparse-apply --sparse-apply-rows 2 --candidates $TMP/ov2.cand --relations $TMP/ov2.txt > $TMP/ov2.out 2>&1 || true
+ov1=$(grep -- '--sparse-apply used' $TMP/ov1.out | sed -n 's/.*dense fallback: \([0-9]*\) block.*/\1/p') || true
+ov2=$(grep -- '--sparse-apply used' $TMP/ov2.out | sed -n 's/.*dense fallback: \([0-9]*\) block.*/\1/p') || true
+if [ -s $TMP/ov0.cand ] && [ -s $TMP/ov0.txt ] &&
+   cmp -s $TMP/ov0.cand $TMP/ov1.cand && cmp -s $TMP/ov0.cand $TMP/ov2.cand &&
+   cmp -s $TMP/ov0.txt  $TMP/ov1.txt  && cmp -s $TMP/ov0.txt  $TMP/ov2.txt &&
+   [ -n "$ov1" ] && [ "$ov1" -gt 0 ] 2>/dev/null && [ "$ov1" -lt 512 ] 2>/dev/null &&
+   [ -n "$ov2" ] && [ "$ov2" -gt 0 ] 2>/dev/null; then
+    printf 'PASS   %-34s 1-row %s/512 mixed, 2-row %s ovf, cand+rel identical\n' "sparse-apply overflow fallback" "$ov1" "$ov2"
+else
+    printf 'FAIL   %-34s ovf blocks 1-row=%s 2-row=%s\n' "sparse-apply overflow fallback" "${ov1:-none}" "${ov2:-none}"; fail=1
+fi
+for off in --no-norm-gate --no-fill-gate --fill-concurrent; do
+    if ./bench --pipeline --cadofb $FB --poly $POLY $Q --cofactor --sparse-apply $off \
+               --relations $TMP/r.txt >$TMP/o 2>&1; then
+        printf 'FAIL   %-34s %s accepted, should have been refused\n' "sparse-apply without norm-gate" "$off"; fail=1
+    elif grep -q 'sparse-apply needs --norm-gate' $TMP/o; then
+        printf 'PASS   %-34s %s refused\n' "sparse-apply without norm-gate" "$off"
+    else
+        printf 'FAIL   %-34s %s refused, but not for norm-gate\n' "sparse-apply without norm-gate" "$off"; fail=1
+    fi
+done
+if ./bench --pipeline --cadofb $FB --poly $POLY $Q --cofactor --sparse-apply-rows 1 --no-sparse-apply \
+           --relations $TMP/r.txt >$TMP/o 2>&1; then
+    printf 'FAIL   %-34s accepted, should have been refused\n' "sparse-apply-rows without sparse"; fail=1
+elif grep -q 'sparse-apply-rows needs --sparse-apply' $TMP/o; then
+    printf 'PASS   %-34s refused\n' "sparse-apply-rows without sparse"
+else
+    printf 'FAIL   %-34s refused, but for the wrong reason\n' "sparse-apply-rows without sparse"; fail=1
+fi
+for badshape in "--apply-threads 256" "--logI 11 --region 11" "--region 5"; do
+    if ./bench --pipeline --cadofb $FB --poly $POLY $Q --cofactor --sparse-apply $badshape \
+               --relations $TMP/r.txt >$TMP/o 2>&1; then
+        printf 'FAIL   %-34s %s accepted, should have been refused\n' "sparse-apply unsupported shape" "$badshape"; fail=1
+    elif grep -q 'sparse-apply needs logI in' $TMP/o; then
+        printf 'PASS   %-34s %s refused\n' "sparse-apply unsupported shape" "$badshape"
+    else
+        printf 'FAIL   %-34s %s refused, but for the wrong reason\n' "sparse-apply unsupported shape" "$badshape"; fail=1
+    fi
+done
 expect_refused "sieve-skip not an integer"      --sieve-skip two
 expect_refused "bkthresh below I"               --bkthresh 16384
 expect_refused "bkthresh above 2^30"            --bkthresh 2147483648
@@ -628,6 +898,134 @@ if ./bench --threads 33 --poly $POLY 2>&1 | grep -q 'multiple of 32'; then
     printf 'PASS   %-34s --threads 33 rejected\n' "warp-multiple guard"
 else
     printf 'FAIL   %-34s --threads 33 accepted\n' "warp-multiple guard"; fail=1
+fi
+
+# Row j = 0 (finding 156), on ../oracle/c135.job with the factor base built
+# in-process. At q = 1866083 the q-lattice's point (-1, 0) is (a, b) =
+# (43551, 2), and the bucketed primes 13001 and 19289 hit only row 0, so they
+# got no walk and trial division never saw them. Binaries before the fix
+# emitted that relation twice (from i = +-1), listing 13001*19289 as one large
+# prime; CADO's dup2 aborts on it. Row 0 is now dropped, so: the relations
+# must pass --check-relations (every factor prime, both norms rebuilt),
+# (43551,2) must be absent, no line may repeat, and the count is pinned
+# (ROW0_WANT; the binary before the fix wrote ROW0_WANT + 2, with 2 composite
+# lines). Allowances pinned to what the policy derived at this q, for the same
+# reason as PIN above, and the cofactoriser pinned to the defaults it derived
+# (ECM both sides, 4 rounds of 8 curves, B1/B2 100/3000 on side 0 and
+# 140/4200 on side 1), so a change of default does not move ROW0_WANT.
+ROW0_WANT=365
+C135="--pipeline --cofactor --poly ../oracle/c135.job --logI 13 --J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94 --allowance 58.2 --allowance0 54.81 --cof-ecm --cof-rounds 4 --ecm-curves 8 --ecm-b1-0 100 --ecm-b2-0 3000 --ecm-b1-1 140 --ecm-b2-1 4200 --qrange 1866083:1866084"
+if ./bench $C135 --relations $TMP/row0.txt > $TMP/row0.out 2>&1; then
+    got=$(grep -vc '^#' $TMP/row0.txt || true)
+    nab=$(grep -c '^43551,2:' $TMP/row0.txt || true)
+    ndup=$(grep -v '^#' $TMP/row0.txt | sort | uniq -d | wc -l)
+    if ./bench --poly ../oracle/c135.job --check-relations $TMP/row0.txt > $TMP/row0.chk 2>&1; then chk=ok; else chk=FAIL; fi
+    if [ "$got" = "$ROW0_WANT" ] && [ "$nab" = 0 ] && [ "$ndup" = 0 ] && [ $chk = ok ]; then
+        printf 'PASS   %-34s %s relations, none on row 0, all prime\n' "row 0 dropped (c135, finding 156)" "$got"
+    else
+        printf 'FAIL   %-34s %s relations (want %s), (43551,2) x%s, %s repeated, check-relations %s\n' \
+            "row 0 dropped (c135, finding 156)" "$got" "$ROW0_WANT" "$nab" "$ndup" "$chk"
+        tail -1 $TMP/row0.chk | sed 's/^/       /'; fail=1
+    fi
+else
+    printf 'FAIL   %-34s bench exited nonzero\n' "row 0 dropped (c135, finding 156)"
+    tail -5 $TMP/row0.out | sed 's/^/       /'; fail=1
+fi
+
+# A q whose only two-sided survivors are row 0's (+-1, 0) is an empty q, not a
+# fault (finding 156). J = 1 sieves row 0 alone. At q = 8087413, first root,
+# (+-1, 0) survive both sides: the binary before the fix wrote them as two
+# copies of a relation with a composite factor, and the first build that
+# dropped row 0 died on "no survivors at this q". Required now: exit 0, the
+# two points reported dropped (--verbose-q), no relation. A q with no survivors
+# at all is still fatal (skipcheck.sh).
+C135J1="--pipeline --cofactor --poly ../oracle/c135.job --logI 13 --J 1 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94 --allowance 58.2 --allowance0 54.81 --verbose-q --qrange 8087413: --nq 1"
+rm -f $TMP/row0j1.txt $TMP/row0j1.txt.*
+if ./bench $C135J1 --relations $TMP/row0j1.txt > $TMP/row0j1.out 2>&1; then
+    got=$(grep -vc '^#' $TMP/row0j1.txt || true)
+    if [ "$got" = 0 ] && grep -qF 'q=8087413: 2 row-0 points (+-1, 0) dropped' $TMP/row0j1.out; then
+        printf 'PASS   %-34s exit 0, 2 dropped, no relation\n' "row-0-only q is empty, not fatal"
+    else
+        printf 'FAIL   %-34s %s relations, or the 2 dropped points not reported\n' "row-0-only q is empty, not fatal" "$got"
+        grep -E '^  q=' $TMP/row0j1.out | sed 's/^/       /'; fail=1
+    fi
+else
+    printf 'FAIL   %-34s bench exited nonzero\n' "row-0-only q is empty, not fatal"
+    tail -3 $TMP/row0j1.out | sed 's/^/       /'; fail=1
+fi
+
+# J above the bucket threshold is refused for anything that writes relations
+# (finding 156): bucketed primes with a projective root would miss trial
+# division on rows p, 2p, ... Refused for that reason, not another.
+if ./bench --pipeline --cofactor --poly ../oracle/c135.job --logI 13 --J 16384 --region 13 --maxbits 13 --sq-side 1 --qrange 1866083:1866084 \
+           --relations $TMP/jg.txt > $TMP/jg.out 2>&1; then
+    printf 'FAIL   %-34s accepted, should have been refused\n' "J above bkthresh, relations"; fail=1
+elif grep -q 'above the bucket threshold' $TMP/jg.out; then
+    printf 'PASS   %-34s refused\n' "J above bkthresh, relations"
+else
+    printf 'FAIL   %-34s refused, but not by the J guard\n' "J above bkthresh, relations"
+    tail -2 $TMP/jg.out | sed 's/^/       /'; fail=1
+fi
+
+# ---- --norm interp (row 57, finding 167) ---------------------------------
+# Guarded 128-cell quadratic log-norm interpolation on side 1: default under
+# --norm interp (row 57, finding 167): default on timed architectures
+# (sm_86, sm_89, sm_120) under --pipeline when the launch shape fits (falling
+# back to exact Horner on unsupported shapes or untimed cards, while explicit
+# --norm interp on unsupported shapes is refused), with --norm horner restoring
+# exact Horner. Explicit --norm interp arms exercise the kernel on untimed
+# cards too; the bare default arm checks whichever default this card takes.
+out=$(run --cofactor --relations $TMP/interp_def.txt || true)
+ni_rel=$(grep -vc '^#' $TMP/interp_def.txt 2>/dev/null || true)
+if [ -s $TMP/interp_def.txt ] && [ "$ni_rel" = "37" ] &&
+   printf '%s\n' "$out" | grep -qE -- "--norm (interp:.*; this card's default\)|horner:.*this card's default)" &&
+   ./bench --poly $POLY --check-relations $TMP/interp_def.txt >/dev/null 2>&1; then
+    printf 'PASS   %-34s %s relations verified, default banner present\n' "--norm default (unslabbed)" "$ni_rel"
+else
+    printf 'FAIL   %-34s rels=%s\n' "--norm default (unslabbed)" "${ni_rel:-0}"; fail=1
+fi
+out=$(run --cofactor --norm interp --slab-j 4096 --relations $TMP/interp_sl.txt || true)
+ni_sl=$(grep -vc '^#' $TMP/interp_sl.txt 2>/dev/null || true)
+if [ -s $TMP/interp_sl.txt ] && [ "$ni_sl" = "37" ] &&
+   printf '%s\n' "$out" | grep -q -- '--norm interp:' &&
+   ./bench --poly $POLY --check-relations $TMP/interp_sl.txt >/dev/null 2>&1; then
+    printf 'PASS   %-34s %s relations verified\n' "--norm interp (slabbed)" "$ni_sl"
+else
+    printf 'FAIL   %-34s rels=%s\n' "--norm interp (slabbed)" "${ni_sl:-0}"; fail=1
+fi
+out=$(run --cofactor --norm horner --relations $TMP/horner.txt || true)
+nh_rel=$(grep -vc '^#' $TMP/horner.txt 2>/dev/null || true)
+if [ -s $TMP/horner.txt ] && [ "$nh_rel" = "37" ] &&
+   printf '%s\n' "$out" | grep -q -- '--norm horner: side 1' &&
+   ./bench --poly $POLY --check-relations $TMP/horner.txt >/dev/null 2>&1; then
+    printf 'PASS   %-34s %s relations verified, banner present\n' "--norm horner (explicit opt-out)" "$nh_rel"
+else
+    printf 'FAIL   %-34s rels=%s\n' "--norm horner (explicit opt-out)" "${nh_rel:-0}"; fail=1
+fi
+out=$(run --cofactor --apply-threads 256 --relations $TMP/interp_fb.txt || true)
+nfb_rel=$(grep -vc '^#' $TMP/interp_fb.txt 2>/dev/null || true)
+if [ -s $TMP/interp_fb.txt ] && [ "$nfb_rel" = "37" ] &&
+   printf '%s\n' "$out" | grep -q -- '--norm horner:.*default interp needs' &&
+   ./bench --poly $POLY --check-relations $TMP/interp_fb.txt >/dev/null 2>&1; then
+    printf 'PASS   %-34s fell back to exact Horner (%s rels)\n' "--norm default shape fallback" "$nfb_rel"
+else
+    printf 'FAIL   %-34s rels=%s\n' "--norm default shape fallback" "${nfb_rel:-0}"; fail=1
+fi
+if ./bench --pipeline --cadofb $FB --poly $POLY $Q --norm const \
+           --relations $TMP/r.txt >$TMP/o 2>&1; then
+    printf 'FAIL   %-34s accepted, should have been refused\n' "--norm const under --pipeline"; fail=1
+elif grep -q -- '--norm const applies to the benchmark harness' $TMP/o; then
+    printf 'PASS   %-34s refused\n' "--norm const under --pipeline"
+else
+    printf 'FAIL   %-34s refused, but for the wrong reason\n' "--norm const under --pipeline"; fail=1
+fi
+if ./bench --pipeline --cadofb $FB --poly $POLY $Q --norm interp --region 10 \
+           --relations $TMP/r.txt >$TMP/o 2>&1; then
+    printf 'FAIL   %-34s accepted, should have been refused\n' "--norm interp unsupported shape"; fail=1
+elif grep -q -- '--norm interp needs' $TMP/o; then
+    printf 'PASS   %-34s refused\n' "--norm interp unsupported shape"
+else
+    printf 'FAIL   %-34s refused, but for the wrong reason\n' "--norm interp unsupported shape"; fail=1
 fi
 
 [ $fail = 0 ] && echo "cofactor golden test passed" || { echo "cofactor golden test FAILED"; exit 1; }

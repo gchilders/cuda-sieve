@@ -19,7 +19,7 @@
  * and both the arithmetic WIDTH and the METHOD are sized to them PER SIDE,
  * chosen on the host from that side's mfb and lpb (2026-08-18/19):
  *
- *     width   3 limbs (96 bits) up to mfb 96, 4 (128) above    -- CF_LMAX
+ *     width   3 limbs (96 bits) up to mfb 96, 4 to mfb 127 above  -- CF_LMAX
  *     method  rho at 2LP, ECM at 3LP                           -- cof_meth[]
  *
  * Both rules are in bench.h, both are printed by every run, and both exist
@@ -81,6 +81,14 @@
 #include "watchdog.h"
 #include <stdint.h>
 #include <errno.h>          /* strtoull ERANGE in the relation gate */
+#include <new>              /* the relation writer: std::nothrow */
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#ifndef _WIN32
+#include <signal.h>         /* the writer starts with every signal blocked */
+#include <pthread.h>
+#endif
 /* Directly, not by luck of translation-unit ordering: this header calls
  * bench_mul_u64_wide, bench_u128_take32, bench_seek_end and friends, and it
  * compiled only because bench_kernels.cu happens to include platform.h first.
@@ -114,168 +122,11 @@
  * and resolve --cof-limbs without pulling in a header full of device code.
  * Everything that USES the width is here; only the three names are there. */
 
-#if defined(__CUDACC__)
-#define CF_FN __device__ __forceinline__
-#define CF_NOINLINE __device__ __noinline__
-#define CF_HD static __host__ __device__ __forceinline__
-#else
-#define CF_FN static inline
-#define CF_NOINLINE static
-#define CF_HD static inline
-#endif
-
-/* ---- L-limb arithmetic ------------------------------------------------- *
- *
- * Templated on the limb count so the rational side pays for 64 bits and the
- * algebraic side for 96, rather than both paying prp.cuh's fixed 128. At three
- * limbs the CIOS inner loop is 9 multiply-adds against 16 -- the modmul is the
- * whole cost of this stage, so the limb count is not a detail.
- */
-
-template <int L> struct mz { uint32_t v[L]; };
-
-template <int L> CF_FN int mz_cmp(const mz<L> *a, const mz<L> *b)
-{
-    #pragma unroll
-    for (int i = L - 1; i >= 0; i--)
-        if (a->v[i] != b->v[i]) return a->v[i] < b->v[i] ? -1 : 1;
-    return 0;
-}
-
-template <int L> CF_FN int mz_is_zero(const mz<L> *a)
-{
-    uint32_t o = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) o |= a->v[i];
-    return o == 0;
-}
-
-template <int L> CF_FN int mz_is_one(const mz<L> *a)
-{
-    uint32_t o = a->v[0] ^ 1u;
-    #pragma unroll
-    for (int i = 1; i < L; i++) o |= a->v[i];
-    return o == 0;
-}
-
-template <int L> CF_FN uint32_t mz_sub(mz<L> *a, const mz<L> *b)
-{
-    uint64_t borrow = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint64_t d = (uint64_t)a->v[i] - b->v[i] - borrow;
-        a->v[i] = (uint32_t)d;
-        borrow = (d >> 32) & 1u;
-    }
-    return (uint32_t)borrow;
-}
-
-/* a = a - b mod n, given a, b < n */
-template <int L> CF_FN void mz_sub_mod(mz<L> *a, const mz<L> *b, const mz<L> *n)
-{
-    if (mz_sub<L>(a, b)) {
-        uint64_t c = 0;
-        #pragma unroll
-        for (int i = 0; i < L; i++) {
-            uint64_t s = (uint64_t)a->v[i] + n->v[i] + c;
-            a->v[i] = (uint32_t)s;
-            c = s >> 32;
-        }
-    }
-}
-
-/* a = a + b mod n, given a, b < n */
-template <int L> CF_FN void mz_add_mod(mz<L> *a, const mz<L> *b, const mz<L> *n)
-{
-    uint64_t c = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint64_t s = (uint64_t)a->v[i] + b->v[i] + c;
-        a->v[i] = (uint32_t)s;
-        c = s >> 32;
-    }
-    if (c || mz_cmp<L>(a, n) >= 0) mz_sub<L>(a, n);
-}
-
-/* a = 2a mod n */
-template <int L> CF_FN void mz_dbl_mod(mz<L> *a, const mz<L> *n)
-{
-    uint32_t carry = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint32_t hi = a->v[i] >> 31;
-        a->v[i] = (a->v[i] << 1) | carry;
-        carry = hi;
-    }
-    if (carry || mz_cmp<L>(a, n) >= 0) mz_sub<L>(a, n);
-}
-
-template <int L> CF_FN void mz_rshift1(mz<L> *a)
-{
-    #pragma unroll
-    for (int i = 0; i < L - 1; i++)
-        a->v[i] = (a->v[i] >> 1) | (a->v[i + 1] << 31);
-    a->v[L - 1] >>= 1;
-}
-
-template <int L> CF_FN int mz_bits(const mz<L> *a)
-{
-    #pragma unroll
-    for (int i = L - 1; i >= 0; i--)
-        if (a->v[i]) return i * 32 + (32 - __clz(a->v[i]));
-    return 0;
-}
-
-/* -n^{-1} mod 2^32, Newton. n odd. */
-CF_FN uint32_t mz_n0inv(uint32_t n0)
-{
-    uint32_t inv = n0;
-    for (int k = 0; k < 5; k++) inv *= 2u - n0 * inv;
-    return (uint32_t)(0u - inv);
-}
-
-/* r = a*b*R^-1 mod n, R = 2^(32L). CIOS. */
-template <int L>
-CF_FN void mz_mul(mz<L> *r, const mz<L> *a, const mz<L> *b,
-                  const mz<L> *n, uint32_t n0inv)
-{
-    uint32_t t[L + 2];
-    #pragma unroll
-    for (int i = 0; i < L + 2; i++) t[i] = 0;
-
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint64_t C = 0;
-        #pragma unroll
-        for (int j = 0; j < L; j++) {
-            uint64_t p = (uint64_t)a->v[j] * b->v[i] + t[j] + C;
-            t[j] = (uint32_t)p;
-            C = p >> 32;
-        }
-        {
-            uint64_t p = (uint64_t)t[L] + C;
-            t[L] = (uint32_t)p;
-            t[L + 1] = (uint32_t)(p >> 32);
-        }
-        {
-            uint32_t m = t[0] * n0inv;
-            uint64_t p = (uint64_t)m * n->v[0] + t[0];
-            C = p >> 32;
-            #pragma unroll
-            for (int j = 1; j < L; j++) {
-                p = (uint64_t)m * n->v[j] + t[j] + C;
-                t[j - 1] = (uint32_t)p;
-                C = p >> 32;
-            }
-            p = (uint64_t)t[L] + C;
-            t[L - 1] = (uint32_t)p;
-            t[L] = t[L + 1] + (uint32_t)(p >> 32);
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < L; i++) r->v[i] = t[i];
-    if (t[L] || mz_cmp<L>(r, n) >= 0) mz_sub<L>(r, n);
-}
+/* The L-limb Montgomery arithmetic -- mz<L>, the generic templates, and the
+ * PTX products and add/sub for L = 3 and 4 -- lives in cofac_arith.cuh, so
+ * that mulcheck.cu can test exactly the code k_cofac runs without the rest of
+ * this header. */
+#include "cofac_arith.cuh"
 
 /* Binary GCD. Both arguments are destroyed. n is odd, which removes half the
  * usual bookkeeping: the common power of two is always 1. */
@@ -286,8 +137,63 @@ template <int L> CF_FN void mz_gcd(mz<L> *g, mz<L> a, mz<L> b)
     for (;;) {
         while ((b.v[0] & 1u) == 0u) mz_rshift1<L>(&b);
         if (mz_cmp<L>(&a, &b) > 0) { mz<L> t = a; a = b; b = t; }
-        mz_sub<L>(&b, &a);                       /* b >= a, so no borrow */
+        mz_sub_fast<L>(&b, &a);                  /* b >= a, so no borrow */
         if (mz_is_zero<L>(&b)) { *g = a; return; }
+    }
+}
+
+/* Montgomery modular division: res = (num / den) * R mod n given Montgomery
+ * inputs num_mont = num*R and den_mont = den*R mod n, for odd n.
+ *
+ * Reducing den_mont by 1*R^{-1} gives plain u = den mod n, and running the
+ * binary extended GCD with x1 = num_mont, x2 = 0 maintains
+ *     u * num_mont == x1 * den (mod n)   and   v * num_mont == x2 * den (mod n).
+ * When u == v == 1, x1 == num_mont * den^{-1} == (num / den) * R mod n directly,
+ * with no post-multiply or power-of-2 correction.
+ *
+ * Returns 0 on success (*res set), 1 on a nontrivial factor (*g_out set), or
+ * -1 on a degenerate gcd == n. Flat loop (no nested while) keeps warp
+ * divergence low; CF_NOINLINE keeps one copy per L out of k_cofac's register
+ * and icache budget. */
+template <int L>
+CF_NOINLINE int mz_div_mod_mont(mz<L> *res, mz<L> *g_out,
+                                const mz<L> *num_mont, const mz<L> *den_mont,
+                                const mz<L> *n, uint32_t n0inv)
+{
+    mz<L> plain1, u, v, x1, x2;
+    #pragma unroll
+    for (int i = 0; i < L; i++) { plain1.v[i] = 0; x2.v[i] = 0; }
+    plain1.v[0] = 1u;
+    mz_mul<L>(&u, den_mont, &plain1, n, n0inv);
+    if (mz_is_zero<L>(&u)) { *g_out = *n; return -1; }
+    v = *n;
+    x1 = *num_mont;
+    for (;;) {
+        if ((u.v[0] & 1u) == 0u) {
+            mz_rshift1<L>(&u);
+            mz_half_mod<L>(&x1, n);
+        } else if ((v.v[0] & 1u) == 0u) {
+            mz_rshift1<L>(&v);
+            mz_half_mod<L>(&x2, n);
+        } else {
+            const int cmp = mz_cmp<L>(&u, &v);
+            if (cmp == 0) {
+                if (mz_is_one<L>(&u)) { *res = x1; return 0; }
+                *g_out = u;
+                return (mz_cmp<L>(&u, n) == 0) ? -1 : 1;
+            }
+            if (cmp > 0) {
+                mz_sub_fast<L>(&u, &v);
+                mz_rshift1<L>(&u);
+                mz_sub_mod<L>(&x1, &x2, n);
+                mz_half_mod<L>(&x1, n);
+            } else {
+                mz_sub_fast<L>(&v, &u);
+                mz_rshift1<L>(&v);
+                mz_sub_mod<L>(&x2, &x1, n);
+                mz_half_mod<L>(&x2, n);
+            }
+        }
     }
 }
 
@@ -364,27 +270,28 @@ template <int L> CF_FN void mz_divexact(mz<L> *q, const mz<L> *n, const mz<L> *d
  * around 2^-40, it never emits one with a composite ideal. */
 template <int L> CF_FN int mz_sprp2(const mz<L> *n)
 {
-    mz<L> one, two, nm1, x, base, d;
+    mz<L> one, nm1, x, d;
     uint32_t n0inv = mz_n0inv(n->v[0]);
+    const int nbits = mz_bits<L>(n);
     int r = 0, dbits;
 
+    const int topw = (nbits - 1) >> 5;
+    const uint32_t topb = 1u << ((nbits - 1) & 31);
     #pragma unroll
-    for (int i = 0; i < L; i++) one.v[i] = 0;
-    one.v[0] = 1;
-    for (int i = 0; i < 32 * L; i++) mz_dbl_mod<L>(&one, n);   /* R mod n */
-    two = one; mz_dbl_mod<L>(&two, n);
+    for (int i = 0; i < L; i++) one.v[i] = (i == topw) ? topb : 0u;
+    for (int i = nbits - 1; i < 32 * L; i++) mz_dbl_mod<L>(&one, n); /* R mod n */
 
-    nm1 = *n; { mz<L> t = one; mz_sub<L>(&nm1, &t); }
+    nm1 = *n; { mz<L> t = one; mz_sub_fast<L>(&nm1, &t); }
 
     d = *n; d.v[0] -= 1u;
     while ((d.v[0] & 1u) == 0u) { mz_rshift1<L>(&d); r++; }
     dbits = mz_bits<L>(&d);
 
-    x = one; base = two;
-    for (int i = dbits - 1; i >= 0; i--) {
+    x = one; mz_dbl_mod<L>(&x, n);
+    for (int i = dbits - 2; i >= 0; i--) {
         mz<L> t;
         mz_mul<L>(&t, &x, &x, n, n0inv); x = t;
-        if ((d.v[i >> 5] >> (i & 31)) & 1u) { mz_mul<L>(&t, &x, &base, n, n0inv); x = t; }
+        if ((d.v[i >> 5] >> (i & 31)) & 1u) mz_dbl_mod<L>(&x, n);
     }
     if (mz_cmp<L>(&x, &one) == 0 || mz_cmp<L>(&x, &nm1) == 0) return 1;
     for (int i = 1; i < r; i++) {
@@ -492,42 +399,46 @@ found:
  * Montgomery curves By^2 = x^3 + Ax^2 + x in XZ coordinates, which is the form
  * whose differential addition needs no y and no inversion.
  *
- * The curve constant is kept PROJECTIVE, A24 = (an : ad). Suyama's
- * parameterisation puts A24 = (v-u)^3 (3u+v) / (16 u^3 v), and carrying that as
- * a fraction costs one extra multiply per doubling -- 12 modmuls per ladder bit
- * against 11 -- while removing a modular inversion that would otherwise be paid
- * once per curve per record. At tens of curves per record that trade is clearly
- * the right way round, and it keeps a binary extended GCD out of the file.
- *
- * Stage 2 is the baby-step/giant-step Montgomery-XZ continuation below, at a
- * compile-time D (CF_ECM_D: 30, 60, 120 or 210). The baby residues are the odd
- * u < D/2 coprime to D -- phi(D)/2 of them. The host supplies one mask per
- * giant step; bit k is set when vD-u_k or vD+u_k is prime in (B1,B2]. Thus
- * every lane follows the same giant-step walk and only the cheap
- * product-of-differences loop is masked. A larger D trades a larger baby table
- * for fewer giant steps: (B2-B1)/D of them, at one differential addition each.
+ * Three algorithmic improvements (row 58, finding 168):
+ *   (a) Affine curve constant a24 = (v-u)^3*(3u+v) / (16 u^3 v) mod n, computed
+ *       once per curve by flat-loop binary extended GCD (mz_div_mod_mont, ~179
+ *       mz_mul equivalents at L=4). Cuts x_dbl from 6 to 5 mz_muls (~600 muls
+ *       saved per curve at B1=400); a non-invertible denominator immediately
+ *       yields a factor of n.
+ *   (b) Host-precomputed PRAC Lucas chains for stage 1 (warp-uniform because B1
+ *       is per side), run by an inlined fused-op interpreter without PRAC_R1
+ *       (only 3 live points A, B, C). Cuts stage-1 muls at B1=400 from 6,286
+ *       (affine ladder) to 5,514 (-12.3%) while keeping 128 regs / 2 blk/SM.
+ *   (c) Stage 2 at D = 60 with 8 unsigned baby residues {1,7,11,13,17,19,23,29}
+ *       stored in bank-conflict-free striped shared memory (24 KB at L=3,
+ *       32 KB at L=4; 2 blocks/SM on sm_80..120), built in a 15-op differential
+ *       chain + peeled shared denominator, with x_mul_pair computing both
+ *       [vmin](60Q) and [vmin+1](60Q) in one ladder. Halves giant steps while
+ *       preserving uint8_t masks. Stage 2 reaches no prime below D/2 = 30;
+ *       cf_ecm_s2_lo folds those into stage 1, so B1 may be anything from 2
+ *       up and the domain restriction is on the CONTINUATION, not on B1.
  */
 
-/* CF_ECM_D, CF_ECM_NBABY and CF_ECM_B1_MIN live in bench.h: bench_main's
- * B1/B2 validation needs the same floor. */
-typedef uint32_t cf_s2mask_t;            /* one bit per baby residue */
+#define CF_ECM_D       60u
+#define CF_ECM_NBABY    8u
 #define CF_ECM_MAX_B1   1000000u
 #define CF_ECM_MAX_B2  10000000u
 
 /* One definition supplies both the host mask-bit mapping and the device baby
- * order. A duplicated host/device table can compile and test cleanly while
- * silently assigning different meanings to the same mask bit: the device
- * builds its table by walking the odd m < D/2 and keeping those this accepts,
- * and cf_ecm_baby numbers them in the same walk. */
-CF_HD int cf_ecm_coprime(uint32_t m)
+ * scalar. A duplicated host/device table can compile and test cleanly while
+ * silently assigning different meanings to the same mask bit. */
+CF_HD uint8_t cf_ecm_baby(uint32_t k)
 {
-    return (m & 1u) && m % 3u && m % 5u && (CF_ECM_D % 7u || m % 7u);
-}
-CF_HD uint32_t cf_ecm_baby(uint32_t k)
-{
-    for (uint32_t m = 1, i = 0; m < CF_ECM_D / 2u; m += 2)
-        if (cf_ecm_coprime(m) && i++ == k) return m;
-    return 0;
+    switch (k) {
+    case 0: return 1u;
+    case 1: return 7u;
+    case 2: return 11u;
+    case 3: return 13u;
+    case 4: return 17u;
+    case 5: return 19u;
+    case 6: return 23u;
+    default: return 29u;
+    }
 }
 
 /* Shared composite sieve for both ECM plans. Bounds live here as well as in
@@ -546,79 +457,268 @@ static uint8_t *cf_ecm_sieve(uint32_t limit)
     return composite;
 }
 
-/* Stage 2's first giant step is v >= 1, so it covers primes above D/2 only.
- * A B1 below that leaves (B1, D/2] to stage 1 instead: those primes are
- * folded into its exponent (one power each), and stage 2 starts above
- * cf_ecm_s2_lo(). Every prime up to B2 is still covered once. */
+/* PRAC Lucas-chain opcodes for stage 1 (no PRAC_R1: only 3 live points A,B,C,
+ * avoiding local-memory register spills while giving up only ~15 muls out of
+ * 5,500 at B1=400). */
+enum cf_prac_op_t : uint8_t {
+    CF_PRAC_DBL_A = 0,  /* A <- 2A */
+    CF_PRAC_INIT  = 1,  /* B <- 2A; C <- A */
+    CF_PRAC_FIN   = 2,  /* A <- A + B (diff C) */
+    CF_PRAC_SWAP  = 3,  /* swap(A, B) */
+    CF_PRAC_R2    = 4,  /* B <- A + B (diff C); A <- 2A */
+    CF_PRAC_R4    = 5,  /* C <- A + C (diff B); A <- 2A */
+    CF_PRAC_R5    = 6,  /* T <- A + B (diff C); C <- B; B <- T */
+    CF_PRAC_R6    = 7   /* C <- B + C (diff A); B <- 2B */
+};
+
+static uint32_t cf_gcd_u32(uint32_t a, uint32_t b)
+{
+    while (b) { uint32_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+/* Exact integer verification of a PRAC opcode sequence: confirms that starting
+ * from A = 1 every differential addition has valid difference |P-Q| or P+Q and
+ * the chain ends at A == k. */
+static int cf_prac_verify(uint32_t k, const uint8_t *ops, uint32_t nops)
+{
+    int64_t A = 1, B = 0, C = 0;
+    for (uint32_t i = 0; i < nops; i++) {
+        auto sim_add = [](int64_t P, int64_t Q, int64_t D, int *ok) -> int64_t {
+            if (P <= 0 || Q <= 0 || D <= 0) { *ok = 0; return 0; }
+            const int64_t diff = P > Q ? P - Q : Q - P;
+            if (D == diff)  return P + Q;
+            if (D == P + Q) return diff;
+            *ok = 0;
+            return 0;
+        };
+        int ok = 1;
+        int64_t T;
+        switch (ops[i]) {
+        case CF_PRAC_DBL_A: A = 2 * A; break;
+        case CF_PRAC_INIT:  B = 2 * A; C = A; break;
+        case CF_PRAC_FIN:   A = sim_add(A, B, C, &ok); break;
+        case CF_PRAC_SWAP:  T = A; A = B; B = T; break;
+        case CF_PRAC_R2:    B = sim_add(A, B, C, &ok); A = 2 * A; break;
+        case CF_PRAC_R4:    C = sim_add(A, C, B, &ok); A = 2 * A; break;
+        case CF_PRAC_R5:    T = sim_add(A, B, C, &ok); C = B; B = T; break;
+        case CF_PRAC_R6:    C = sim_add(B, C, A, &ok); B = 2 * B; break;
+        default:            return 0;
+        }
+        if (!ok || A <= 0) return 0;
+    }
+    return A == (int64_t)k;
+}
+
+/* Build a minimum-mul PRAC Lucas chain (affine cost: x_add=6, x_dbl=5) for an
+ * odd multiplier k >= 3. Writes ops into best_ops (capacity >= 512) and returns
+ * the op count (0 on failure), with mul cost in *cost_out. */
+static uint32_t cf_prac_build_odd(uint32_t k, uint8_t best_ops[512], int *cost_out)
+{
+    static const double ratios[7] = {
+        1.6180339887498948, 1.7236067977499790, 1.6183471196562281,
+        1.6179144065288178, 1.6129032258064515, 1.5, 1.3819660112501051
+    };
+    uint32_t best_len = 0;
+    int best_cost = 0x3fffffff;
+
+    if (k == 3u) {
+        best_ops[0] = CF_PRAC_INIT;
+        best_ops[1] = CF_PRAC_FIN;
+        *cost_out = 5 + 6;
+        return 2u;
+    }
+
+    auto try_r = [&](uint32_t r, int max_lim) {
+        for (int r5_lim = 2; r5_lim <= max_lim; r5_lim++) {
+            uint8_t cur[512];
+            uint32_t len = 0;
+            int cost = 5;                       /* CF_PRAC_INIT */
+            uint32_t d = k - r, e = r;
+            cur[len++] = CF_PRAC_INIT;
+            d -= e;
+            while (d != e && len < 508u) {
+                if (d < e) {
+                    uint32_t tmp = d; d = e; e = tmp;
+                    cur[len++] = CF_PRAC_SWAP;
+                }
+                if (d <= 4u * e && (d - e) % 6u == 0u) {
+                    d = (d - e) >> 1;
+                    cur[len++] = CF_PRAC_R2; cost += 11;
+                } else if ((d & 1u) == 0u) {
+                    d >>= 1;
+                    cur[len++] = CF_PRAC_R4; cost += 11;
+                } else if ((e & 1u) != 0u) {
+                    d = (d - e) >> 1;
+                    cur[len++] = CF_PRAC_R2; cost += 11;
+                } else if (d <= (uint32_t)r5_lim * e) {
+                    d -= e;
+                    cur[len++] = CF_PRAC_R5; cost += 6;
+                } else {
+                    e >>= 1;
+                    cur[len++] = CF_PRAC_R6; cost += 11;
+                }
+                if (cost >= best_cost) break;
+            }
+            if (d == 1u && e == 1u && cost + 6 < best_cost) {
+                cur[len++] = CF_PRAC_FIN;
+                cost += 6;
+                best_cost = cost;
+                best_len = len;
+                memcpy(best_ops, cur, len);
+            }
+        }
+    };
+
+    if (k <= 500u) {
+        for (uint32_t r = 1u; r * 2u < k; r++)
+            if (cf_gcd_u32(k, r) == 1u) try_r(r, 4);
+    } else {
+        const int dspan = (k <= 4000u) ? 3 : 1;
+        const int mlim  = (k <= 4000u) ? 4 : 3;
+        for (int ri = 0; ri < 7; ri++) {
+            const uint32_t r0 = (uint32_t)((double)k / (1.0 + ratios[ri]) + 0.5);
+            for (int dl = -dspan; dl <= dspan; dl++) {
+                const int64_t rr = (int64_t)r0 + dl;
+                if (rr >= 1 && (uint64_t)rr * 2u < k &&
+                    cf_gcd_u32(k, (uint32_t)rr) == 1u)
+                    try_r((uint32_t)rr, mlim);
+            }
+        }
+        /* Guaranteed fallback if golden-ratio neighbourhood missed (e.g. small
+         * prime factor crowding). */
+        if (!best_len) {
+            for (uint32_t r = 1u; r * 2u < k && !best_len; r++)
+                if (cf_gcd_u32(k, r) == 1u) try_r(r, 4);
+        }
+    }
+    if (!best_len || !cf_prac_verify(k, best_ops, best_len)) return 0u;
+    *cost_out = best_cost;
+    return best_len;
+}
+
+/* Stage 2's first giant step is v >= 1 and every prime is written q = vD +/- u
+ * with 0 < u < D/2, so stage 2 can only reach primes above D/2. A B1 below
+ * that would leave (B1, D/2] covered by NEITHER stage. cf_ecm_s2_lo is where
+ * stage 2 actually starts; the primes between B1 and it are folded into
+ * stage 1 instead, one power each, so every prime up to B2 is still covered
+ * exactly once.
+ *
+ * Ported from origin/main 924e62b, whose version sits on the D=210 prime-power
+ * stage 1. Here stage 1 is Kyle's PRAC opcode stream, so the fold lands in
+ * cf_ecm_prac_plan's loop rather than in an exponent array. Without this the
+ * build simply REFUSES a B1 below D/2 -- cf_ecm_dev_init prints "empty ECM
+ * stage-2 plan" and fails -- which is loud but is a capability origin/main
+ * has and this tree did not. */
 static uint32_t cf_ecm_s2_lo(uint32_t b1)
 {
     return b1 > CF_ECM_D / 2u ? b1 : CF_ECM_D / 2u;
 }
 
-/* The stage-1 exponent lcm(1..B1) -- times the primes in (B1, D/2] when
- * stage 2 is on and B1 < D/2 (see cf_ecm_s2_lo) -- held as its prime powers
- * rather than as one big integer: each is at most B1 (or D/2), so the ladder
- * for it is a dozen bits and the whole schedule is an array of uint32 instead
- * of a 1.4*B1-bit number the device would have to store and shift. Returns
- * the count. b2 == 0 is stage 1 alone. */
-static uint32_t cf_ecm_plan(uint32_t b1, uint32_t b2, uint32_t **out)
+/* Host stage-1 PRAC schedule for lcm(1..B1) -- times the primes in (B1, D/2]
+ * when stage 2 is on and B1 < D/2, see cf_ecm_s2_lo: emits the flat opcode
+ * stream into *ops_out (caller frees) and stores the prime-power count in
+ * *npp_out. b2 == 0 means stage 1 alone, and then nothing is folded.
+ * Returns the opcode count (0 on invalid B1 or allocation failure). */
+static uint32_t cf_ecm_prac_plan(uint32_t b1, uint32_t b2, uint8_t **ops_out,
+                                 uint32_t *npp_out)
 {
-    uint32_t n = 0, cap = 0, *s = NULL;
-    uint8_t *sieve;
+    uint8_t *sieve, *ops = NULL;
+    uint32_t nops = 0, cap = 0, npp = 0;
+    *ops_out = NULL;
+    if (npp_out) *npp_out = 0;
     uint32_t top = b1;
-    if (b1 < 2 || b1 > CF_ECM_MAX_B1) { *out = NULL; return 0; }
+    if (b1 < 2u || b1 > CF_ECM_MAX_B1) return 0u;
+    /* the fold: stage 2 starts at cf_ecm_s2_lo(b1), so stage 1 has to carry
+     * everything below it that B1 does not already cover. */
     if (b2 > b1 && b1 < CF_ECM_D / 2u)
         top = b2 < CF_ECM_D / 2u ? b2 : CF_ECM_D / 2u;
     sieve = cf_ecm_sieve(top);
-    if (!sieve) { *out = NULL; return 0; }
-    for (uint32_t p = 2; p <= top; p++) {
+    if (!sieve) return 0u;
+
+    auto append = [&](const uint8_t *src, uint32_t cnt) -> int {
+        if (nops + cnt > cap) {
+            uint32_t ncap = cap ? cap * 2u : 1024u;
+            while (ncap < nops + cnt) ncap *= 2u;
+            uint8_t *grown = (uint8_t *)realloc(ops, ncap);
+            if (!grown) return -1;
+            ops = grown;
+            cap = ncap;
+        }
+        memcpy(ops + nops, src, cnt);
+        nops += cnt;
+        return 0;
+    };
+
+    for (uint32_t p = 2u; p <= top; p++) {
         if (sieve[p]) continue;
-        {   /* the largest power of p that still fits under B1; above B1, p */
-            uint64_t pe = p;
-            while (pe * p <= b1) pe *= p;
-            if (n == cap) {
-                uint32_t *grown;
-                cap = cap ? cap * 2 : 256;
-                grown = (uint32_t *)realloc(s, (size_t)cap * sizeof(*s));
-                if (!grown) { free(s); free(sieve); *out = NULL; return 0; }
-                s = grown;
+        npp++;
+        uint32_t e = 0;
+        uint64_t pe = 1;
+        while (pe * p <= b1) { pe *= p; e++; }
+        /* A folded prime is above B1, so the loop above never ran and e is 0.
+         * It is contributed once, like any prime whose square exceeds B1. */
+        if (!e) e = 1u;
+        if (p == 2u) {
+            uint8_t dbls[32];
+            for (uint32_t i = 0; i < e; i++) dbls[i] = CF_PRAC_DBL_A;
+            if (append(dbls, e)) goto fail;
+        } else if (e == 1u) {
+            uint8_t cp[512];
+            int cost_p = 0;
+            const uint32_t lp = cf_prac_build_odd(p, cp, &cost_p);
+            if (!lp || append(cp, lp)) goto fail;
+        } else {
+            uint8_t cp[512], cpe[512];
+            int cost_p = 0, cost_pe = 0;
+            const uint32_t lp  = cf_prac_build_odd(p, cp, &cost_p);
+            const uint32_t lpe = cf_prac_build_odd((uint32_t)pe, cpe, &cost_pe);
+            if (!lp || !lpe) goto fail;
+            if ((int64_t)e * cost_p <= (int64_t)cost_pe) {
+                for (uint32_t i = 0; i < e; i++)
+                    if (append(cp, lp)) goto fail;
+            } else {
+                if (append(cpe, lpe)) goto fail;
             }
-            s[n++] = (uint32_t)pe;
         }
     }
     free(sieve);
-    *out = s;
-    return n;
+    *ops_out = ops;
+    if (npp_out) *npp_out = npp;
+    return nops;
+fail:
+    free(ops);
+    free(sieve);
+    return 0u;
 }
 
-/* Build the stage-2 prime-pair schedule. For every prime q in (lo, B2],
- * lo = cf_ecm_s2_lo(B1), write q = vD +/- u with 0 < u < D/2. Since q > lo >=
- * D/2 > 7, q is coprime to D and u is a baby residue. One x-coordinate
- * comparison covers both signs. Empty giant steps remain in the schedule so
- * the device can advance with one differential addition rather than restart a
- * scalar multiplication at every populated v.
- *
- * Returns 0 and the giant-step count in *nv_out -- 0 when no prime lies in
- * (lo, B2], all of them folded into stage 1 -- or -1 on bad bounds, an
- * allocation failure, or a prime with no baby residue (an inconsistency
- * between cf_ecm_coprime and D that must not silently drop primes). */
+/* Build the stage-2 prime-pair schedule for D = 60. For every prime q in
+ * (lo, B2], where lo = cf_ecm_s2_lo(B1) >= D/2 = 30, write q = vD +/- u with
+ * 0 < u < D/2. THE LOWER BOUND IS lo, NOT B1 -- that is what makes the
+ * residue mapping total, and it holds however small B1 is. Since q > 30,
+ * q >= 31 is coprime to 60, v >= 1, and u is one of the 8 residues
+ * {1,7,11,13,17,19,23,29} (one uint8_t mask bit each): a q whose u matched
+ * none of them would be dropped from the schedule in silence, so the bound
+ * is load-bearing rather than decorative. One x-coordinate comparison covers
+ * both signs. Empty giant steps remain in the schedule so the device
+ * advances with one differential addition. */
+/* Returns 0 on success -- with *nv_out possibly 0, meaning every prime in
+ * (B1, B2] was folded into stage 1 and there is no stage 2 to run, which the
+ * launch already handles by dispatching k_cofac<L,1,0> on s2nv -- or -1 on
+ * bad bounds or an allocation failure. The count is an out-param because 0
+ * stopped being a failure when B1 below D/2 became legal (924e62b). */
 static int cf_ecm_stage2_plan(uint32_t b1, uint32_t b2, uint32_t *vmin_out,
-                              cf_s2mask_t **mask_out, uint32_t *nv_out)
+                              uint8_t **mask_out, uint32_t *nv_out)
 {
-    uint8_t *composite = NULL;
-    cf_s2mask_t *mask = NULL;
-    int8_t kidx[CF_ECM_D / 2u];
-    uint32_t qlo, qhi, vmin, vmax, nv, nb = 0;
+    uint8_t *composite = NULL, *mask = NULL;
+    uint32_t qlo, qhi, vmin, vmax, nv;
+    /* Stage 2 starts here, not at B1: see cf_ecm_s2_lo. The B1 < D/2 case
+     * used to be refused outright; the primes it cannot reach are now in
+     * stage 1's schedule instead. */
     const uint32_t lo = cf_ecm_s2_lo(b1);
     *vmin_out = 0; *mask_out = NULL; *nv_out = 0;
-    if (b2 <= b1 || b1 < CF_ECM_B1_MIN || b1 > CF_ECM_MAX_B1 ||
-        b2 > CF_ECM_MAX_B2)
-        return -1;
-    /* u -> mask bit, in cf_ecm_baby's order, once. */
-    for (uint32_t u = 0; u < CF_ECM_D / 2u; u++)
-        kidx[u] = (int8_t)(cf_ecm_coprime(u) ? (int)nb++ : -1);
-    if (nb != CF_ECM_NBABY) return -1;
-    if (b2 <= lo) return 0;                  /* all of (B1, B2] in stage 1 */
+    if (b2 <= b1 || b1 > CF_ECM_MAX_B1 || b2 > CF_ECM_MAX_B2) return -1;
+    if (b2 <= lo) return 0;   /* every prime in (B1, B2] folded into stage 1 */
     composite = cf_ecm_sieve(b2);
     if (!composite) return -1;
     for (qlo = lo + 1; qlo <= b2 && composite[qlo]; qlo++) {}
@@ -627,16 +727,16 @@ static int cf_ecm_stage2_plan(uint32_t b1, uint32_t b2, uint32_t *vmin_out,
     vmin = (qlo + CF_ECM_D / 2) / CF_ECM_D;
     vmax = (qhi + CF_ECM_D / 2) / CF_ECM_D;
     nv = vmax - vmin + 1;
-    mask = (cf_s2mask_t *)calloc(nv, sizeof *mask);
+    mask = (uint8_t *)calloc(nv, 1);
     if (!mask) { free(composite); return -1; }
     for (uint32_t q = qlo; q <= qhi; q++) if (!composite[q]) {
         const uint32_t v = (q + CF_ECM_D / 2) / CF_ECM_D;
         const uint32_t vd = v * CF_ECM_D;
         const uint32_t u = q > vd ? q - vd : vd - q;
-        if (u >= CF_ECM_D / 2u || kidx[u] < 0) {
-            free(composite); free(mask); return -1;
-        }
-        mask[v - vmin] |= (cf_s2mask_t)1u << kidx[u];
+        for (uint32_t k = 0; k < CF_ECM_NBABY; k++)
+            if (u == cf_ecm_baby(k)) {
+                mask[v - vmin] |= (uint8_t)(1u << k); break;
+            }
     }
     free(composite);
     *vmin_out = vmin; *mask_out = mask; *nv_out = nv;
@@ -661,9 +761,9 @@ CF_FN void mz_small(mz<L> *r, uint32_t k, const mz<L> *one, const mz<L> *n)
     }
 }
 
-/* 2P. r must not alias p. */
+/* 2P with affine a24 = (A+2)/4 mod n (5 mz_muls). r must not alias p. */
 template <int L>
-CF_FN void x_dbl(mpt<L> *r, const mpt<L> *p, const mz<L> *an, const mz<L> *ad,
+CF_FN void x_dbl(mpt<L> *r, const mpt<L> *p, const mz<L> *a24,
                  const mz<L> *n, uint32_t n0inv)
 {
     mz<L> t1, t2, s1, s2, d, w, z;
@@ -672,15 +772,13 @@ CF_FN void x_dbl(mpt<L> *r, const mpt<L> *p, const mz<L> *an, const mz<L> *ad,
     mz_mul<L>(&s1, &t1, &t1, n, n0inv);            /* (X+Z)^2 */
     mz_mul<L>(&s2, &t2, &t2, n, n0inv);            /* (X-Z)^2 */
     d = s1; mz_sub_mod<L>(&d, &s2, n);             /* 4XZ     */
-    mz_mul<L>(&t1, ad, &s1, n, n0inv);
-    mz_mul<L>(&r->X, &t1, &s2, n, n0inv);          /* ad*(X+Z)^2*(X-Z)^2 */
-    mz_mul<L>(&t2, ad, &s2, n, n0inv);
-    mz_mul<L>(&w, an, &d, n, n0inv);
-    z = t2; mz_add_mod<L>(&z, &w, n);
+    mz_mul<L>(&r->X, &s1, &s2, n, n0inv);          /* (X+Z)^2*(X-Z)^2 */
+    mz_mul<L>(&w, a24, &d, n, n0inv);              /* a24*4XZ */
+    z = s2; mz_add_mod<L>(&z, &w, n);
     mz_mul<L>(&r->Z, &d, &z, n, n0inv);
 }
 
-/* P+Q given the difference D = P-Q. r must not alias p, q or d. */
+/* P+Q given the difference D = P-Q. r must not alias p, q or dif. */
 template <int L>
 CF_FN void x_add(mpt<L> *r, const mpt<L> *p, const mpt<L> *q, const mpt<L> *dif,
                  const mz<L> *n, uint32_t n0inv)
@@ -700,188 +798,180 @@ CF_FN void x_add(mpt<L> *r, const mpt<L> *p, const mpt<L> *q, const mpt<L> *dif,
     mz_mul<L>(&r->Z, &dif->X, &b, n, n0inv);
 }
 
-/* P = [k]P by the Montgomery ladder. k is a prime power <= B1, so this is a
- * dozen bits at most and the ladder's constant-time shape costs nothing. */
+/* Compute both [k]P and [k+1]P in one Montgomery ladder (k >= 1). Used to seed
+ * stage 2's starting giant steps [vmin](60Q) and [vmin+1](60Q) in one call. */
 template <int L>
-CF_FN void x_mul(mpt<L> *p, uint32_t k, const mz<L> *an, const mz<L> *ad,
-                 const mz<L> *n, uint32_t n0inv, uint64_t *work)
+CF_NOINLINE void x_mul_pair(mpt<L> *r0_out, mpt<L> *r1_out, const mpt<L> *p,
+                            uint32_t k, const mz<L> *a24,
+                            const mz<L> *n, uint32_t n0inv, uint64_t *work)
 {
     mpt<L> r0 = *p, r1, t;
     int b = 31;
-    if (k < 2) { if (!k) { for (int i = 0; i < L; i++) { p->X.v[i] = 0; p->Z.v[i] = 0; } } return; }
+    if (k == 1u) {
+        *r0_out = *p;
+        x_dbl<L>(r1_out, p, a24, n, n0inv);
+        (*work)++;
+        return;
+    }
     while (b > 0 && !((k >> b) & 1u)) b--;
-    x_dbl<L>(&r1, p, an, ad, n, n0inv);
+    x_dbl<L>(&r1, p, a24, n, n0inv);
     for (b--; b >= 0; b--) {
         if ((k >> b) & 1u) {
             x_add<L>(&t, &r1, &r0, p, n, n0inv); r0 = t;
-            x_dbl<L>(&t, &r1, an, ad, n, n0inv);  r1 = t;
+            x_dbl<L>(&t, &r1, a24, n, n0inv);    r1 = t;
         } else {
             x_add<L>(&t, &r1, &r0, p, n, n0inv); r1 = t;
-            x_dbl<L>(&t, &r0, an, ad, n, n0inv);  r0 = t;
+            x_dbl<L>(&t, &r0, a24, n, n0inv);    r0 = t;
         }
         (*work)++;
     }
-    *p = r0;
+    *r0_out = r0;
+    *r1_out = r1;
 }
 
-/* Keep one copy of the ladder behind a call boundary. Force-inlining x_mul at
- * every baby/giant setup site makes nvcc expand seven copies of the bigint
- * arithmetic into this already-large kernel and markedly increases both
- * compile time and register pressure. */
+/* Execute the host-precomputed PRAC stage-1 Lucas chain. Inlined (CF_FN) so
+ * A, B, C stay in registers rather than spilling behind an ABI boundary. */
 template <int L>
-CF_NOINLINE void x_mul_s2(mpt<L> *p, uint32_t k, const mz<L> *an,
-                          const mz<L> *ad, const mz<L> *n, uint32_t n0inv,
-                          uint64_t *work)
+CF_FN void x_prac_run(mpt<L> *P, const uint8_t *__restrict ops, uint32_t nops,
+                      const mz<L> *a24, const mz<L> *n, uint32_t n0inv,
+                      uint64_t *work)
 {
-    x_mul<L>(p, k, an, ad, n, n0inv, work);
+    mpt<L> A = *P, B, C, T;
+    for (uint32_t i = 0; i < nops; i++) {
+        switch (ops[i]) {
+        case CF_PRAC_DBL_A:
+            x_dbl<L>(&T, &A, a24, n, n0inv); A = T;
+            break;
+        case CF_PRAC_INIT:
+            x_dbl<L>(&B, &A, a24, n, n0inv); C = A;
+            break;
+        case CF_PRAC_FIN:
+            x_add<L>(&T, &A, &B, &C, n, n0inv); A = T;
+            break;
+        case CF_PRAC_SWAP:
+            T = A; A = B; B = T;
+            break;
+        case CF_PRAC_R2:
+            x_add<L>(&T, &A, &B, &C, n, n0inv); B = T;
+            x_dbl<L>(&T, &A, a24, n, n0inv);    A = T;
+            break;
+        case CF_PRAC_R4:
+            x_add<L>(&T, &A, &C, &B, n, n0inv); C = T;
+            x_dbl<L>(&T, &A, a24, n, n0inv);    A = T;
+            break;
+        case CF_PRAC_R5:
+            x_add<L>(&T, &A, &B, &C, n, n0inv); C = B; B = T;
+            break;
+        default: /* CF_PRAC_R6 */
+            x_add<L>(&T, &B, &C, &A, n, n0inv); C = T;
+            x_dbl<L>(&T, &B, a24, n, n0inv);    B = T;
+            break;
+        }
+        (*work)++;
+    }
+    *P = A;
 }
 
-/* One pass over the baby-step/giant-step continuation (D = CF_ECM_D). All selected
- * cross-products are accumulated and normally only one gcd is paid. If hits
- * for different prime factors make that gcd equal n, replay the same curve and
- * gcd each selected difference. The replay is rare, preserves the fast common
- * path, and prevents a batched product from swallowing every factor it found. */
+/* One pass over the D = 60 baby-step/giant-step continuation.
+ *
+ * The 8 baby steps {1,7,11,13,17,19,23,29}Q and the giant step 60Q are built
+ * once in a 15-op differential chain, then put on a shared denominator
+ * bz = prod_j Z_j with rescaled x-coordinates bx[k] = X_k * prod_{j!=k} Z_j
+ * stored in bank-conflict-free striped shared memory (24 KB at L=3, 32 KB at
+ * L=4 per 256-thread block) so they do not bloat the thread's local stack.
+ * Every active giant step hoists G->X * bz once and evaluates selected pairs
+ * with one multiply each. If the batched product's gcd equals n, replay the
+ * giant-step walk (reusing the already-computed baby table in s_bx) and gcd
+ * each selected difference individually. */
 template <int L>
 CF_NOINLINE int mz_ecm_stage2_pass(mz<L> *fac, const mpt<L> *Q,
-                                    const mz<L> *an, const mz<L> *ad,
-                                    const mz<L> *one, const mz<L> *n,
-                                    uint32_t n0inv,
-                                    const cf_s2mask_t *__restrict masks,
-                                    uint32_t vmin, uint32_t nv,
-                                    uint64_t *work)
+                                   const mz<L> *a24, const mz<L> *one,
+                                   const mz<L> *n, uint32_t n0inv,
+                                   const uint8_t *__restrict masks,
+                                   uint32_t vmin, uint32_t nv,
+                                   uint64_t *work,
+                                   uint32_t *s_bx, uint32_t tid)
 {
-    /* The baby steps are held on a SHARED DENOMINATOR: bx[k] = X_k *
-     * prod_{j!=k} Z_j against one bz = prod_j Z_j, so (bx[k] : bz) is the
-     * same projective point (X_k : Z_k) was. Every cross product below is
-     * then the old one scaled by prod_{j!=k} Z_j.
-     *
-     * That scaling leaves gcd(d, n) alone only when the scale factor is a UNIT
-     * mod n. It normally is -- cofcheck.sh's pinned counts match and a 148-q
-     * A/B produced identical relations either way -- but that is empirical,
-     * NOT a proof, and an earlier version of this comment wrongly claimed the
-     * factors were provably identical.
-     *
-     * Note the BLAST RADIUS when it is not. Every bx[k] except k's own carries
-     * Z_k as a factor, so ONE baby step whose Z shares a factor f with n
-     * contaminates the cross product of every OTHER k. All of those gcds
-     * become multiples of f, which may surface f earlier than the per-point
-     * form would, or may grow to exactly n and be discarded by the g != n
-     * guard -- losing chances the per-point form kept independent. Z_k == 0
-     * mod n is the extreme: every other k's d collapses to 0 and is rejected
-     * outright, while k's own term survives. The per-point form has no such
-     * coupling between k.
-     *
-     * It needs a baby-step Z sharing a factor with n (the lucky-hit case
-     * stage 1 usually catches), and it can NEVER return a wrong factor: any
-     * gcd with n is a true divisor, and g == n is rejected. That is what
-     * makes this safe -- "never returns a non-factor", not "same factors".
-     *
-     * The point is the inner loop: with one denominator for every baby step,
-     * the X_G * Z term is common to all k and hoists out, so a selected pair
-     * costs ONE multiply instead of two. At B1=200/B2=6000 that is ~540 fewer
-     * mz_mul per curve against the rescale's one-off cost -- 4*NBABY mz_mul
-     * issued, two per k in each of the forward and backward passes. Three of
-     * those are provably redundant (both passes open by multiplying into
-     * acc == one, which is the identity in Montgomery form, and the backward
-     * pass's final acc update is never read), so 4*NBABY - 3 do real work.
-     * Peeling them is left alone deliberately: 3 multiplies per replay is
-     * ~1% of the ~540 this change saves, and it is not worth restructuring
-     * delicate modular arithmetic for. Measured
-     * A/B on gfx1103 (oracle/c183, 148 q, only this function differing):
-     * algebraic queue 52.62/52.18 -> 50.19/49.75 ms, ~4.6%, with the rational
-     * (rho) queue unchanged as the control and 596 relations either way.
-     *
-     * Chosen over per-point affine normalisation deliberately: affine needs a
-     * modular inverse, there is no mz_inv in this file, and a binary extended
-     * GCD in device code is new delicate arithmetic for no extra gain here.
-     * The shared denominator needs no inversion at all.
-     *
-     * NOT a register-pressure fix, and not why RDNA1/2 lost stage 2 -- every
-     * stage-2 kernel is already at vgpr=128, so trimming live values relocates
-     * spill rather than freeing registers (measured: scratch 336 -> 384 on
-     * gfx1030 L=3). That was the gfx10 MUBUF stack lowering; see CLAUDE.md. */
-    mz<L> bx[CF_ECM_NBABY], bz;
+#if defined(__CUDACC__)
+    auto load_bx = [&](int k) -> mz<L> {
+        mz<L> r;
+        #pragma unroll
+        for (int l = 0; l < L; l++)
+            r.v[l] = s_bx[(k * L + l) * COFAC_THREADS_MAX + tid];
+        return r;
+    };
+    auto save_bx = [&](int k, const mz<L> &v) {
+        #pragma unroll
+        for (int l = 0; l < L; l++)
+            s_bx[(k * L + l) * COFAC_THREADS_MAX + tid] = v.v[l];
+    };
+#else
+    mz<L> bx_loc[CF_ECM_NBABY];
+    (void)s_bx; (void)tid;
+    auto load_bx = [&](int k) -> mz<L> { return bx_loc[k]; };
+    auto save_bx = [&](int k, const mz<L> &v) { bx_loc[k] = v; };
+#endif
+
+    mz<L> bz, prod, g;
     mpt<L> step, prev, cur, next;
-    mz<L> prod, g;
+
+    /* Build {1,7,11,13,17,19,23,29}Q and 60Q once (invariant across replay),
+     * then rescale bx[0..7] onto the shared denominator bz = prod Z_k. */
+    {
+        mz<L> bzs[CF_ECM_NBABY], acc, t;
+        mpt<L> q2, q3, q5, q6, q7, q11, q13, q17, q19, q23, q29, q10, q20, q30;
+        save_bx(0, Q->X); bzs[0] = Q->Z;
+        x_dbl<L>(&q2, Q, a24, n, n0inv);
+        x_add<L>(&q3, &q2, Q, Q, n, n0inv);
+        x_add<L>(&q5, &q3, &q2, Q, n, n0inv);
+        x_dbl<L>(&q6, &q3, a24, n, n0inv);
+        x_add<L>(&q7,  &q6,  Q,   &q5,  n, n0inv); save_bx(1, q7.X);  bzs[1] = q7.Z;
+        x_add<L>(&q11, &q6,  &q5, Q,    n, n0inv); save_bx(2, q11.X); bzs[2] = q11.Z;
+        x_add<L>(&q13, &q7,  &q6, Q,    n, n0inv); save_bx(3, q13.X); bzs[3] = q13.Z;
+        x_add<L>(&q17, &q11, &q6, &q5,  n, n0inv); save_bx(4, q17.X); bzs[4] = q17.Z;
+        x_add<L>(&q19, &q13, &q6, &q7,  n, n0inv); save_bx(5, q19.X); bzs[5] = q19.Z;
+        x_add<L>(&q23, &q17, &q6, &q11, n, n0inv); save_bx(6, q23.X); bzs[6] = q23.Z;
+        x_add<L>(&q29, &q23, &q6, &q17, n, n0inv); save_bx(7, q29.X); bzs[7] = q29.Z;
+        x_dbl<L>(&q10, &q5,  a24, n, n0inv);
+        x_dbl<L>(&q20, &q10, a24, n, n0inv);
+        x_add<L>(&q30, &q20, &q10, &q10, n, n0inv);
+        x_dbl<L>(&step, &q30, a24, n, n0inv);
+        (*work) += 15u;
+
+        /* Peeled forward/backward prefix products (4*NBABY - 5 = 27 muls). */
+        acc = bzs[0];
+        for (int k = 1; k < (int)CF_ECM_NBABY; k++) {
+            mz<L> bk = load_bx(k);
+            mz_mul<L>(&t, &bk, &acc, n, n0inv); save_bx(k, t);
+            mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t;
+        }
+        bz = acc;
+        acc = bzs[CF_ECM_NBABY - 1];
+        for (int k = (int)CF_ECM_NBABY - 2; k >= 0; k--) {
+            mz<L> bk = load_bx(k);
+            mz_mul<L>(&t, &bk, &acc, n, n0inv); save_bx(k, t);
+            if (k > 0) { mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t; }
+        }
+    }
 
     for (int replay = 0; replay < 2; replay++) {
         prod = *one;
-        {
-            /* Each baby step is built in ONE scratch point, then split into
-             * bx[k] and bzs[k]; bx[] doubles as the running accumulator, so
-             * no separate prefix array is needed.
-             *
-             * This does NOT reduce peak storage, and an earlier version of
-             * this comment wrongly implied it did: an mpt<L> is (X, Z), so
-             * the baby[CF_ECM_NBABY] this replaced was already 2*NBABY mz
-             * values -- exactly what bx[] + bzs[] is. With p, acc, t and gx
-             * live on top, the peak is slightly HIGHER, which is what the
-             * measured scratch 336 -> 384 below is. Deliberately NOT unrolled --
-             * x_mul_s2 is __noinline__, and unrolling its call sites widens
-             * the live range of every argument across all NBABY calls. */
-            mz<L> bzs[CF_ECM_NBABY], acc, t;
-            {
-                /* The odd multiples [m]Q, m < D/2, by one differential
-                 * addition each: [m+2]Q = [m]Q + [2]Q, difference [m-2]Q.
-                 * Those coprime to D are the baby steps, in cf_ecm_baby's
-                 * order. One ladder per baby would cost ~log2(m) ladder steps
-                 * each -- at D=210, 24 of them -- for what this walk does in
-                 * 52 additions. */
-                mpt<L> q2, pm, cm, nm;
-                uint32_t kk = 0;
-                x_dbl<L>(&q2, Q, an, ad, n, n0inv);
-                pm = *Q;
-                bx[kk] = pm.X; bzs[kk] = pm.Z; kk++;        /* m = 1 */
-                x_add<L>(&cm, &q2, Q, Q, n, n0inv);         /* m = 3 */
-                (*work)++;
-                for (uint32_t m = 3; m < CF_ECM_D / 2u; m += 2) {
-                    /* cf_ecm_coprime orders the baby steps for the host's
-                     * mask too (cf_ecm_stage2_plan's kidx), and the plan
-                     * refuses to build unless it accepts exactly NBABY
-                     * residues -- so kk cannot overrun bx[]. */
-                    if (cf_ecm_coprime(m)) { bx[kk] = cm.X; bzs[kk] = cm.Z; kk++; }
-                    if (m + 2 < CF_ECM_D / 2u) {
-                        x_add<L>(&nm, &cm, &q2, &pm, n, n0inv);
-                        pm = cm; cm = nm;
-                        (*work)++;
-                    }
-                }
-            }
-            /* Forward: bx[k] = X_k * prod_{j<k} Z_j, acc ends at prod_j Z_j. */
-            acc = *one;
-            for (uint32_t k = 0; k < CF_ECM_NBABY; k++) {
-                mz_mul<L>(&t, &bx[k], &acc, n, n0inv); bx[k] = t;
-                mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t;
-            }
-            bz = acc;
-            /* Backward: acc holds prod_{j>k} Z_j, so this completes each
-             * bx[k] to X_k * prod_{j!=k} Z_j. */
-            acc = *one;
-            for (int k = (int)CF_ECM_NBABY - 1; k >= 0; k--) {
-                mz_mul<L>(&t, &bx[k], &acc, n, n0inv); bx[k] = t;
-                mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t;
-            }
-        }
-        step = *Q; x_mul_s2<L>(&step, CF_ECM_D, an, ad, n, n0inv, work);
-        prev = step; x_mul_s2<L>(&prev, vmin, an, ad, n, n0inv, work);
-        if (nv > 1) {
-            cur = step;
-            x_mul_s2<L>(&cur, vmin + 1, an, ad, n, n0inv, work);
-        }
+        x_mul_pair<L>(&prev, &cur, &step, vmin, a24, n, n0inv, work);
 
         for (uint32_t vi = 0; vi < nv; vi++) {
             const mpt<L> *G = vi ? &cur : &prev;
-            const cf_s2mask_t mask = masks[vi];
+            const uint32_t mask = masks[vi];
             if (mask) {
                 /* One denominator for every baby step, so this term is the
                  * same for all k -- hoisted out of the loop below, and not
                  * computed at all on a giant step that selects nothing. */
                 mz<L> gx;
                 mz_mul<L>(&gx, &G->X, &bz, n, n0inv);
+                #pragma unroll
                 for (uint32_t k = 0; k < CF_ECM_NBABY; k++)
-                    if (mask & ((cf_s2mask_t)1u << k)) {
-                        mz<L> b, d;
-                        mz_mul<L>(&b, &bx[k], &G->Z, n, n0inv);
+                    if (mask & (1u << k)) {
+                        mz<L> bk = load_bx((int)k), b, d;
+                        mz_mul<L>(&b, &bk, &G->Z, n, n0inv);
                         d = gx; mz_sub_mod<L>(&d, &b, n);
                         (*work)++;              /* one selected stage-2 pair */
                         if (replay) {
@@ -896,7 +986,7 @@ CF_NOINLINE int mz_ecm_stage2_pass(mz<L> *fac, const mpt<L> *Q,
             }
             if (vi + 1 < nv && vi) {
                 x_add<L>(&next, &cur, &step, &prev, n, n0inv);
-                (*work)++;                       /* one stage-2 giant step */
+                (*work)++;                      /* one stage-2 giant step */
                 prev = cur; cur = next;
             }
         }
@@ -908,16 +998,18 @@ CF_NOINLINE int mz_ecm_stage2_pass(mz<L> *fac, const mpt<L> *Q,
     return 0;
 }
 
-/* One curve of stage 1. `s` holds the prime powers p^e <= B1, ascending.
- * Returns 1 and a nontrivial factor when gcd(Z, n) splits n. */
+/* One curve of ECM (stage 1 via PRAC + optional D = 60 stage 2).
+ * Returns 1 and a nontrivial factor when Suyama inversion, stage 1, or stage 2
+ * splits n. */
 template <int L, int STAGE2>
 CF_FN int mz_ecm(mz<L> *fac, const mz<L> *n, uint32_t sigma,
-                 const uint32_t *__restrict s, uint32_t ns,
-                 const cf_s2mask_t *__restrict s2mask, uint32_t s2vmin,
-                 uint32_t s2nv, uint64_t *work)
+                 const uint8_t *__restrict prac, uint32_t nprac,
+                 const uint8_t *__restrict s2mask, uint32_t s2vmin,
+                 uint32_t s2nv, uint64_t *work,
+                 uint32_t *s_bx, uint32_t tid)
 {
     const uint32_t n0inv = mz_n0inv(n->v[0]);
-    mz<L> one, sig, u, v, t, w, an, ad, g;
+    mz<L> one, sig, u, v, t, w, an, ad, a24, g;
     mpt<L> P;
 
     #pragma unroll
@@ -950,14 +1042,20 @@ CF_FN int mz_ecm(mz<L> *fac, const mz<L> *n, uint32_t sigma,
     mz_mul<L>(&ad, &w, &v, n, n0inv);                             /* *v       */
     if (mz_is_zero<L>(&ad)) return 0;
 
-    for (uint32_t i = 0; i < ns; i++)
-        x_mul<L>(&P, s[i], &an, &ad, n, n0inv, work);
+    {
+        const int rc = mz_div_mod_mont<L>(&a24, &g, &an, &ad, n, n0inv);
+        if (rc == 1) { *fac = g; return 1; }
+        if (rc < 0) return 0;
+    }
+
+    x_prac_run<L>(&P, prac, nprac, &a24, n, n0inv, work);
 
     mz_gcd<L>(&g, P.Z, *n);
     if (mz_is_one<L>(&g)) {
         if constexpr (STAGE2) {
-            if (mz_ecm_stage2_pass<L>(fac, &P, &an, &ad, &one, n, n0inv,
-                                      s2mask, s2vmin, s2nv, work)) return 1;
+            if (mz_ecm_stage2_pass<L>(fac, &P, &a24, &one, n, n0inv,
+                                      s2mask, s2vmin, s2nv, work,
+                                      s_bx, tid)) return 1;
         }
         return 0;
     }
@@ -973,17 +1071,28 @@ CF_FN int mz_ecm(mz<L> *fac, const mz<L> *n, uint32_t sigma,
  * them -- which is why this makes far fewer primality calls than a general
  * cofactorizer would. On this job that threshold is 2^54 on the algebraic side,
  * so only the middle part of a 3LP split is ever tested.
+ *
+ * "By construction" holds only if trial division saw EVERY factor-base prime
+ * dividing the norm. Row j = 0 broke that (finding 156): bucketed primes with
+ * a projective transformed root were never offered there, and the product of
+ * two of them went out as one large prime. k_intersect_compact now drops row
+ * 0. Any future path that skips a prime's hits must either drop the point or
+ * make this rule test primality; `--check-relations` catches the symptom.
  */
 /* METHOD 0 is Pollard-Brent rho and `budget` is an iteration count; METHOD 1 is
  * ECM and `budget` is a CURVE count. Both are bounded per launch and
  * neither turns an exhausted budget into a proof, so the requeue structure
- * around them is unchanged. */
+ * around them is unchanged.
+ *
+ * On CF_INCOMPLETE, *nout is the number of splits this call made before the
+ * budget ran out (0: it found nothing). The round driver's abort rule reads
+ * it; see cf_sched_t's abort_after. */
 template <int L, int METHOD, int STAGE2>
 CF_FN int mz_split(const mz<L> *n0, const mz<L> *lim2, uint32_t lpb,
                    uint32_t c0, uint32_t budget, uint64_t *out, int *nout,
-                   uint64_t *acc, const uint32_t *__restrict s, uint32_t ns,
-                   const cf_s2mask_t *__restrict s2mask, uint32_t s2vmin,
-                   uint32_t s2nv)
+                   uint64_t *acc, const uint8_t *__restrict prac, uint32_t nprac,
+                   const uint8_t *__restrict s2mask, uint32_t s2vmin,
+                   uint32_t s2nv, uint32_t *s_bx, uint32_t tid)
 {
     mz<L> st[CF_MAXFAC];
     int sp = 0, nf = 0;
@@ -1004,13 +1113,13 @@ CF_FN int mz_split(const mz<L> *n0, const mz<L> *lim2, uint32_t lpb,
         }
         if (mz_sprp2<L>(&m)) return CF_DEAD;        /* prime, and >= lim2 > 2^lpb */
         if constexpr (METHOD == 0) {
-            if (!mz_rho<L>(&g, &m, c0, budget, acc)) return CF_INCOMPLETE;
+            if (!mz_rho<L>(&g, &m, c0, budget, acc)) { *nout = nf + sp; return CF_INCOMPLETE; }
         } else {
             uint32_t cv = 0;
             for (; cv < budget; cv++)
-                if (mz_ecm<L, STAGE2>(&g, &m, c0 * 1000u + cv + 6u, s, ns,
-                                      s2mask, s2vmin, s2nv, acc)) break;
-            if (cv == budget) return CF_INCOMPLETE;
+                if (mz_ecm<L, STAGE2>(&g, &m, c0 * 1000u + cv + 6u, prac, nprac,
+                                      s2mask, s2vmin, s2nv, acc, s_bx, tid)) break;
+            if (cv == budget) { *nout = nf + sp; return CF_INCOMPLETE; }
         }
         mz_divexact<L>(&h, &m, &g);
         if (sp + 2 > CF_MAXFAC) return CF_OVERFLOW;
@@ -1075,10 +1184,17 @@ void k_cofac(const mz<L> *__restrict n, mz<L> lim2, uint32_t lpb,
                         uint8_t *__restrict status,
                         uint64_t *__restrict fac, uint8_t *__restrict nfac,
                         unsigned long long *__restrict iters,
-                        const uint32_t *__restrict s, uint32_t ns,
-                        const cf_s2mask_t *__restrict s2mask, uint32_t s2vmin,
-                        uint32_t s2nv, uint32_t ibeg, uint32_t iend)
+                        const uint8_t *__restrict prac, uint32_t nprac,
+                        const uint8_t *__restrict s2mask, uint32_t s2vmin,
+                        uint32_t s2nv, uint32_t ibeg, uint32_t iend,
+                        uint8_t *__restrict part)
 {
+    /* Striped bank-conflict-free shared memory for D=60 stage-2 baby table
+     * (24 KB at L=3, 32 KB at L=4; 4 B dummy for rho or stage-1-only). */
+    __shared__ uint32_t s_bx_arr[(METHOD == 1 && STAGE2 == 1)
+                                 ? (CF_ECM_NBABY * L * COFAC_THREADS_MAX) : 1];
+    uint32_t *const s_bx = (METHOD == 1 && STAGE2 == 1) ? s_bx_arr : NULL;
+    const uint32_t tid = threadIdx.x;
     /* [ibeg, iend) is this launch's slice of the compacted list; cf_sched_t's
      * `chunk` comment says why the caller may split a round this way. The
      * count is still read on the device, so the host never has to know it and
@@ -1098,8 +1214,12 @@ void k_cofac(const mz<L> *__restrict n, mz<L> lim2, uint32_t lpb,
         if (status[t] != CF_INCOMPLETE) continue;
         v = n[t];
         st = mz_split<L, METHOD, STAGE2>(&v, &lim2, lpb, c0, budget, o, &k,
-                                         &acc, s, ns, s2mask, s2vmin, s2nv);
+                                         &acc, prac, nprac, s2mask, s2vmin,
+                                         s2nv, s_bx, tid);
         if (iters) iters[t] += (unsigned long long)acc;   /* summed over rounds */
+        /* Sticky: a record that has split once is a record worth more rounds.
+         * NULL when the side has no abort rule, so nothing is stored. */
+        if (part && st == CF_INCOMPLETE && k) part[t] = 1;
         status[t] = (uint8_t)st;
         if (st == CF_OK) {
             nfac[t] = (uint8_t)k;
@@ -1115,12 +1235,13 @@ void k_cofac(const mz<L> *__restrict n, mz<L> lim2, uint32_t lpb,
  * before every round, so round r+1 sees only what round r left unresolved --
  * which on the algebraic side is where the requeue cost actually lives. */
 __global__ void k_cof_selflags(uint32_t n, const uint8_t *__restrict st,
-                               uint32_t *__restrict flag)
+                               uint32_t *__restrict flag,
+                               const uint8_t *__restrict part, int only_part)
 {
     const uint64_t stride = bench_grid_stride_x();
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
-        flag[t] = (st[t] == CF_INCOMPLETE) ? 1u : 0u;
+        flag[t] = (st[t] == CF_INCOMPLETE && (!only_part || part[t])) ? 1u : 0u;
     }
 }
 
@@ -1149,15 +1270,36 @@ __global__ void k_cof_selscatter(uint32_t n, const uint32_t *__restrict flag,
  * So the schedule lives in one place now, parameterised by the two things that
  * actually differ between callers: which method, and how much of it.
  */
+/* One side's ECM plan on the device: stage 1's PRAC Lucas-chain opcodes up to
+ * B1 and the D=60 stage-2 mask for (B1, B2]. One per side since finding 126 --
+ * a 2LP side next to a 3LP one needs about half the 3LP side's B1 -- and shared
+ * by the inline queue and the standalone --cofac path, which used to build one
+ * plan each, inline. */
+typedef struct {
+    uint32_t  b1, b2;
+    uint8_t  *d_prac;
+    uint32_t  nprac, ns;
+    uint8_t  *d_s2mask;
+    uint32_t  s2vmin, s2nv;
+} cf_ecm_dev_t;
+
 typedef struct {
     int      method;        /* 0 = Pollard-Brent rho, 1 = ECM                */
     int      rounds;
     uint32_t budget;        /* rho iterations in round 0; doubles each round */
     uint32_t curves;        /* ECM curves attempted per round                */
-    const uint32_t *d_s;    /* ECM stage-1 prime powers, on device           */
-    uint32_t ns;
-    const cf_s2mask_t *d_s2mask;/* stage-2 prime-pair mask per giant step  */
-    uint32_t s2vmin, s2nv;
+    /* This side's plan, by pointer so that no caller copies its fields: four
+     * hand copies of them is how one side would end up with the other's. */
+    const cf_ecm_dev_t *ecm;
+    /* THE ABORT RULE (finding 126): from round `abort_after` on (0-based, so
+     * the first abort_after rounds run every unresolved record), only records
+     * that have split at least once in some earlier round are run again. 0 =
+     * never. Set only on a 3LP ECM side: there a record that has found nothing
+     * in a round goes on to split ~0.1% of the time and one that has found a
+     * factor 22-44%, while a 2LP side's unsplit records split ~60% of the time
+     * and must keep every round. Records dropped by it stay CF_INCOMPLETE and
+     * are counted as stuck, which is what they are. */
+    int      abort_after;
     /* Records per launch. ALWAYS A CONCRETE COUNT, never a sentinel: a value
      * at or above the batch means one launch (the original behaviour,
      * bit-for-bit), and callers with nothing to say pass UINT32_MAX rather
@@ -1199,6 +1341,7 @@ typedef struct {
  * reallocate them per flush. */
 typedef struct {
     uint32_t *d_flag, *d_off, *d_bsum, *d_sel, *d_nsel;
+    uint8_t  *d_part;   /* per record: has split at least once (abort rule) */
 } cf_work_t;
 
 /* Run one side of one batch to exhaustion of its round budget. Records that
@@ -1249,15 +1392,29 @@ typedef struct {
  * event record forces ordering, so this measures the FIRST slice of the first
  * round and nothing else; the rest of the flush is untouched. */
 typedef struct { cudaEvent_t a, b; int armed, fired; } cof_peak_t;
+/* thread_local for the same reason g_cof_stream below is, and the omission
+ * was worse here: this points at pk0/pk1, which are LOCALS of cofq_flush's
+ * own frame holding events it destroys at `done:`. --instances runs N
+ * pipelines on N host threads, each with its own cofq_flush, so as a plain
+ * static one instance could read a pointer into another instance's dead
+ * frame -- cudaEventRecord on a destroyed event, or a NULL deref against the
+ * `g_cof_peak = NULL` the sibling writes between the arming and the record.
+ * The quieter outcome is the one that would have gone unnoticed: the elapsed
+ * time spans events recorded by the wrong thread on the wrong stream, so the
+ * launch measurement the chunk controller steers on is nonsense. */
 static thread_local cof_peak_t *g_cof_peak;
 
 /* The stream the cross-q queue's flush runs on. 0 is the legacy default
- * stream and the original, fully synchronous behaviour. --cof-async sets it to
- * a non-blocking stream so a flush, driven from its own host thread, overlaps
- * the sieving of the next special-q (the glas arrangement). Everything a flush
- * launches, records, copies or waits on goes through it; see cof_sync and
- * cof_d2h, which fall back to the device-wide forms when it is 0 so that the
- * default path is bit-for-bit what it was. */
+ * stream and the original, fully synchronous behaviour. --cof-async sets it
+ * to a non-blocking stream so a flush, driven from its own host thread,
+ * overlaps the sieving of the next special-q (the glas arrangement).
+ * Everything a flush launches, records, copies or waits on goes through it;
+ * see cof_sync and cof_d2h, which fall back to the device-wide forms when it
+ * is 0 so that the default path is bit-for-bit what it was.
+ *
+ * thread_local, because the flush thread is handed the value explicitly:
+ * a new thread starts with 0, which would put its kernels on the default
+ * stream while the host waited on the other one. */
 static thread_local cudaStream_t g_cof_stream = 0;
 
 /* Set while --cof-async initialises its second buffer set, so cofq_init's
@@ -1290,12 +1447,17 @@ static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n
 {
     const uint32_t nb = (n + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
     if (!n) return;
+    /* Zeroed per side per batch, on the stream every launch here uses. NULL
+     * -- nothing written -- unless the rule can actually fire. */
+    uint8_t *part = (S->abort_after && S->abort_after < S->rounds) ? W->d_part : NULL;
+    if (part) cudaMemsetAsync(part, 0, n, g_cof_stream);
     for (int r = 0; r < S->rounds; r++) {
         /* Ordered prefix scan, not an atomic append: the job order is then a
          * function of the status array alone and the output stays reproducible
          * byte for byte. Three small kernels over the batch -- microseconds
          * against a stage that runs for tens of milliseconds. */
-        k_cof_selflags<<<blocks, threads, 0, g_cof_stream>>>(n, d_status, W->d_flag);
+        k_cof_selflags<<<blocks, threads, 0, g_cof_stream>>>(n, d_status, W->d_flag, part,
+                                            part && r >= S->abort_after);
         k_scan_pass1<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(W->d_flag, n, W->d_off, W->d_bsum);
         k_scan_pass2<<<1, 1024, 0, g_cof_stream>>>(W->d_bsum, nb);
         k_scan_pass3<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(W->d_off, n, W->d_bsum);
@@ -1319,21 +1481,22 @@ static void cf_run_rounds(const mz<L> *d_n, mz<L> lim2, uint32_t lpb, uint32_t n
                                && g_cof_peak->armed);
             if (_peak) cudaEventRecord(g_cof_peak->a, g_cof_stream);
             if (S->method) {
-                if (S->s2nv)
+                if (S->ecm->s2nv)
                     k_cofac<L, 1, 1><<<blocks, kth, 0, g_cof_stream>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
                         W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
-                        S->d_s, S->ns, S->d_s2mask, S->s2vmin, S->s2nv, b, e);
+                        S->ecm->d_prac, S->ecm->nprac, S->ecm->d_s2mask,
+                        S->ecm->s2vmin, S->ecm->s2nv, b, e, part);
                 else
                     k_cofac<L, 1, 0><<<blocks, kth, 0, g_cof_stream>>>(
                         d_n, lim2, lpb, (uint32_t)(r + 1), S->curves,
                         W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
-                        S->d_s, S->ns, NULL, 0, 0, b, e);
+                        S->ecm->d_prac, S->ecm->nprac, NULL, 0, 0, b, e, part);
             } else {
                 k_cofac<L, 0, 0><<<blocks, kth, 0, g_cof_stream>>>(
                     d_n, lim2, lpb, (uint32_t)(r + 1), S->budget << r,
                     W->d_sel, W->d_nsel, d_status, d_fac, d_nfac, d_iters,
-                    NULL, 0, NULL, 0, 0, b, e);
+                    NULL, 0, NULL, 0, 0, b, e, part);
             }
             if (_peak) {
                 cudaEventRecord(g_cof_peak->b, g_cof_stream);
@@ -1420,7 +1583,12 @@ static int cf_run_rounds_dyn(int L, const uint32_t *d_n, uint64_t lim,
  * resident, only the ~2% of records that become relations are ever read back.
  */
 
+/* Overridable only for tests (DEFS, a pricing build): a smaller queue fills
+ * mid-band, so qhgate.sh reaches the slabs whose k_cof_enqueue waits for the
+ * host's count because the queue lacks room for their bound. */
+#ifndef CQ_FLUSH
 #define CQ_FLUSH  131072u        /* candidates per flush, ~67 special-q */
+#endif
 
 /* ---- auto chunk sizing -------------------------------------------------- *
  *
@@ -1433,15 +1601,22 @@ static int cf_run_rounds_dyn(int L, const uint32_t *d_n, uint64_t lim,
  */
 #define COF_CHUNK_TARGET_MS   250.0f
 
-/* B2 above which cofq_init warns that record chunking can no longer bound a
- * launch. A record's stage-2 work is its giant steps, (B2-B1)/D, plus one
- * product per prime in (B1, B2] -- and the prime count depends on B2 alone, so
- * B2 is the measure that means the same thing at every D. (This used to be
- * 20,000 GIANT STEPS: B2 ~600,000 at D=30, but ~4.2M once D went to 210, a
- * warning 7x later than meant.) 40x the derived default's B2 of 15,000 and
- * ~16x below the 10^7 of the one configuration known to trip a watchdog; see
- * the warning site in cofq_init for why this is a judgement rather than a
- * measurement. */
+/* B2 above which cf_ecm_dev_init warns that record chunking can no longer
+ * bound a launch. A record's stage-2 work is its giant steps, ~(B2-B1)/D,
+ * times the baby residues scanned at each -- and the product is ~B2 * NBABY/D,
+ * which barely moves with D, while the giant-step COUNT moves with it
+ * directly. So B2 is the measure that means the same thing at every D.
+ *
+ * Ported from origin/main 4505bb4, which was Phase 3's "re-examine at D = 60"
+ * action. At D = 60 this is the SAME LINE as the 10,000 giant steps it
+ * replaces (10,000 x 60 = 600,000), so nothing changes here today; what
+ * changes is that moving D no longer silently moves the threshold, which is
+ * exactly what happened upstream when D went 30 -> 210 and the warning began
+ * firing 7x later than meant.
+ *
+ * 40x the derived default's B2 of ~15,000 and ~16x below the 10^7 of the one
+ * configuration known to trip a watchdog; see the warning site for why this
+ * is a judgement rather than a measurement. */
 #define COF_S2_B2_WATCHDOG_WARN  600000u
 
 /* The floor is `blocks * threads`: one record per thread, and never less.
@@ -1496,6 +1671,91 @@ static void cof_report_chunk(uint32_t chunk, uint32_t n, int pinned)
             pinned ? "pinned by --cof-chunk" : "auto");
 }
 
+static void cf_ecm_dev_free(cf_ecm_dev_t *E)
+{
+    if (E->d_prac) cudaFree(E->d_prac);
+    if (E->d_s2mask) cudaFree(E->d_s2mask);
+    memset(E, 0, sizeof(*E));
+}
+
+/* Build the plan for (b1, b2) and report it on stdout as side `side`. b2 = 0
+ * leaves stage 2 off. Returns -1 on an empty plan or a device failure, with
+ * nothing left allocated. */
+static int cf_ecm_dev_init(cf_ecm_dev_t *E, uint32_t b1, uint32_t b2,
+                           uint32_t curves, int side)
+{
+    uint8_t *h_prac = NULL;
+    uint8_t *h_s2mask = NULL;
+    memset(E, 0, sizeof(*E));
+    E->b1 = b1; E->b2 = b2;
+    E->nprac = cf_ecm_prac_plan(b1, b2, &h_prac, &E->ns);
+    if (!E->nprac) {
+        fprintf(stderr, "  cofac: empty ECM plan for B1=%u\n", b1);
+        return -1;
+    }
+    if (CUDA_CHECKED(cudaMalloc(&E->d_prac, (size_t)E->nprac)) ||
+        CUDA_CHECKED(cudaMemcpy(E->d_prac, h_prac, (size_t)E->nprac,
+                                cudaMemcpyHostToDevice)))
+        goto fail;
+    free(h_prac); h_prac = NULL;
+    if (b2) {
+        if (cf_ecm_stage2_plan(b1, b2, &E->s2vmin, &h_s2mask, &E->s2nv)) {
+            fprintf(stderr, "  cofac: cannot build the ECM stage-2 plan for"
+                    " B1=%u B2=%u\n", b1, b2);
+            goto fail;
+        }
+        /* s2nv == 0 is legal now: B1 below D/2 with B2 no higher than D/2
+         * puts every stage-2 prime into stage 1, and the launch dispatches
+         * k_cofac<L,1,0>. Nothing to upload in that case. */
+        if (E->s2nv &&
+            (CUDA_CHECKED(cudaMalloc(&E->d_s2mask, E->s2nv)) ||
+             CUDA_CHECKED(cudaMemcpy(E->d_s2mask, h_s2mask, E->s2nv,
+                                     cudaMemcpyHostToDevice))))
+            goto fail;
+        free(h_s2mask); h_s2mask = NULL;
+    }
+    if (!g_cofq_quiet)
+    printf("  cofactor queue: side %d ECM B1 = %u, %u prime powers (%u PRAC ops),"
+           " B2 = %u (%u giant steps), %u curves per round\n", side, b1, E->ns,
+           E->nprac, b2, E->s2nv, curves);
+    /* The one thing --cof-chunk cannot bound.
+     *
+     * Chunking splits the RECORD list, so the smallest launch it can make
+     * is one record per thread. A launch therefore never gets shorter than
+     * ONE record's own splitting work, and stage 2 is where that can grow
+     * without limit: the giant-step count is B2/60, so a large B2 buys a
+     * per-record cost no slice size can divide.
+     *
+     * The auto-derived configuration is nowhere near this -- cof_auto_b1
+     * returns 100..1120, so B2 is 3,000..33,600 and s2nv is ~50..560
+     * giant steps -- which is why the default path needs no warning. The
+     * one configuration observed to actually trip a device watchdog is
+     * --ecm-b1 400000 (B2 clamped to 10^7, ~160,000 giant steps at D=60),
+     * which reproducibly kills the stage-2 kernel on gfx1103 and is why
+     * cofcheck.sh skips that case on HIP.
+     *
+     * THE THRESHOLD IS A JUDGEMENT, NOT A MEASUREMENT. The real boundary
+     * is per-device and nobody has measured it; this sits well above the
+     * derived default and well below the one value known to fail, and it
+     * warns rather than refuses because a fast card runs these settings
+     * perfectly well. Do not restate it as a supported limit. */
+    if (b2 > COF_S2_B2_WATCHDOG_WARN)
+        fprintf(stderr, "  cofactor queue: WARNING: side %d: %u giant steps/curve"
+                " x %u curves is far above the derived default (~50-560"
+                " steps at B1 100-1120). --cof-chunk bounds a launch by"
+                " RECORDS and cannot go below one record, so this much"
+                " stage-2 work per record can still exceed a slow device's"
+                " GPU watchdog and be killed mid-launch"
+                " (cudaErrorLaunchTimeout, or \"unspecified launch"
+                " failure\" on AMD). Lower --ecm-b2 if tasks fail that"
+                " way.\n", side, E->s2nv, curves);
+    return 0;
+fail:
+    free(h_prac); free(h_s2mask);
+    cf_ecm_dev_free(E);
+    return -1;
+}
+
 typedef struct {
     uint32_t cap, n, rcap;
     /* The two cofactors, narrowed from the 256-bit norm residual to L0/L1
@@ -1534,10 +1794,11 @@ typedef struct {
     uint64_t *d_sp0,  *d_sp1;             /* cap * CF_MAXFAC split primes */
     uint8_t  *d_nsp0, *d_nsp1;
     uint32_t *d_flag, *d_off, *d_bsum, *d_idx, *d_nrel;
+    uint8_t  *d_part[2];                  /* cf_work_t's, per side, cap    */
     uint32_t *d_sel, *d_nsel;             /* compacted job list per round  */
     /* Records whose residual did not fit L0/L1 limbs. Unreachable while
      * resolve_and_check_cofactor_config holds -- cof_classify has already rejected
-     * anything above mfb, and mfb is refused above 32*L -- so this is an
+     * anything above mfb, and mfb is refused above CF_WIDTH_BITS(L) -- so this is an
      * assertion on that chain, in the same spirit as the rcap check in
      * cofq_flush. It is one predicated OR per record and it converts the one
      * failure mode this whole width machinery exists to prevent, a silently
@@ -1633,16 +1894,17 @@ typedef struct {
     uint32_t eff_prev_valve;
     float    ms_prev_valve;
     int      valve_parked;
-    uint32_t *d_s, ns, ecm_curves;
-    /* Method PER SIDE, 0 = Pollard-Brent rho, 1 = ECM. Per side and not per
-     * job because the two sides of a real job are usually different shapes:
-     * AS276 is mfbr 64 / lpbr 33 on the rational side (2LP) and
-     * mfba 101 / lpba 35 on the algebraic (3LP), and the measured winner
-     * differs between exactly those two cases -- rho by ~1.1x at 2LP, ECM by
-     * 2-4x at 3LP (RESULTS finding 70). A per-job choice would get one of the
-     * two sides wrong on nearly every job. */
+    cf_ecm_dev_t ecm[2];                  /* per side; empty on a rho side */
+    uint32_t ecm_curves;
+    int      abort_after[2];              /* cf_sched_t's, per side        */
+    /* Method PER SIDE, 0 = Pollard-Brent rho, 1 = ECM. Per side because the
+     * two sides of a real job are usually different shapes -- AS276 is
+     * mfbr 64 / lpbr 33 (2LP) and mfba 101 / lpba 35 (3LP) -- and the winner
+     * used to differ between them: rho by ~1.1x at 2LP, ECM by 2-4x at 3LP
+     * (RESULTS finding 70). Since the PTX arithmetic ECM wins both (finding
+     * 125) and the default is ECM on both sides, but --cof-rho and A/B runs
+     * still need the two to be independent. */
     int meth[2];
-    cf_s2mask_t *d_s2mask; uint32_t s2vmin, s2nv;/* ECM stage-2 schedule   */
     double ms_rat, ms_alg, ms_host;
     unsigned long long nseen, nrel;
     /* Per side, per CF_* status, accumulated over flushes. `ndead`/`nstuck`
@@ -1655,7 +1917,11 @@ typedef struct {
      * up early", and those look identical in every other number the run
      * prints. */
     unsigned long long nst[2][4];
-    unsigned long long *d_nst;            /* 8 counters, device side       */
+    /* Of nst[sd][CF_INCOMPLETE], the records the abort rule stopped running
+     * because they had found nothing -- by design, not for want of budget.
+     * Kept apart so the stuck-rate warning reads only the second kind. */
+    unsigned long long nabandon[2];
+    unsigned long long *d_nst;            /* 10 counters, device side      */
 } cofq_t;
 
 /* Append one special-q's joint candidates. Everything the relation will need
@@ -1670,9 +1936,13 @@ __global__ void k_cof_enqueue(const bn_t *__restrict cof0, const uint8_t *__rest
                               const uint32_t *__restrict f0, const uint32_t *__restrict fn0,
                               const uint32_t *__restrict f1, const uint32_t *__restrict fn1,
                               uint32_t n, uint32_t base, uint32_t lpb0, uint32_t lpb1,
-                              cofq_t Q)
+                              cofq_t Q, const uint32_t *__restrict dn)
 {
     const uint64_t stride = bench_grid_stride_x();
+    /* dn: TD's device count (k_scatter_sel's spec), when this was queued
+     * before the host read it; n is then the bound the caller checked
+     * against the queue's room */
+    if (dn) n = min(n, *dn);
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         const uint32_t d = base + t;
@@ -1708,6 +1978,9 @@ __global__ void k_cof_enqueue(const bn_t *__restrict cof0, const uint8_t *__rest
                 for (int i = 0; i < L0; i++) Q.d_c0[(size_t)d * L0 + i] = v.v[i];
                 #pragma unroll
                 for (int i = L0; i < BN_LIMBS; i++) hi |= v.v[i];
+                /* and the bits above what the width's arithmetic takes
+                 * (mz_mul<4>: n < 2^127) */
+                hi |= cf_top_over<L0>(v.v[L0 - 1]);
                 Q.d_sm0[d] = 0;
                 if (hi) { Q.d_st0[d] = CF_OVERFLOW; atomicAdd(Q.d_ovf, 1u); }
                 else      Q.d_st0[d] = CF_INCOMPLETE;
@@ -1722,6 +1995,9 @@ __global__ void k_cof_enqueue(const bn_t *__restrict cof0, const uint8_t *__rest
                 for (int i = 0; i < L1; i++) Q.d_c1[(size_t)d * L1 + i] = v.v[i];
                 #pragma unroll
                 for (int i = L1; i < BN_LIMBS; i++) hi |= v.v[i];
+                /* and the bits above what the width's arithmetic takes
+                 * (mz_mul<4>: n < 2^127) */
+                hi |= cf_top_over<L1>(v.v[L1 - 1]);
                 Q.d_sm1[d] = 0;
                 if (hi) { Q.d_st1[d] = CF_OVERFLOW; atomicAdd(Q.d_ovf, 1u); }
                 else      Q.d_st1[d] = CF_INCOMPLETE;
@@ -1745,13 +2021,16 @@ static int cof_enqueue(int blocks, int threads,
                        const uint32_t *f0, const uint32_t *fn0,
                        const uint32_t *f1, const uint32_t *fn1,
                        uint32_t n, uint32_t base, uint32_t lpb0, uint32_t lpb1,
-                       const cofq_t *Q)
+                       const cofq_t *Q, const uint32_t *dn = NULL)
 {
 #define CF_ENQ(A, B) do {                                                     \
         k_cof_enqueue<A, B><<<blocks, threads>>>(cof0, bits0, cof1, bits1,    \
                                                  a, b, f0, fn0, f1, fn1,      \
-                                                 n, base, lpb0, lpb1, *Q);    \
-        return 0;                                                             \
+                                                 n, base, lpb0, lpb1, *Q, dn);\
+        /* checked here, or the caller's next CUDA call -- the record pass's  \
+         * owed wait, or TD's under --q-pipeline -- would report this launch \
+         * as its own */                                                      \
+        return CUDA_CHECKED(cudaGetLastError()) ? -1 : 0;                     \
     } while (0)
     switch (Q->L0 * 8 + Q->L1) {
     case 2 * 8 + 2: CF_ENQ(2, 2);
@@ -1822,6 +2101,21 @@ __global__ void k_cof_status_hist(uint32_t n, const uint8_t *__restrict st0,
         atomicAdd(&out[threadIdx.x], (unsigned long long)bin[threadIdx.x]);
 }
 
+/* Records the abort rule left unresolved: still CF_INCOMPLETE, and never
+ * split once (so never selected after round abort_after). One counter. */
+__global__ void k_cof_abandon_count(uint32_t n, const uint8_t *__restrict st,
+                                    const uint8_t *__restrict part,
+                                    unsigned long long *__restrict out)
+{
+    unsigned int c = 0;
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        c += (st[t] == CF_INCOMPLETE && !part[t]) ? 1u : 0u;
+    }
+    if (c) atomicAdd(out, (unsigned long long)c);
+}
+
 __global__ void k_rel_flags(uint32_t n, const uint8_t *__restrict st0,
                             const uint8_t *__restrict st1, uint32_t *__restrict flag)
 {
@@ -1881,12 +2175,6 @@ __global__ void k_rel_pack(uint32_t nr, const uint32_t *__restrict idx, cofq_t Q
 
 /* ---- the queue, host side ---------------------------------------------- */
 
-static int cf_u64cmp(const void *x, const void *y)
-{
-    uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
-    return a < b ? -1 : (a > b);
-}
-
 
 typedef struct {
     int64_t  *a, *b;
@@ -1897,10 +2185,17 @@ typedef struct {
     uint32_t *d_f0, *d_f1;
     uint64_t *d_sp0, *d_sp1;
     uint8_t  *d_fn0, *d_fn1, *d_nsp0, *d_nsp1;
+    struct cofq_writer *w;            /* the relation writer; NULL until used */
+    int w_failed;                     /* it could not be started: write inline */
+    double ms_fmt, ms_wait;           /* its formatting; the band's waits on it */
 } cofq_out_t;
+
+/* Before the relation file is closed; with the writer, below. */
+static void cofq_writer_stop(cofq_out_t *O);
 
 static void cofq_free(cofq_t *Q, cofq_out_t *O)
 {
+    cofq_writer_stop(O);   /* it reads O's host arrays, freed below */
     cudaFree(Q->d_c0); cudaFree(Q->d_c1); cudaFree(Q->d_st0); cudaFree(Q->d_st1);
     cudaFree(Q->d_sm0); cudaFree(Q->d_sm1); cudaFree(Q->d_a); cudaFree(Q->d_b);
     cudaFree(Q->d_f0); cudaFree(Q->d_f1); cudaFree(Q->d_fn0); cudaFree(Q->d_fn1);
@@ -1908,8 +2203,9 @@ static void cofq_free(cofq_t *Q, cofq_out_t *O)
     cudaFree(Q->d_flag); cudaFree(Q->d_off); cudaFree(Q->d_bsum);
     cudaFree(Q->d_idx); cudaFree(Q->d_nrel);
     cudaFree(Q->d_sel); cudaFree(Q->d_nsel); cudaFree(Q->d_ovf); cudaFree(Q->d_nst);
-    cudaFree(Q->d_s);
-    cudaFree(Q->d_s2mask);
+    cudaFree(Q->d_part[0]); cudaFree(Q->d_part[1]);
+    cf_ecm_dev_free(&Q->ecm[0]);
+    cf_ecm_dev_free(&Q->ecm[1]);
     cudaFree(O->d_a); cudaFree(O->d_b); cudaFree(O->d_f0); cudaFree(O->d_f1);
     cudaFree(O->d_fn0); cudaFree(O->d_fn1); cudaFree(O->d_sp0); cudaFree(O->d_sp1);
     cudaFree(O->d_nsp0); cudaFree(O->d_nsp1);
@@ -1926,23 +2222,25 @@ static void cofq_free(cofq_t *Q, cofq_out_t *O)
     memset(Q, 0, sizeof(*Q)); memset(O, 0, sizeof(*O));
 }
 
-/* `ecm`/`ecm_b1`/`ecm_curves` come from the caller's configuration. They used
- * to be left at the memset's zero, which silently pinned the inline path to rho
- * no matter what the CLI asked for -- the two schedulers had diverged so that
- * only the standalone one could run ECM at all. */
+/* The method and ECM plan come from the caller's configuration, per side:
+ * b1[s]/b2[s] and abort_after[s] are side s's. They used to be left at the
+ * memset's zero, which silently pinned the inline path to rho no matter what
+ * the CLI asked for -- the two schedulers had diverged so that only the
+ * standalone one could run ECM at all. */
 static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
-                     int meth0, int meth1, uint32_t ecm_b1, uint32_t ecm_b2,
-                     uint32_t ecm_curves, int limbs0, int limbs1)
+                     int meth0, int meth1, const uint32_t b1[2],
+                     const uint32_t b2[2], uint32_t ecm_curves,
+                     const int abort_after[2], int limbs0, int limbs1)
 {
     const uint32_t nb = (cap + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
-    uint32_t *h_s = NULL;
-    cf_s2mask_t *h_s2mask = NULL;
     int rc = -1;
 
 #define COF_INIT_CK(x) do { if (CUDA_CHECKED(x)) goto done; } while (0)
     memset(Q, 0, sizeof(*Q)); memset(O, 0, sizeof(*O));
     Q->cap = cap;
     Q->meth[0] = meth0; Q->meth[1] = meth1; Q->ecm_curves = ecm_curves;
+    Q->abort_after[0] = abort_after[0];   /* resolved upstream: 0 where it */
+    Q->abort_after[1] = abort_after[1];   /* does not apply                */
     Q->L0 = limbs0; Q->L1 = limbs1;
     /* Refused here rather than clamped: every caller derives these from mfb,
      * so a width outside the build is a configuration the run cannot honour,
@@ -1957,73 +2255,23 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
      * only has 3", and those are different facts when the question is whether
      * a wider job could have run at all. It is also what lets cofcheck.sh
      * discover which cases this build can even attempt. */
-    if (!g_cofq_quiet) printf("  cofactor width: side 0 %d limbs (%d bits), side 1 %d limbs"
-           " (%d bits); this build carries %d..%d\n",
-           Q->L0, 32 * Q->L0, Q->L1, 32 * Q->L1, CF_LMIN, CF_LMAX);
-    if (meth0 || meth1) {          /* one plan serves whichever sides use ECM */
-        Q->ns = cf_ecm_plan(ecm_b1, ecm_b2, &h_s);
-        if (!Q->ns) {
-            fprintf(stderr, "  cofac queue: empty ECM plan for B1=%u\n", ecm_b1);
-            goto done;
-        }
-        COF_INIT_CK(cudaMalloc(&Q->d_s, (size_t)Q->ns * 4));
-        COF_INIT_CK(cudaMemcpy(Q->d_s, h_s, (size_t)Q->ns * 4,
-                               cudaMemcpyHostToDevice));
-        free(h_s); h_s = NULL;
-        if (ecm_b2) {
-            if (cf_ecm_stage2_plan(ecm_b1, ecm_b2, &Q->s2vmin, &h_s2mask,
-                                   &Q->s2nv)) {
-                fprintf(stderr, "  cofac queue: cannot build the ECM stage-2"
-                        " plan for B1=%u B2=%u\n", ecm_b1, ecm_b2);
-                goto done;
-            }
-            if (Q->s2nv) {      /* 0: every stage-2 prime folded into stage 1 */
-                COF_INIT_CK(cudaMalloc(&Q->d_s2mask, Q->s2nv * sizeof *h_s2mask));
-                COF_INIT_CK(cudaMemcpy(Q->d_s2mask, h_s2mask,
-                                       Q->s2nv * sizeof *h_s2mask,
-                                       cudaMemcpyHostToDevice));
-            }
-            free(h_s2mask); h_s2mask = NULL;
-        }
-        if (!g_cofq_quiet) printf("  cofactor queue: ECM B1 = %u, %u prime powers, B2 = %u"
-               " (%u giant steps), %u curves per round\n", ecm_b1, Q->ns,
-               ecm_b2, Q->s2nv, ecm_curves);
-        /* The one thing --cof-chunk cannot bound.
-         *
-         * Chunking splits the RECORD list, so the smallest launch it can make
-         * is one record per thread. A launch therefore never gets shorter than
-         * ONE record's own splitting work, and stage 2 is where that can grow
-         * without limit: the giant-step count is B2/D, so a large B2 buys a
-         * per-record cost no slice size can divide.
-         *
-         * The auto-derived configuration is nowhere near this -- cof_auto_b1
-         * returns 200..500, so B2 is 6,000..15,000 (29..70 giant steps at
-         * D=210) -- which is why the default path needs no warning at all. The
-         * one configuration observed to actually trip a device watchdog is
-         * --ecm-b1 400000 (B2 clamped to 10^7; ~320,000 giant steps when D was
-         * 30, ~47,600 at 210, and ~620,000 primes either way), which
-         * reproducibly kills the stage-2 kernel on gfx1103 and is why
-         * cofcheck.sh skips that case on HIP.
-         *
-         * THE THRESHOLD IS A JUDGEMENT, NOT A MEASUREMENT. The real boundary
-         * is per-device and nobody has measured it; this sits well above the
-         * derived default and well below the one value known to fail, and it
-         * warns rather than refuses because a fast card runs these settings
-         * perfectly well. Do not restate it as a supported limit. */
-        if (Q->s2nv && ecm_b2 > COF_S2_B2_WATCHDOG_WARN)
-            fprintf(stderr, "  cofactor queue: WARNING: B2 %u (%u giant steps)"
-                    " x %u curves is far above the derived default (B2"
-                    " 6,000-15,000 at B1 200-500). --cof-chunk bounds a launch by"
-                    " RECORDS and cannot go below one record, so this much"
-                    " stage-2 work per record can still exceed a slow device's"
-                    " GPU watchdog and be killed mid-launch"
-                    " (cudaErrorLaunchTimeout, or \"unspecified launch"
-                    " failure\" on AMD). Lower --ecm-b2 if tasks fail that"
-                    " way.\n", ecm_b2, Q->s2nv, ecm_curves);
-    }
+    if (!g_cofq_quiet)
+    printf("  cofactor width: side 0 %d limbs (%u bits), side 1 %d limbs"
+           " (%u bits); this build carries %d..%d, up to %u bits\n",
+           Q->L0, CF_WIDTH_BITS(Q->L0), Q->L1, CF_WIDTH_BITS(Q->L1),
+           CF_LMIN, CF_LMAX, CF_WIDTH_BITS(CF_LMAX));
+    /* A plan per ECM side (finding 126). Two identical plans when both sides
+     * ask for the same B1 cost a few KB, not worth a sharing scheme. */
+    if (meth0 && cf_ecm_dev_init(&Q->ecm[0], b1[0], b2[0], ecm_curves, 0)) goto done;
+    if (meth1 && cf_ecm_dev_init(&Q->ecm[1], b1[1], b2[1], ecm_curves, 1)) goto done;
+    for (int sd = 0; sd < 2; sd++)
+        if (Q->abort_after[sd] && !g_cofq_quiet)
+            printf("  cofactor abort: side %d reruns only records that have split"
+                   " once after round %d\n", sd, Q->abort_after[sd]);
     {
         static const char *nm[2] = { "rho", "ECM" };
-        if (!g_cofq_quiet) printf("  cofactor method: side 0 %s, side 1 %s\n",
+        if (!g_cofq_quiet)
+        printf("  cofactor method: side 0 %s, side 1 %s\n",
                nm[Q->meth[0] ? 1 : 0], nm[Q->meth[1] ? 1 : 0]);
     }
     /* Every enqueued record can become a relation, so the readback slots have
@@ -2052,6 +2300,8 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
     COF_INIT_CK(cudaMalloc(&Q->d_nsp0, cap));
     COF_INIT_CK(cudaMalloc(&Q->d_nsp1, cap));
     COF_INIT_CK(cudaMalloc(&Q->d_flag, (size_t)cap * 4));
+    COF_INIT_CK(cudaMalloc(&Q->d_part[0], cap));
+    COF_INIT_CK(cudaMalloc(&Q->d_part[1], cap));
     COF_INIT_CK(cudaMalloc(&Q->d_off, (size_t)cap * 4));
     COF_INIT_CK(cudaMalloc(&Q->d_bsum, (size_t)nb * 4));
     COF_INIT_CK(cudaMalloc(&Q->d_idx, (size_t)Q->rcap * 4));
@@ -2060,8 +2310,8 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
     COF_INIT_CK(cudaMalloc(&Q->d_nsel, 4));
     COF_INIT_CK(cudaMalloc(&Q->d_ovf, 4));
     COF_INIT_CK(cudaMemset(Q->d_ovf, 0, 4));
-    COF_INIT_CK(cudaMalloc(&Q->d_nst, 8 * sizeof(unsigned long long)));
-    COF_INIT_CK(cudaMemset(Q->d_nst, 0, 8 * sizeof(unsigned long long)));
+    COF_INIT_CK(cudaMalloc(&Q->d_nst, 10 * sizeof(unsigned long long)));
+    COF_INIT_CK(cudaMemset(Q->d_nst, 0, 10 * sizeof(unsigned long long)));
     COF_INIT_CK(cudaMalloc(&O->d_a, (size_t)Q->rcap * 8));
     COF_INIT_CK(cudaMalloc(&O->d_b, (size_t)Q->rcap * 8));
     COF_INIT_CK(cudaMalloc(&O->d_f0, (size_t)Q->rcap * TD_FMAX * 4));
@@ -2104,8 +2354,6 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
     rc = 0;
 
 done:
-    free(h_s);
-    free(h_s2mask);
     if (rc) cofq_free(Q, O);
 #undef COF_INIT_CK
     return rc;
@@ -2117,27 +2365,292 @@ done:
  * primes are bounded by lpb, and mixing widths in one sorted array is how a
  * 33-bit split prime would get truncated on its way to the file.
  *
- * Shared by both emitters. They differ only in how the trial-division half
- * arrives (an array from the inline queue, a hex string from a --candidates
- * file), and keeping the sort and the format in one place is what stops the
- * two output paths drifting: the 64-bit widening had to touch the array type,
- * the comparator and the format string, and would have had to do it twice. */
-static void cf_emit_sorted(FILE *o, uint64_t *v, int n)
+ * cf_fmt_sorted is shared by both emitters (the inline queue through
+ * cq_fmt_side, a --candidates file through cf_emit_side). They differ only in
+ * how the trial-division half arrives (an array, a hex string), and keeping
+ * the sort and the format in one place is what stops the two output paths
+ * drifting: the 64-bit widening had to touch the array type, the sort and the
+ * format, and would have had to do it twice.
+ *
+ * Formatted by hand into a buffer rather than one fprintf per factor: the
+ * inline queue's flush wrote ~2 us of fprintf and qsort per relation, the
+ * card idle throughout (176 ms a flush at c135, ~5% of the wall). The bytes
+ * are printf's: %llx (lowercase, no leading zeros) and %lld. The sort is an
+ * insertion sort: at most TD_FMAX + CF_MAXFAC + 2 values. */
+#define CF_FMT_MAX(n) ((size_t)(n) * 17u)    /* n hex values and separators */
+static inline char *cf_put_hex(char *p, uint64_t v)
 {
-    qsort(v, n, sizeof v[0], cf_u64cmp);
-    for (int i = 0; i < n; i++)
-        fprintf(o, "%s%llx", i ? "," : "", (unsigned long long)v[i]);
+    char t[16];
+    int n = 0;
+    do { t[n++] = "0123456789abcdef"[v & 15u]; v >>= 4; } while (v);
+    while (n) *p++ = t[--n];
+    return p;
 }
-
-static void cq_emit_side(FILE *o, const uint32_t *f, int nf,
+static inline char *cf_put_dec(char *p, int64_t x)
+{
+    uint64_t v = x < 0 ? 0u - (uint64_t)x : (uint64_t)x;
+    char t[20];
+    int n = 0;
+    if (x < 0) *p++ = '-';
+    do { t[n++] = (char)('0' + v % 10u); v /= 10u; } while (v);
+    while (n) *p++ = t[--n];
+    return p;
+}
+static char *cf_fmt_sorted(char *p, uint64_t *v, int n)
+{
+    for (int i = 1; i < n; i++) {
+        const uint64_t x = v[i];
+        int j = i;
+        for (; j > 0 && v[j - 1] > x; j--) v[j] = v[j - 1];
+        v[j] = x;
+    }
+    for (int i = 0; i < n; i++) {
+        if (i) *p++ = ',';
+        p = cf_put_hex(p, v[i]);
+    }
+    return p;
+}
+static char *cq_fmt_side(char *p, const uint32_t *f, int nf,
                          const uint64_t *sp, int nsp)
 {
     uint64_t v[TD_FMAX + CF_MAXFAC];
     int n = 0;
     for (int i = 0; i < nf && n < TD_FMAX + CF_MAXFAC; i++) v[n++] = f[i];
     for (int i = 0; i < nsp && n < TD_FMAX + CF_MAXFAC; i++) v[n++] = sp[i];
-    cf_emit_sorted(o, v, n);
+    return cf_fmt_sorted(p, v, n);
 }
+
+/* ---- the relation writer ----------------------------------------------- *
+ *
+ * A flush's relations used to be formatted and written on the band loop's own
+ * thread, with the card idle until the last line was out: 49 ms a flush at
+ * c135 (~83k relations at 0.59 us each, after finding 137's hand formatting),
+ * ~1.9% of its wall and ~1% of C148's (finding 140). The writer thread does it
+ * instead, and the loop goes straight back to launching the next q.
+ *
+ * ONE BATCH IN FLIGHT, IN O's PINNED HOST ARRAYS. Everything else that touches
+ * them or the relation file waits for the writer first: the next flush before
+ * its readback overwrites them, every checkpoint before its fflush, fsync and
+ * tell (pipe_try_checkpoint: the offset it records must cover every relation
+ * its count does), the final flush inside its timer, and the band's end
+ * before the file is closed (cofq_writer_stop, from pipe_finalize_outputs,
+ * which closes it). The lines go out in queue order, the inline writer's
+ * bytes exactly, so the relation file is byte-identical to it. A thread that
+ * cannot be started leaves the flush writing inline, as before. */
+struct cofq_writer {
+    std::thread th;
+    std::mutex m;
+    std::condition_variable cv;
+    cofq_out_t *O = NULL;
+    FILE *fo = NULL;
+    uint32_t nr = 0;                  /* the batch in flight; 0 when idle */
+    bool quit = false;
+};
+
+/* One batch of relations, in the queue's order. */
+static void cofq_write_lines(const cofq_out_t *O, uint32_t nr, FILE *fo)
+{
+    /* a line is at most two 20-character integers, two sides of
+     * TD_FMAX + CF_MAXFAC factors and four separators */
+    enum { CQ_LINE_MAX = 2 * 20 + 2 * (int)CF_FMT_MAX(TD_FMAX + CF_MAXFAC) + 4,
+           CQ_OUTBUF = 1 << 16 };
+    char ob[CQ_OUTBUF];
+    char *p = ob;
+    for (uint32_t k = 0; k < nr; k++) {
+        if ((size_t)(ob + CQ_OUTBUF - p) < (size_t)CQ_LINE_MAX) {
+            fwrite(ob, 1, (size_t)(p - ob), fo);
+            p = ob;
+        }
+        int64_t a = O->a[k], b = O->b[k];
+        if (b < 0) { a = -a; b = -b; }
+        p = cf_put_dec(p, a); *p++ = ',';
+        p = cf_put_dec(p, b); *p++ = ':';
+        p = cq_fmt_side(p, O->f0 + (size_t)k * TD_FMAX, O->fn0[k],
+                        O->sp0 + (size_t)k * CF_MAXFAC, O->nsp0[k]);
+        *p++ = ':';
+        p = cq_fmt_side(p, O->f1 + (size_t)k * TD_FMAX, O->fn1[k],
+                        O->sp1 + (size_t)k * CF_MAXFAC, O->nsp1[k]);
+        *p++ = '\n';
+    }
+    fwrite(ob, 1, (size_t)(p - ob), fo);
+}
+
+/* A batch is taken whole and quit is honoured only when idle, so a stop
+ * writes what was posted before it. ms_fmt is written here under the lock
+ * and read by the band only after a wait or the join. */
+static void cofq_writer_main(cofq_writer *w)
+{
+    /* A helper, not a sieve thread: no heartbeat slot, so anything on the
+     * write path that names a watchdog phase labels nobody and -- the half
+     * that bites -- counts as progress for nobody. Without it this thread
+     * defaults to slot 0 and a write loop that ever grew a wd_phase() would
+     * keep the band's own counter moving while the band was wedged. */
+    wd_bind(-1);
+    std::unique_lock<std::mutex> lk(w->m);
+    for (;;) {
+        w->cv.wait(lk, [w] { return w->nr || w->quit; });
+        if (!w->nr) return;
+        const uint32_t nr = w->nr;
+        lk.unlock();
+        const double t0 = host_ms();
+        cofq_write_lines(w->O, nr, w->fo);
+        const double dt = host_ms() - t0;
+        lk.lock();
+        w->O->ms_fmt += dt;
+        w->nr = 0;
+        w->cv.notify_all();
+    }
+}
+
+/* Until the batch in flight is written. A no-op without a writer. The wait
+ * is its own watchdog phase, so a write hung on the disk reports as that and
+ * not as the caller's phase; the caller's is put back after it. */
+static void cofq_writer_wait(cofq_out_t *O)
+{
+    cofq_writer *const w = O ? O->w : NULL;
+    if (!w) return;
+    std::unique_lock<std::mutex> lk(w->m);
+    if (!w->nr) return;
+    const char *const ph = wd_phase_now();
+    wd_phase("cofq.writer_wait");
+    const double t0 = host_ms();
+    w->cv.wait(lk, [w] { return !w->nr; });
+    O->ms_wait += host_ms() - t0;
+    if (ph) wd_phase(ph);
+}
+
+/* Hand the writer a batch already read back into O. The caller has waited,
+ * so the writer is idle. -1 when no writer thread could be started: the
+ * caller then writes the batch itself, as it does for the rest of the band.
+ * -2 when the writer was NOT idle: the readback has overwritten the batch it
+ * is writing, so the caller fails the flush, and the band is not committed.
+ *
+ * The thread starts with every signal blocked, so asynchronous ones stay
+ * with the band's thread: BOINC's runtime suspends and quits from its
+ * SIGALRM handler, which must run there, and a process-directed signal goes
+ * to any thread not blocking it. */
+static int cofq_writer_post(cofq_out_t *O, uint32_t nr, FILE *fo)
+{
+    if (!O->w) {
+        if (O->w_failed) return -1;
+        cofq_writer *w = new (std::nothrow) cofq_writer;
+        if (w) {
+#ifndef _WIN32
+            sigset_t all, old;
+            sigfillset(&all);
+            pthread_sigmask(SIG_BLOCK, &all, &old);
+#endif
+            try { w->th = std::thread(cofq_writer_main, w); }
+            catch (...) { delete w; w = NULL; }
+#ifndef _WIN32
+            pthread_sigmask(SIG_SETMASK, &old, NULL);
+#endif
+        }
+        if (!w) {
+            O->w_failed = 1;
+            fprintf(stderr, "  warning: no relation writer thread; the"
+                    " cofactor flush writes its relations inline\n");
+            return -1;
+        }
+        O->w = w;
+    }
+    {
+        std::lock_guard<std::mutex> lk(O->w->m);
+        if (O->w->nr) return -2;
+        O->w->O = O; O->w->fo = fo; O->w->nr = nr;
+    }
+    O->w->cv.notify_all();
+    return 0;
+}
+
+/* Write what is in flight, then end the thread. Before the relation file is
+ * closed, on every path. */
+static void cofq_writer_stop(cofq_out_t *O)
+{
+    cofq_writer *const w = O ? O->w : NULL;
+    if (!w) return;
+    cofq_writer_wait(O);
+    {
+        std::lock_guard<std::mutex> lk(w->m);
+        w->quit = true;
+    }
+    w->cv.notify_all();
+    w->th.join();
+    delete w;
+    O->w = NULL;
+}
+
+/* TEST-ONLY (0 everywhere else): each flush prints one stderr line hashing
+ * what k_cof_enqueue put in the queue, so a gate can compare TD's record pass
+ * and enqueue queued ahead of the counter readback (finding 135) against the
+ * host-counted path. With speculation on, no candidate file is written, so
+ * relations were the only check of that path, and they cannot see a lost or
+ * stale candidate that splits into no relation. Hashed per slot: a, b, the
+ * status, the in-lpb residual or the limbs to split, and the factor lists
+ * sorted (cf_fmt_sorted sorts them at output, so their order is not part of
+ * the result). Set through DEFS, so a build that sets it is marked a pricing
+ * build. */
+#ifndef COFQ_TEST_HASH
+#define COFQ_TEST_HASH 0
+#endif
+
+#if COFQ_TEST_HASH
+static int cofq_test_hash(const cofq_t *Q, uint32_t n)
+{
+    int64_t *a = (int64_t *)malloc((size_t)n * 8), *b = (int64_t *)malloc((size_t)n * 8);
+    uint8_t *st[2] = {(uint8_t *)malloc(n), (uint8_t *)malloc(n)};
+    uint8_t *fn[2] = {(uint8_t *)malloc(n), (uint8_t *)malloc(n)};
+    uint64_t *sm[2] = {(uint64_t *)malloc((size_t)n * 8), (uint64_t *)malloc((size_t)n * 8)};
+    uint32_t *f[2] = {(uint32_t *)malloc((size_t)n * TD_FMAX * 4),
+                      (uint32_t *)malloc((size_t)n * TD_FMAX * 4)};
+    uint32_t *c[2] = {(uint32_t *)malloc((size_t)n * Q->L0 * 4),
+                      (uint32_t *)malloc((size_t)n * Q->L1 * 4)};
+    const int L[2] = {Q->L0, Q->L1};
+    uint64_t h = 1469598103934665603ull;
+    int rc = -1;
+    auto mix = [&](const void *p, size_t len) {
+        for (size_t i = 0; i < len; i++) { h ^= ((const uint8_t *)p)[i]; h *= 1099511628211ull; }
+    };
+    if (!a || !b || !st[0] || !st[1] || !fn[0] || !fn[1] || !sm[0] || !sm[1] ||
+        !f[0] || !f[1] || !c[0] || !c[1]) { fprintf(stderr, "  tb_qh: out of memory\n"); goto out; }
+    if (CUDA_CHECKED(cof_sync()) ||
+        CUDA_CHECKED(cof_d2h(a, Q->d_a, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(b, Q->d_b, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(st[0], Q->d_st0, n)) ||
+        CUDA_CHECKED(cof_d2h(st[1], Q->d_st1, n)) ||
+        CUDA_CHECKED(cof_d2h(fn[0], Q->d_fn0, n)) ||
+        CUDA_CHECKED(cof_d2h(fn[1], Q->d_fn1, n)) ||
+        CUDA_CHECKED(cof_d2h(sm[0], Q->d_sm0, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(sm[1], Q->d_sm1, (size_t)n * 8)) ||
+        CUDA_CHECKED(cof_d2h(f[0], Q->d_f0, (size_t)n * TD_FMAX * 4)) ||
+        CUDA_CHECKED(cof_d2h(f[1], Q->d_f1, (size_t)n * TD_FMAX * 4)) ||
+        CUDA_CHECKED(cof_d2h(c[0], Q->d_c0, (size_t)n * Q->L0 * 4)) ||
+        CUDA_CHECKED(cof_d2h(c[1], Q->d_c1, (size_t)n * Q->L1 * 4)))
+        goto out;
+    for (uint32_t d = 0; d < n; d++) {
+        mix(&a[d], 8); mix(&b[d], 8);
+        for (int s = 0; s < 2; s++) {
+            uint32_t v[TD_FMAX];
+            const int k = fn[s][d] < TD_FMAX ? fn[s][d] : TD_FMAX;
+            for (int i = 0; i < k; i++) {        /* insertion sort, k <= TD_FMAX */
+                uint32_t x = f[s][(size_t)d * TD_FMAX + i];
+                int j = i;
+                for (; j > 0 && v[j - 1] > x; j--) v[j] = v[j - 1];
+                v[j] = x;
+            }
+            mix(&st[s][d], 1); mix(&fn[s][d], 1); mix(v, (size_t)k * 4);
+            if (st[s][d] == CF_OK) mix(&sm[s][d], 8);
+            else mix(&c[s][(size_t)d * L[s]], (size_t)L[s] * 4);
+        }
+    }
+    fprintf(stderr, "  tb_qh: flush n=%u hash=%016llx\n", n, (unsigned long long)h);
+    rc = 0;
+out:
+    free(a); free(b);
+    for (int s = 0; s < 2; s++) { free(st[s]); free(fn[s]); free(sm[s]); free(f[s]); free(c[s]); }
+    return rc;
+}
+#endif
 
 /* Split everything queued, then write only the relations. */
 static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
@@ -2154,6 +2667,9 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     double h0;
     int rc = -1;
     if (!n) return 0;
+#if COFQ_TEST_HASH
+    if (cofq_test_hash(Q, n)) return -1;
+#endif
 #define COF_FLUSH_CK(x) do { if (CUDA_CHECKED(x)) goto done; } while (0)
     /* lim^2 is computed inside cf_run_rounds_dyn now, at the side's own width.
      * It used to be built here at a fixed 3 limbs, which was already the fix
@@ -2171,10 +2687,10 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     cf_work_t W;
     cf_sched_t S, S1;
     W.d_flag = Q->d_flag; W.d_off = Q->d_off; W.d_bsum = Q->d_bsum;
-    W.d_sel = Q->d_sel;   W.d_nsel = Q->d_nsel;
+    W.d_sel = Q->d_sel;   W.d_nsel = Q->d_nsel;   W.d_part = Q->d_part[0];
     S.method = Q->meth[0]; S.rounds = rounds; S.budget = budget;
-    S.curves = Q->ecm_curves; S.d_s = Q->d_s; S.ns = Q->ns;
-    S.d_s2mask = Q->d_s2mask; S.s2vmin = Q->s2vmin; S.s2nv = Q->s2nv;
+    S.curves = Q->ecm_curves; S.ecm = &Q->ecm[0];
+    S.abort_after = Q->abort_after[0];
     /* chunk 0 is AUTO, not off: a volunteer cannot be asked to pick a number
      * for hardware nobody has measured, and picking none is what the field
      * failures were. An explicit value is honoured as given and never steered,
@@ -2201,7 +2717,9 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
         }
         S.chunk = Q->chunk_cur;
     }
-    S1 = S; S1.method = Q->meth[1];   /* differs only in method */
+    /* Side 1 differs in method, ECM plan and abort rule. */
+    S1 = S; S1.method = Q->meth[1];
+    S1.ecm = &Q->ecm[1]; S1.abort_after = Q->abort_after[1];
 
     COF_FLUSH_CK(cudaEventCreate(&e0));
     COF_FLUSH_CK(cudaEventCreate(&e1));
@@ -2219,6 +2737,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     k_cof_gate<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_st1);
     COF_FLUSH_CK(cudaEventRecord(e1, g_cof_stream));
     pk1.armed = 1; g_cof_peak = &pk1;
+    W.d_part = Q->d_part[1];      /* side 0's flags stay for the count below */
     if (cf_run_rounds_dyn(Q->L1, Q->d_c1, lim1, lpb1, n, Q->d_st1,
                           Q->d_sp1, Q->d_nsp1, &S1, &W, NULL, blocks, threads))
         goto done;
@@ -2228,6 +2747,10 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     /* Instrumentation, not accounting: recorded after e2 so it cannot land in
      * the per-side timings this same flush reports. */
     k_cof_status_hist<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_st1, Q->d_nst);
+    if (S.abort_after && S.abort_after < rounds)
+        k_cof_abandon_count<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_part[0], Q->d_nst + 8);
+    if (S1.abort_after && S1.abort_after < rounds)
+        k_cof_abandon_count<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st1, Q->d_part[1], Q->d_nst + 9);
 
     k_rel_flags<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_st0, Q->d_st1, Q->d_flag);
     k_scan_pass1<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(Q->d_flag, n, Q->d_off, Q->d_bsum);
@@ -2235,6 +2758,10 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     k_scan_pass3<<<nb, TD_SCAN_BLK, 0, g_cof_stream>>>(Q->d_off, n, Q->d_bsum);
     k_rel_gather<<<blocks, threads, 0, g_cof_stream>>>(n, Q->d_flag, Q->d_off, Q->rcap,
                                       Q->d_idx, Q->d_nrel);
+    /* The legacy stream, not the device: every launch in this file is on it,
+     * and under --q-pipeline the next special-q is sieving on another stream
+     * that a device-wide sync would wait out (finding 108). With nothing else
+     * in flight the two are the same wait. */
     COF_FLUSH_CK(cof_sync()); COF_FLUSH_CK(cudaGetLastError());
     COF_FLUSH_CK(cudaEventElapsedTime(&t0, e0, e1));
     COF_FLUSH_CK(cudaEventElapsedTime(&t1, e1, e2));
@@ -2455,7 +2982,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     COF_FLUSH_CK(cof_d2h(&nr, Q->d_nrel, 4));
     /* The width invariant, asserted rather than trusted: cof_classify rejects
      * a residual above mfb and resolve_and_check_cofactor_config refuses an mfb above
-     * 32*L, so a record that did not fit its side's limbs means one of those
+     * CF_WIDTH_BITS(L), so a record that did not fit its side's limbs means one of those
      * two is wrong. Stop -- the alternative is a relation built from a
      * truncated cofactor, which reconstructs to the wrong norm and is far
      * harder to trace back here. */
@@ -2482,10 +3009,12 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     Q->nseen += n; Q->nrel += nr;
     {   /* cumulative on the device, so this is a snapshot of the total rather
          * than a per-flush delta -- assign, do not add. */
-        unsigned long long h[8];
+        unsigned long long h[10];
         if (!CUDA_CHECKED(cof_d2h(h, Q->d_nst, sizeof h)))
-            for (int sd = 0; sd < 2; sd++)
+            for (int sd = 0; sd < 2; sd++) {
                 for (int k = 0; k < 4; k++) Q->nst[sd][k] = h[sd * 4 + k];
+                Q->nabandon[sd] = h[8 + sd];
+            }
     }
     if (!nr) { Q->n = 0; rc = 0; goto done; }
 
@@ -2493,6 +3022,7 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
                                     O->d_f0, O->d_fn0, O->d_f1, O->d_fn1,
                                     O->d_sp0, O->d_nsp0, O->d_sp1, O->d_nsp1);
     COF_FLUSH_CK(cof_sync()); COF_FLUSH_CK(cudaGetLastError());
+    cofq_writer_wait(O);   /* the last batch is still in the arrays below */
     h0 = host_ms();
     COF_FLUSH_CK(cof_d2h(O->a, O->d_a, (size_t)nr * 8));
     COF_FLUSH_CK(cof_d2h(O->b, O->d_b, (size_t)nr * 8));
@@ -2504,18 +3034,16 @@ static int cofq_flush(cofq_t *Q, cofq_out_t *O, uint64_t lim0, uint32_t lpb0,
     COF_FLUSH_CK(cof_d2h(O->sp1, O->d_sp1, (size_t)nr * CF_MAXFAC * 8));
     COF_FLUSH_CK(cof_d2h(O->nsp0, O->d_nsp0, nr));
     COF_FLUSH_CK(cof_d2h(O->nsp1, O->d_nsp1, nr));
-    if (fo)
-        for (uint32_t k = 0; k < nr; k++) {
-            int64_t a = O->a[k], b = O->b[k];
-            if (b < 0) { a = -a; b = -b; }
-            fprintf(fo, "%lld,%lld:", (long long)a, (long long)b);
-            cq_emit_side(fo, O->f0 + (size_t)k * TD_FMAX, O->fn0[k],
-                         O->sp0 + (size_t)k * CF_MAXFAC, O->nsp0[k]);
-            fputc(':', fo);
-            cq_emit_side(fo, O->f1 + (size_t)k * TD_FMAX, O->fn1[k],
-                         O->sp1 + (size_t)k * CF_MAXFAC, O->nsp1[k]);
-            fputc('\n', fo);
+    /* On the writer thread; here only when it could not be started. */
+    if (fo) {
+        const int wp = cofq_writer_post(O, nr, fo);
+        if (wp == -2) {
+            fprintf(stderr, "  internal error: a relation batch was read back"
+                    " while the writer was still writing the last one\n");
+            goto done;
         }
+        if (wp) cofq_write_lines(O, nr, fo);
+    }
     Q->ms_host += host_ms() - h0;
     Q->n = 0;
     rc = 0;
@@ -2552,6 +3080,14 @@ template <int L, int HI> CF_HD uint32_t cf_hi_limbs(const mz<L> *x)
     uint32_t o = 0;
     for (int i = HI; i < L; i++) o |= x->v[i];   /* L - HI is 1 or 2 */
     return o;
+}
+
+/* Nonzero if x does not fit width W's arithmetic: anything in the limbs
+ * above W, and where CF_WIDTH_BITS(W) stops short of 32*W bits (W = 4, whose
+ * product needs n < 2^127), the bits above that too. */
+template <int L, int W> CF_HD uint32_t cf_over_width(const mz<L> *x)
+{
+    return cf_hi_limbs<L, W>(x) | cf_top_over<W>(x->v[W - 1]);
 }
 
 /* Decimal to L limbs. Returns 0 if it does not fit. */
@@ -2614,6 +3150,7 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
     CK(cudaMalloc(&W.d_bsum, (size_t)nb * 4));
     CK(cudaMalloc(&W.d_sel,  (size_t)nj * 4));
     CK(cudaMalloc(&W.d_nsel, 4));
+    CK(cudaMalloc(&W.d_part, nj));
     CK(cudaMemcpy(d_n, h_n, (size_t)nj * sizeof(mz<L>), cudaMemcpyHostToDevice));
     CK(cudaMemset(d_status, CF_INCOMPLETE, nj));
     CK(cudaMemset(d_nfac, 0, nj));
@@ -2633,7 +3170,7 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
         cudaFree(d_n); cudaFree(d_status); cudaFree(d_nfac); cudaFree(d_fac);
         cudaFree(d_iters);
         cudaFree(W.d_flag); cudaFree(W.d_off); cudaFree(W.d_bsum);
-        cudaFree(W.d_sel); cudaFree(W.d_nsel);
+        cudaFree(W.d_sel); cudaFree(W.d_nsel); cudaFree(W.d_part);
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         return -1;
     }
@@ -2651,6 +3188,20 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
     CK(cudaMemcpy(h_status, d_status, nj, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h_nfac, d_nfac, nj, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h_fac, d_fac, (size_t)nj * CF_MAXFAC * 8, cudaMemcpyDeviceToHost));
+    /* The abort rule's share of the stuck count, as the inline queue reports
+     * it: unresolved, and never split once. */
+    if (verbose && S->abort_after && S->abort_after < S->rounds) {
+        uint8_t *h_part = (uint8_t *)malloc(nj);
+        if (h_part) {
+            uint32_t nab = 0;
+            CK(cudaMemcpy(h_part, W.d_part, nj, cudaMemcpyDeviceToHost));
+            for (uint32_t k = 0; k < nj; k++)
+                nab += (h_status[k] == CF_INCOMPLETE && !h_part[k]);
+            printf("  %s: %u records abandoned by the abort rule after round %d\n",
+                   side_name ? side_name : "cofactor", nab, S->abort_after);
+            free(h_part);
+        }
+    }
 
     /* Where does the bounded splitting work actually go? Rho reports loop
      * iterations. ECM reports ladder bits plus every stage-2 giant step and
@@ -2684,7 +3235,7 @@ static int cf_run_side(mz<L> *h_n, uint32_t nj, uint64_t lim, uint32_t lpb,
     cudaFree(d_n); cudaFree(d_status); cudaFree(d_nfac); cudaFree(d_fac);
     cudaFree(d_iters);
     cudaFree(W.d_flag); cudaFree(W.d_off); cudaFree(W.d_bsum);
-    cudaFree(W.d_sel); cudaFree(W.d_nsel);
+    cudaFree(W.d_sel); cudaFree(W.d_nsel); cudaFree(W.d_part);
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     return 0;
 }
@@ -2713,13 +3264,14 @@ static int cf_run_side_at(const mz<CF_LMAX> *h_n, uint32_t nj, uint64_t lim,
         return -1;
     }
     for (uint32_t k = 0; k < nj; k++) {
-        /* cf_hi_limbs, not a hand-rolled loop: the helper exists precisely so
-         * that a fit test is written once as a loop over the width, and a
+        /* cf_over_width, not a hand-rolled loop: the helper exists precisely
+         * so that a fit test is written once as a loop over the width, and a
          * second copy here would be the one place a new limb went unexamined
-         * if CF_LMAX ever moves again. */
-        if (cf_hi_limbs<CF_LMAX, L>(&h_n[k])) {
-            fprintf(stderr, "  cofac: %s record %u does not fit %d limbs\n",
-                    side_name ? side_name : "cofactor", k, L);
+         * if CF_LMAX ever moves again. It also holds L = 4 to 127 bits. */
+        if (cf_over_width<CF_LMAX, L>(&h_n[k])) {
+            fprintf(stderr, "  cofac: %s record %u does not fit %d limbs"
+                    " (%u bits)\n", side_name ? side_name : "cofactor", k, L,
+                    CF_WIDTH_BITS(L));
             free(nn); return -1;
         }
         for (int i = 0; i < L; i++) nn[k].v[i] = h_n[k].v[i];
@@ -3055,8 +3607,11 @@ extern "C" int check_relations_sample(const char *path, const poly_t *poly,
     /* `limit` is the checkpointed prefix, and everything past it is about to be
      * truncated away. Stopping here is not an optimisation: a kill -9 leaves a
      * torn final line beyond the checkpoint, and sampling it would report a
-     * corrupt file and refuse a resume that is in fact perfectly sound. */
-    end = (limit && (int64_t)limit < size) ? (int64_t)limit : size;
+     * corrupt file and refuse a resume that is in fact perfectly sound. That
+     * holds at 0 too -- nothing is kept, so nothing is checked. Reading 0 as
+     * "the whole file" refused every crash before a band's first in-loop
+     * checkpoint (finding 138). */
+    end = (int64_t)limit < size ? (int64_t)limit : size;
     rewind(f);
     while (seen < n && bench_getline(&line, &cap, f) > 0) {
         int r;
@@ -3184,6 +3739,18 @@ static int cf_rec_build(cf_rec_t *r, const char *f0, const uint64_t *e0, int n0,
     return r->n0 >= 0 && r->n1 >= 0;
 }
 
+/* One side of a relation cf_rec_build accepted. It takes the record, not a
+ * bare array, so the count is bounded by the array it indexes, and the buffer
+ * is sized from that array: there is no clamp, because a clamp here writes a
+ * relation short of a factor, which fails reconstruction far downstream. */
+static void cf_emit_side(FILE *o, cf_rec_t *r, int side)
+{
+    char buf[CF_FMT_MAX(sizeof r->f0 / sizeof r->f0[0])];
+    uint64_t *v = side ? r->f1 : r->f0;
+    const int n = side ? r->n1 : r->n0;
+    fwrite(buf, 1, (size_t)(cf_fmt_sorted(buf, v, n) - buf), o);
+}
+
 /* Cofactorise a `--candidates` batch and write the relations it yields.
  *
  * CLASS-AWARE DISPATCH: the rational side runs FIRST and alone. It is one
@@ -3194,14 +3761,13 @@ static int cf_rec_build(cf_rec_t *r, const char *f0, const uint64_t *e0, int n0,
 extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
                          uint32_t lpb0, uint32_t lim1, uint32_t lpb1,
                          int rounds, uint32_t budget, int blocks, int threads,
-                         int meth0, int meth1, uint32_t ecm_b1, uint32_t ecm_b2,
-                         uint32_t ecm_curves, int limbs0, int limbs1,
+                         int meth0, int meth1, const uint32_t ecm_b1[2],
+                         const uint32_t ecm_b2[2], uint32_t ecm_curves,
+                         const int abort_after[2], int limbs0, int limbs1,
                          uint32_t chunk)
 {
     FILE *f = fopen(path, "rb");
-    uint32_t *h_s = NULL, *d_s = NULL, ns = 0;
-    cf_s2mask_t *h_s2mask = NULL, *d_s2mask = NULL;
-    uint32_t s2vmin = 0, s2nv = 0;
+    cf_ecm_dev_t ecm[2];
     cf_sched_t sched;
     char *buf = NULL;
     size_t sz = 0;
@@ -3320,37 +3886,21 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
 
     st0 = (uint8_t *)malloc(n0 ? n0 : 1); nf0 = (uint8_t *)calloc(n0 ? n0 : 1, 1);
     fac0 = (uint64_t *)malloc((size_t)(n0 ? n0 : 1) * CF_MAXFAC * 8);
-    if (meth0 || meth1) {
-        ns = cf_ecm_plan(ecm_b1, ecm_b2, &h_s);
-        if (!ns) { fprintf(stderr, "  cofac: empty ECM plan for B1=%u\n", ecm_b1); return -1; }
-        CK(cudaMalloc(&d_s, (size_t)ns * 4));
-        CK(cudaMemcpy(d_s, h_s, (size_t)ns * 4, cudaMemcpyHostToDevice));
-        free(h_s);
-        if (ecm_b2) {
-            if (cf_ecm_stage2_plan(ecm_b1, ecm_b2, &s2vmin, &h_s2mask,
-                                   &s2nv)) {
-                fprintf(stderr, "  cofac: cannot build the ECM stage-2 plan"
-                        " for B1=%u B2=%u\n", ecm_b1, ecm_b2);
-                free(h_s2mask); cudaFree(d_s);
-                free(buf); free(rest); free(j0); free(j1); free(i0); free(i1);
-                free(small0); free(small1); free(side0ok); free(alg_job);
-                free(st0); free(nf0); free(fac0);
-                return -1;
-            }
-            if (s2nv) {         /* 0: every stage-2 prime folded into stage 1 */
-                CK(cudaMalloc(&d_s2mask, s2nv * sizeof *h_s2mask));
-                CK(cudaMemcpy(d_s2mask, h_s2mask, s2nv * sizeof *h_s2mask,
-                              cudaMemcpyHostToDevice));
-            }
-            free(h_s2mask);
-        }
-        printf("  ECM: B1 = %u, %u prime powers, B2 = %u (%u giant steps),"
-               " %u curves per round, %d rounds\n", ecm_b1, ns, ecm_b2,
-               s2nv, ecm_curves, rounds);
+    memset(ecm, 0, sizeof(ecm));
+    if ((meth0 && cf_ecm_dev_init(&ecm[0], ecm_b1[0], ecm_b2[0], ecm_curves, 0)) ||
+        (meth1 && cf_ecm_dev_init(&ecm[1], ecm_b1[1], ecm_b2[1], ecm_curves, 1))) {
+        cf_ecm_dev_free(&ecm[0]); cf_ecm_dev_free(&ecm[1]);
+        free(buf); free(rest); free(j0); free(j1); free(i0); free(i1);
+        free(small0); free(small1); free(side0ok); free(alg_job);
+        free(st0); free(nf0); free(fac0);
+        return -1;
     }
+    if (meth0 || meth1)
+        printf("  ECM: %d rounds; abort after round %d (side 0) / %d (side 1),"
+               " 0 = never\n", rounds, abort_after[0], abort_after[1]);
     sched.method = meth0; sched.rounds = rounds; sched.budget = budget;
-    sched.curves = ecm_curves; sched.d_s = d_s; sched.ns = ns;
-    sched.d_s2mask = d_s2mask; sched.s2vmin = s2vmin; sched.s2nv = s2nv;
+    sched.curves = ecm_curves; sched.ecm = &ecm[0];
+    sched.abort_after = abort_after[0];
     /* cf_sched_t's chunk is a concrete count with no sentinel, so cfg's 0
      * becomes UINT32_MAX -- "larger than any batch", i.e. one launch per
      * round, which is what this path has always done.
@@ -3387,6 +3937,7 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
     st1 = (uint8_t *)malloc(n1 ? n1 : 1); nf1 = (uint8_t *)calloc(n1 ? n1 : 1, 1);
     fac1 = (uint64_t *)malloc((size_t)(n1 ? n1 : 1) * CF_MAXFAC * 8);
     sched.method = meth1;                 /* per side; see cofq_t.meth */
+    sched.ecm = &ecm[1]; sched.abort_after = abort_after[1];
     if (cf_run_side_dyn(limbs1, j1, n1, lim1, lpb1, st1, fac1, nf1,
                         blocks, threads, 1, &ms1, &sched, "algebraic")) return -1;
     for (uint32_t k = 0; k < n1; k++) {
@@ -3427,9 +3978,9 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
             nrel++;
             if (fo) {
                 fprintf(fo, "%s:", rest[r].ab);
-                cf_emit_sorted(fo, rb.f0, rb.n0);
+                cf_emit_side(fo, &rb, 0);
                 fputc(':', fo);
-                cf_emit_sorted(fo, rb.f1, rb.n1);
+                cf_emit_side(fo, &rb, 1);
                 fputc('\n', fo);
             }
         }
@@ -3451,9 +4002,9 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
             nrel2++;
             if (fo) {
                 fprintf(fo, "%s:", rest[r].ab);
-                cf_emit_sorted(fo, rb.f0, rb.n0);
+                cf_emit_side(fo, &rb, 0);
                 fputc(':', fo);
-                cf_emit_sorted(fo, rb.f1, rb.n1);
+                cf_emit_side(fo, &rb, 1);
                 fputc('\n', fo);
             }
         }
@@ -3488,7 +4039,7 @@ extern "C" int run_cofac(const char *path, const char *out, uint32_t lim0,
     free(buf); free(rest); free(j0); free(j1); free(i0); free(i1);
     free(small0); free(small1); free(side0ok); free(alg_job);
     free(st0); free(st1); free(nf0); free(nf1); free(fac0); free(fac1);
-    cudaFree(d_s); cudaFree(d_s2mask);
+    cf_ecm_dev_free(&ecm[0]); cf_ecm_dev_free(&ecm[1]);
     /* Same discipline as novf: a batch that silently dropped records is not a
      * clean batch, and the caller must not read it as one. */
     return (novf || nover) ? -1 : 0;

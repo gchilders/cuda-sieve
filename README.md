@@ -26,13 +26,17 @@ moves with `--region`; a per-card automatic policy is still open work.
 There is no cap on the total pipeline area: `--pipeline` slabs any geometry
 through `logI 20`, and `2^32` has been sieved on a 5070 and an L40.
 `lpb <= 64`,
-`mfb <= 128`, at most three large primes per side, and an exact norm within
+`mfb <= 127`, at most three large primes per side, and an exact norm within
 this build's `BN_LIMBS * 32` bits (384 by default) remain checked limits.
 Cofactor arithmetic width and
 factorisation method are both chosen **per side, automatically**, from that
-side's `mfb` and `lpb`: 3 limbs (96-bit residuals) or 4 (128-bit), and
-Pollard-Brent rho for a two-large-prime side or ECM for a three-large-prime
-one. The separate representation, memory,
+side's `mfb` and `lpb`: 2 limbs (64-bit residuals, the rational side of most
+GNFS jobs), 3 (96-bit) or 4 (up to 127-bit), and Pollard-Brent rho for a
+two-large-prime side or ECM for a three-large-prime one. Rho and ECM are
+Montgomery-domain algorithms whose sequence does not depend on `R = 2^(32L)`,
+so the narrower width changes the cost and nothing else; `--cof-limbs0` and
+`--cof-limbs` force a width upward, which is what makes a same-job comparison
+of two widths possible. The separate representation, memory,
 cofactor-performance, and filtering implications of lifting them are laid out
 in [Current size limits and j-slabbing](bench/STATUS.md#current-size-limits-and-j-slabbing).
 
@@ -93,9 +97,12 @@ target. `make -C bench GPU_ARCH=native` builds only for the card in this machine
 — much faster on an Ampere or Ada host, and the resulting binary will not run
 anywhere else.
 
-`make -C bench CF_LMAX=3` builds a narrower binary carrying only the 3-limb
-cofactor kernels: `mfb` is then capped at 96 rather than 128, the device code
-halves (8.99 MB to 4.02 MB), and `ptxas` has roughly half as much to do. Its
+`make -C bench CF_LMAX=3` builds a narrower binary carrying only the 2- and
+3-limb cofactor kernels: `mfb` is then capped at 96 rather than 127, and
+`ptxas` has less to do. On a single-architecture build (sm_61) the device
+code goes from 8.97 MB to 7.74 MB, **-13.7%** -- it used to halve, and older
+notes still say so, but `CF_LMIN` is 2 now, so dropping the 4-limb kernels
+removes one width of three rather than one of two. Its
 relations are byte-identical to a full build's on any job both can run, so it
 is a shippable variant rather than a debug one.
 

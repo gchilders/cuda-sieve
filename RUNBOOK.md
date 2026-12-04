@@ -76,7 +76,7 @@ Two practical notes:
   relation file — ~8 GB on a c151 at 65M relations (~128 bytes each). Budget
   ~15 GB per job including msieve's `.mat` / `.cyc` / `.chk` / `.dep`.
 - **`bench` writes `NAME.part` and renames on success.** The `.part` is the
-  durable artifact, not scratch: after every cofactor flush it is fsynced and
+  durable artifact, not scratch: at most every 30 seconds it is fsynced and
   `NAME.part.ckpt` records the resume point. **Rerunning the same command
   resumes there** — it does not overwrite, and it does not need the several
   files and a `cat` this note used to prescribe. See "Stopping and resuming"
@@ -204,6 +204,16 @@ bound implied by the **actual largest direct-tested small prime**. Raising
 forced height that violates either bound is rejected rather than used
 unsafely.
 
+**`--slab-vram` is off by default, and that is a measurement rather than
+caution.** It raises the automatic slab target to the largest free VRAM
+allows, instead of the compiled-in one, so that the factor base is re-walked
+fewer times per special-q. On the RTX 4090 it was derived on, that wins. On
+every other card tried it **loses, with identical relations**: `+37%` of wall
+on a V100 and `+56%` on an A10. The flag reads as free memory put to use and
+is not, which is the reason it is named in this book at all. Time it with
+`bench/tune.sh` on the card you will actually run on before turning it on.
+`--slab-j` overrides both, and `--slab-vram` changes no relation either way.
+
 `--bkthresh` has a floor as well: it may not go below `I = 2^logI` (or above
 2^30), and the run refuses to start if it does. The bucket walk needs every bucketed prime
 to be at least `I`; below that it silently skipped hits and lost relations
@@ -221,21 +231,38 @@ slabs the two outputs can differ legitimately. Per-side survivor counts also
 differ between levels by design; only the relations are identical.
 
 **The fill defaults (2026-10-13) are output-identical too; leave them on.**
-`--fill-rows 4` (at logI <= 15, and at logI 16 on a card with at least 64
-SMs) fills the bucketed primes below `4I` row by row in bands, and `--resieve-rows` (at logI <= 13) resieves them the same
-way. `--fill-gate` (everywhere except under `--fill-concurrent`) stores side
+`--fill-rows 4` fills the bucketed primes below `4I` row by row in bands, and
+`--resieve-rows` (at logI <= 13) resieves them the same way. The row tier is
+on by default at `logI <= 15`, off above `logI 16`, and **at `logI 16` the
+card decides**: 4 from `FILL_ROWS_I16_MIN_SMS` (64) SMs up and 0 below,
+resolved at the device query rather than with the other argument defaults.
+
+At logI 16 the tier pays only on a wide card, and the mechanism says why: what
+it removes is a one-thread walk whose cost is the same on any card, while the
+rest of the fill finishes sooner the more SMs there are — so the saving is a
+larger share of a shorter band. Measured neutral on a 48-SM RTX 5070; on a
+128-SM RTX 4090 2,1147+ went 153.5 -> 139.5 ms/q (-9.1%), and on a 132-SM
+H200 fill fell 29% and wall 16%. Relations unmoved on all three.
+
+`--fill-gate` (everywhere except under `--fill-concurrent`) stores side
 0's fill records only where side 1 has a survivor. Together they took the
 C143 first band from 91.5 to 68.0 s at I13 and from 77.0 to 68.9 s at I14,
 with c183 -6.4% and C194 -5.5% of wall (`bench/RESULTS.md` finding 107).
-At logI 16 the tier pays only on a wide card: the tail it removes is one
-thread's walk, the same time on any card, while the rest of the fill
-finishes sooner with more SMs. Neutral on a 48-SM RTX 5070; on a 128-SM RTX
-4090, 2,1147+ went from 153.5 to 139.5 ms/q (-9.1%).
 `--fill-rows 0 --no-fill-gate` restores the old fill, for A/B timing and
 comparison with older logs. Every run log names the settings on its
 `# fill` line. The same overflow caveat applies: a slab that overflows
 ungated can fit gated. `bench/fillcheck.sh` is the identity gate; it needs a
 card.
+
+**Two more since finding 150, also output-identical.** On a plan of one slab
+per q, `--fill-merge` runs the row tier and the walk as one launch and takes
+the fill's row tier to `8I` (`--fill-merge-cut`; resieve stays at `--fill-rows`).
+With several slabs per q, where it is off, `--fill-skip57` has fill drop
+positions where 5 or 7 divides both i and j. `--no-fill-merge` and
+`--no-fill-skip57` turn them off, and the run log's `# fill-merge` and
+`# fill-skip57` lines say what a run got. Under `--fill-merge`, `--fill-threads`
+sets the block (128 by default), and the walk keeps its `--fill-blocks` x
+`--fill-threads` threads.
 
 **Two special-q in flight (`--q-pipeline`, default on) is output-identical
 as well.** The next q is sieved on its own stream while this one is
@@ -261,8 +288,9 @@ is short of memory there gets slower rather than refusing.
 The remaining representation limits are:
 
 - `lpbr` or `lpba` above 64;
-- `mfbr` or `mfba` above 128 (above 96 in a `CF_LMAX=3` build — see
-  [Cofactorisation](#cofactorisation-width-and-method-both-per-side) below);
+- `mfbr` or `mfba` above 127, or above 96 in a `CF_LMAX=3` build (the 4-limb
+  product needs a residual below 2^127; 128 was accepted until 2026-11-09) —
+  see [Cofactorisation](#cofactorisation-width-and-method-both-per-side) below;
 - a ratio `ceil(mfb/lpb)` above 3 on either side;
 - `lim^2 <= 2^lpb` on either side, which makes the "prime by size" test in the
   splitter unsound (it binds around `lpb 55` at an `alim` of 240M); or
@@ -354,7 +382,8 @@ LPB and MFB should not be conflated. LPB is the bound on each resulting prime;
 raising it above 32 widened the split-prime, emission, and validation paths to
 64 bits (done 2026-08-17). MFB is the maximum composite residual sent to
 cofactorisation and sets the arithmetic width: up to 64 bits can use two 32-bit
-limbs, up to 96 three, and up to 128 four. Thus `lpb 33` with `mfb 64/95` does
+limbs, up to 96 three, and up to 127 four (the 4-limb product needs its
+modulus below 2^127; finding 153). Thus `lpb 33` with `mfb 64/95` does
 not require four-limb rho or ECM, and is exactly the configuration the C194
 runs.
 
@@ -366,14 +395,14 @@ at run time, as the narrowest instantiation that holds that side's `mfb`:
 | `mfb` | limbs | bits | example |
 |---|---|---|---|
 | ≤ 96 | 3 | 96 | SNFS `mfbr 88`; C194 `mfba 95`; AS276 `mfbr 64` |
-| 97–128 | 4 | 128 | AS276 `mfba 101` |
+| 97–127 | 4 | 127 (128 stored; the product needs n < 2^127) | AS276 `mfba 101` |
 
 **AS276** (the C208, `~/code/ggnfs-distributed/AS276.job`: `lpbr 33 / lpba 35`,
 `mfbr 64 / mfba 101`) therefore runs **4/3** — wide on the hard side, narrow on
 the easy one — without any flag. Nothing needs setting for it to be picked, and the choice is
 printed at the head of every cofactoring run:
 
-    cofactor width: side 0 3 limbs (96 bits), side 1 4 limbs (128 bits); this build carries 3..4
+    cofactor width: side 0 3 limbs (96 bits), side 1 4 limbs (127 bits); this build carries 3..4, up to 127 bits
 
 Two knobs exist, and neither is tuning advice:
 
@@ -408,39 +437,91 @@ Two knobs exist, and neither is tuning advice:
   Lowering it to 8 is how `make degradecheck` drives the degradation ceiling;
   the running binary reports its value in the pipeline allocation banner.
 
-#### Method: ECM for 3LP, rho for 2LP — AUTOMATIC since 2026-08-19
+#### Method: ECM on every side — AUTOMATIC since 2026-10-21
 
-**This is the default; nothing needs passing.** The method is chosen **per
-side** from `ceil(mfb/lpb)`: 2 parts (2LP) runs rho, 3 parts (3LP) runs ECM.
-Per side because a real job is usually one of each — AS276 is 2LP rational and
-3LP algebraic, so a per-job choice is wrong on one side of nearly every job.
-Every run prints what it picked:
+**This is the default; nothing needs passing.** Both sides run ECM. From
+2026-08-19 to 2026-10-21 the default was per side, rho for a 2LP side and ECM
+for a 3LP one (finding 70). The PTX carry chains in `cofac.cuh` sped ECM up
+more than rho, and finding 70 had priced 2LP only at lpb 29/30. Swept over
+lpb 29-35, ECM now beats rho at 2LP by 1.2x (lpb 29) to 3.3x (lpb 35) at
+the same relations (finding 125). Every run prints what it picked:
 
-    cofactor method: side 0 rho, side 1 ECM
+    cofactor method: side 0 ECM, side 1 ECM
 
-ECM parameters are derived from the lpb of whichever side runs ECM: **B1 = 200**
-at `lpb <= 33`, **300** at 34–35, **500** at 36+; `B2 = 30 * B1`; 12 curves;
-4 rounds. Override any of them with `--ecm-b1 / --ecm-b2 / --ecm-curves /
---cof-rounds`.
+ECM parameters come from each side's own `lpb` and large-prime count
+(`ceil(mfb/lpb)`) -- each side has its own plan since finding 126:
 
-Measured effect of the default change, zero flags, against the previous
-default (rho on both sides, `--cof-rounds 2 --cof-budget 65536`):
+| lpb | 29 | 30-31 | 32-33 | 34-35 | 36-37 | 38-39 | 40-41 | 42+ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2LP side, B1 | 100 | 140 | 200 | 280 | 400 | 560 | 800 | 1120 |
+| 3LP side, B1 | 140 | 200 | 280 | 400 | 560 | 800 | 1120 | 1120 |
 
-| job | stage ms/q | wall ms/q | relations |
-|---|---|---|---|
-| c183 | 17.21 → **14.30** | 113.35 → **109.86** | 9,363 → **9,394** |
-| C194 | 15.48 → **13.95** | 116.30 → **109.36** | unchanged |
-| AS276 | — | — | 3,443 → **4,089** |
+`B2 = 30 * B1`; 8 curves; 4 rounds. So c135 (29/55, 30/58) runs B1 100 /
+140, c183 (31/60, 32/92) 140 / 280, I16 (33/64, 34/96) 200 / 400. Measured within
+0.067% of saturated yield at every lpb 29-36 on c135, c183 and I16, at
+0.66-0.92x the ECM time of the previous rule (B1 200, 300 at 34-35, 500 at
+36, 12 curves). One ladder step lower costs 4-16x the relations. lpb 37
+shares 36's row; 38 and up continue the ladder unmeasured. Override any of
+them with `--ecm-b1 / --ecm-b2 / --ecm-curves / --cof-rounds`; `--ecm-b1` and
+`--ecm-b2` set both sides, `--ecm-b1-0 / --ecm-b1-1 / --ecm-b2-0 / --ecm-b2-1`
+one. Every run prints each side's plan:
 
-Cheaper *and* higher-yielding on all three. AS276's +18.8% is the old rho
-budget having been far too small for a 3LP side at `lpb 35` — see finding 69.
+    cofactor queue: side 0 ECM B1 = 140, 34 prime powers, B2 = 4200 (135 giant steps), 8 curves per round
+    cofactor queue: side 1 ECM B1 = 280, 59 prime powers, B2 = 8400 (272 giant steps), 8 curves per round
+    cofactor abort: side 1 reruns only records that have split once after round 2
+
+**The abort rule** (`--cof-abort N`, default 2, 0 = off; finding 126): on a
+3LP side, every unresolved record gets N rounds, and after that only records
+that have already split once are run again. A 3LP side is one where
+`ceil(mfb/lpb) >= 3` AND three primes above lim fit under mfb
+(`mfb > 3*log2(lim)`); `--cof-abort N` (N > 0) is refused on a job with no
+such side. A 3LP record that has found
+nothing in a round goes on to split ~0.1% of the time, one that has found a
+factor 22-44%. A 2LP side never aborts: its unsplit records split ~60% of the
+time.
+
+Measured effect of the change, zero flags, against the previous default
+(finding 125; three interleaved rounds, host load ~10):
+
+| job | plan now | wall ms/q | flush ms/q | relations |
+|---|---|---|---|---|
+| c135 | ECM B1 140 x 8 (was rho / rho) | 3.89 → **3.82** | 0.47 → 0.44 | 603,136 → 603,132 |
+| c183 | ECM B1 280 x 8 (was rho / B1 200 x 12) | 45.96 → **44.95** | 5.90 → 5.04 | 18,343 → 18,343 |
+| I16 | ECM B1 400 x 8 (was rho / B1 300 x 12) | 168.21 → **166.41** | 12.41 → 10.31 | 23,497 → 23,496 |
+
+And of the per-side plan with the abort rule, against that (finding 126;
+three interleaved rounds, host load ~11):
+
+| job | wall ms/q | flush ms/q | relations | rel/s |
+|---|---|---|---|---|
+| c183 | 45.09 → **44.41** | 5.38 → 4.77 | -0.014% | +1.5% |
+| c194 | 177.39 → **176.65** | 16.80 → 15.36 | -0.030% | +0.4% |
+| I16 | 167.37 → **165.73** | 10.39 → 8.94 | -0.038% | +1.0% |
+| AS276 (C208) | 204.40 → **198.80** | 44.84 → 40.01 | -0.023% | +2.8% |
+| SNFS-301 | 181.24 → **176.79** | 27.64 → 23.77 | -0.044% | +2.5% |
+
+That table is `--cof-abort 3`. **The default is 2,** which was the most
+relations per second on every one of these (c183 +2.3%, c194 +0.7%, I16
++1.1%, AS276 +4.9%, SNFS-301 +3.7%) for 0.09-0.24% of relations; `--cof-abort
+3` keeps relations within 0.05% for about half the gain. 2LP-only jobs (c135,
+c147) are unaffected beyond their 2LP side's own plan.
+
+Records the rule stops running stay unresolved and are reported apart from
+budget-exhausted ones, under the per-side stuck count (I16, 60 q):
+
+    side 1: split / dead / stuck         4578 / 114831 / 48140
+      of stuck, left by the abort rule    48140 (found nothing in 2 rounds)
+
+The stuck-rate warning reads only the budget-exhausted kind. So with the rule
+on, an under-effort ECM plan shows up as a high abandoned count, not as the
+warning.
 
 To force one method on both sides, for A/B work or to reproduce the old
 behaviour:
 
 ```sh
 --cof-rho     # rho on both sides (the pre-2026-08-19 default)
---cof-ecm     # ECM on both sides
+--cof-ecm     # ECM on both sides (the same as the default now)
 ```
 
 The `B1 = 1000-2000` values in `cofcheck.sh` are correctness fixtures, not
@@ -547,7 +628,7 @@ cross-siever claim:
 Note the ceiling that actually binds first is **not** the width. `CF_MAXFAC`
 caps a split at 3 large primes, so `mfb <= 3 * lpb` regardless — and at
 `lpb 32` that is 96 bits, exactly what 3 limbs already hold. **A side only
-needs 4 limbs once its `lpb` is 33 or more.** Widening past 128 bits would mean
+needs 4 limbs once its `lpb` is 33 or more.** Widening past 127 bits would mean
 4LP, which is a different change (`CF_MAXFAC` and `mz_split`'s stack guard),
 not another limb.
 
@@ -1045,10 +1126,39 @@ something on a terminal. That cadence is fixed and independent of
 ### Stopping and resuming
 
 Relations stage to `NAME.part`; the rename to `NAME` is the "band completed"
-marker. After every cofactor flush — the one instant the file holds a whole
-number of special-q — the `.part` is fsynced and `NAME.part.ckpt` records the
-next `(q, rho)`, the byte offset, the relation count, the derived scale and
-allowance, and a job fingerprint.
+marker. At most every 30 seconds (`PIPE_CKPT_MS`), at a point where the file
+holds a whole number of special-q — under `--cofactor`, a queue flush made
+before any slab of the current q was emitted — the `.part` is fsynced and
+`NAME.part.ckpt` records the next `(q, rho)`, the byte offset, the relation
+count, the derived scale and allowance, and a job fingerprint. A crash loses
+the sieving since that point. Checkpoints come about every 30 seconds at
+c135, whose queue flushes every ~3 s. Where a special-q has several slabs,
+only a flush at slab 0 can checkpoint, so they come about a minute apart at
+I16 (4 slabs, a flush every ~7 s) and further apart on jobs that flush more
+rarely. A clean stop loses nothing.
+
+**`--cof-async` is on by default and does not change any of that.** The queue
+flush runs on a host thread so that the next special-q sieves beside it,
+which costs a second set of queue device buffers (0.15 GB on a C194 at
+logI 16) and bought -2.9% of wall on that job. Flushes stay serialised and
+the checkpoint is taken by the flush thread itself, so the relation file and
+every `.ckpt` are byte for byte what the inline flush writes — the resume
+rules above are unchanged. When the second buffer set does not fit the run
+falls back to the inline flush and says so; an explicit `--cof-async`
+refuses instead of falling back, on the usual rule that a flag you passed
+should not silently turn into something you did not. `--no-cof-async`
+restores the inline flush.
+
+**Under BOINC a suspend is a crash.** The client quits a GPU task whenever it
+suspends it ("GPU jobs: always remove from mem", BOINC's
+`ACTIVE_TASK::preempt`), and this build leaves the quit to the BOINC runtime,
+which exits without letting `bench` checkpoint. So every suspend, including
+each "suspend GPU while the computer is in use", costs the sieving since the
+last checkpoint, and a task never left running for longer than the
+checkpoint interval makes no progress. That is the price of the 30 s
+interval, Kyle's call in finding 138; BOINC's own default checkpoint
+preference is 60 s. Handling the quit request as a clean stop would make a
+suspend free.
 
 - **Rerunning the same command resumes**, truncating the `.part` to the
   recorded offset, which also discards any torn final line from a `kill -9`.
@@ -1245,16 +1355,35 @@ bench --pipeline --cofactor ... --qrange 300000000:300008000 \
 `--instances N` (1–4) splits a **bounded** `--qrange` into N equal q ranges
 and sieves them concurrently, each on its own host thread. One pipeline leaves
 the GPU partly idle between kernels and between special-q; a second fills
-those gaps. Measured on an RTX 4090 with the relation files on local disk:
+those gaps.
+
+**The measurements below are from the pre-merge tree, on an RTX 4090 with the
+relation files on local disk. They have not been repeated on this tree**,
+whose kernels are substantially faster — and a faster sieve leaves smaller
+gaps for a second instance to fill, so the gain here should be read as an
+upper bound rather than a prediction. What *is* verified on this tree is that
+the split is output-identical: `make instcheck` on a V100, 12 PASS / 1 SKIP,
+15,804 relations byte-identical across one pipeline, two instances, `auto`,
+a SIGTERM resume, a `kill -9` resume and `--restart`.
 
 | job | one | two |
 |---|---|---|
 | c187 GNFS, logI 15, alim 180M, 540 q (default slab either way) | 33.8 s | 30.1 s (−11%) |
 | 2,1147+ SNFS, logI 16, 420 q (2^31 slab alone, 2^30 each as two) | 108.2 s | 110.0 s (+1.6%) |
 
-Relations are byte-identical in every case. Three instances were slower than
-two. A second instance pays only when it does not cost the slab size: on
-2,1147+ the smaller slab eats the whole gain, so `auto` keeps one there.
+Relations were byte-identical in every case. Three instances were slower than
+two. A second instance pays only when it does not cost the slab size, and on
+2,1147+ the smaller slab ate the whole gain.
+
+**That 2,1147+ row describes a configuration this build does not ship.** It
+was measured when the VRAM slab chooser was the only behaviour there was, so
+two instances really did get a smaller slab each. Here the chooser is off
+unless `--slab-vram` asks for it, the plan is the compiled-in default
+whatever N is, and that brake does not apply: `auto` on 2,1147+ now takes two
+if two footprints fit, both at the same slab the one would have had. Nobody
+has timed that combination. Turn `--slab-vram` on and the row above is live
+again.
+
 (Earlier figures of −7% and −21% were taken with the relation files on a
 network filesystem, where each checkpoint's fsync stalled the q loop and a
 second instance hid that stall. The flush thread now writes the checkpoint
@@ -1266,6 +1395,13 @@ itself, so neither pays it.)
   - each instance still gets the slab size one would get alone;
   - the band holds at least 256 expected special-q (`PIPE_INST_AUTO_MIN_Q`).
 
+  **The second of those only binds under `--slab-vram`**, as above: with the
+  chooser off (see [Current hard size limits and
+  j-slabbing](#current-hard-size-limits-and-j-slabbing)) the plan is the
+  compiled-in default whatever N is, the slab-size rung is vacuously true,
+  and `auto` decides on the fit and the band length alone. That is the right
+  question there — there is no up-sized plan for a second instance to cost.
+
   A second instance costs its own setup, so a short band loses. Measured on
   c187 (RTX 4090), whole process, one against two:
 
@@ -1276,11 +1412,12 @@ itself, so neither pays it.)
   | 281 | 14.83 s | 14.13 s |
   | 570 | 24.95 s | 23.12 s |
 
-  On c187 it picks two on cards from about 12 GB up, and one at 8 GB and 4 GB.
-  On 2,1147+ it picks one everywhere, because two would cost slab size. The
-  model runs ~0.6 GB per instance high on the c187, so on an 8 GB card `auto`
-  says one where two would have fit; an explicit `--instances 2` runs there
-  with a warning. `--instances 1` restores the single pipeline.
+  On c187 it picked two on cards from about 12 GB up, and one at 8 GB and
+  4 GB — again on the pre-merge tree, and this tree's footprint per instance
+  is larger, so expect the crossover to sit higher. The model runs ~0.6 GB
+  per instance high on the c187, so on an 8 GB card `auto` says one where two
+  would have fit; an explicit `--instances 2` runs there with a warning.
+  `--instances 1` restores the single pipeline.
 - **A band is never split into more shares than it has q values;** an
   explicit N larger than that is lowered and said so.
 - **Output is the same file.** Instance k writes `NAME.inst<k>` with its own
@@ -1301,17 +1438,24 @@ itself, so neither pays it.)
   are tagged `[k]`, run-log records `instK`, and the BOINC fraction is the
   instances' mean.
 - **VRAM:** the slab target is chosen so that N footprints plus one headroom
-  fit; the footprint includes `--q-pipeline`'s second transform set. Setup
-  runs one instance at a time. Each optional extra (the second bucket array,
-  then the q-pipeline set) is admitted only if the instances not yet set up
-  still have their modelled footprint left. An extra that is refused leaves
-  that instance slower, never failed, and the banner says which extras it got.
+  fit. Setup runs one instance at a time, and the four options that are
+  *granted against free memory at start-up rather than sized in advance* —
+  `--q-pipeline`, `--resieve-scan`, `--fill-ahead` and `--slab-fill-ahead` —
+  are each admitted only if the instances not yet set up still have their
+  modelled footprint left. The footprint prices all four as though they will
+  be granted, so an instance that takes one without reserving the siblings'
+  share leaves a sibling short on a *required* array, which fails the band
+  instead of degrading it. An extra that is refused leaves that instance
+  slower, never failed, and the banner says which extras it got.
+  `--fill-concurrent` is refused rather than dropped, and under `--instances`
+  it is refused against the siblings' share too.
 - **Not split:** `--target-rels`, `--nq`, `--qlist` and `--candidates` bands
   run one pipeline and say so. An open band has no end to divide.
 - **Under BOINC** the default applies too, and it was tested under a real
-  client: the current BOINC client source, built with its `app_test`
-  framework, on a 4090 pod (2026-10-17). c187 over 2,300 q ran as two
-  instances. These all ended with relations byte-identical to a non-BOINC run:
+  client **on the pre-merge tree**: the then-current BOINC client source,
+  built with its `app_test` framework, on a 4090 pod (2026-10-17). c187 over
+  2,300 q ran as two instances. These all ended with relations byte-identical
+  to a non-BOINC run:
   - a task suspend, where the client removes a GPU task from memory;
   - an in-memory suspend from a forced CPU benchmark run (`suspend_all` with
     `REMOVE_NEVER`, as "suspend when non-BOINC CPU usage is above X%" does);
@@ -1561,6 +1705,173 @@ Note `--blocks` and `--threads` do **not** move fill — the grids are fully
 separate, and the startup lines print both. See RESULTS.md finding 52 (and 51,
 which it supersedes on the geometry).
 
+**`bench/tune.sh` times the speed-only knobs on your card, for one job.** It
+tries the small-sieve tier cutoffs (`--ss-block-cut`, `--ss-warp-cut`),
+`--fill-blocks`, `--fill-gate-shift` and `--no-fill-merge`, and on a plan of
+several slabs per q `--slab-fill-ahead` with its grid, one at a time away
+from the defaults, on a short band of the job. The arms are interleaved on the same q over 6 rounds, the order
+rotated and reversed in alternate rounds, and every run's relations are
+compared byte for byte with the defaults'. A setting is adopted only if it
+was slower than the defaults in no round, and faster by more than 1% and by
+more than the defaults' own spread between rounds.
+
+It then searches past the grid in two ways:
+- **Ladders.** When the best `--fill-blocks`, `--ss-warp-cut`,
+  `--ss-block-cut` or `--slab-fill-blocks` has an untimed next step on its
+  ladder, it times the next two steps that way, with the defaults and that
+  arm. That means past the grid's top or bottom, or into a gap the grid
+  leaves, such as 36864 to 294912 on a card whose fill default is 589824. It
+  keeps going until a step is clearly slower, the ladder reaches bench's
+  bound, or the next step is one stage 1 timed or this card's default. The
+  bounds are 2^20 for `--fill-blocks`, 32768 and just above the block cut for
+  `--ss-warp-cut`, 128 for `--ss-block-cut`, and the card's resident blocks
+  per SM for `--slab-fill-blocks`. The 3060's `--fill-blocks 589824` is 16
+  times the grid's top (finding 161). Where steps are within noise of each
+  other, the one nearest the defaults wins. The ladders step only past the
+  built-in grid, not past `-a` arms.
+- **Stage 2.** The best single setting is the base. Every other knob's arms
+  are timed on top of it, and those that beat it are added one at a time,
+  each kept only if it beats the best so far. Knobs can undo each other:
+  on the 3060, `--slab-fill-ahead` beside the big fill grid was slower than
+  the grid alone (finding 161). Only the confirmation stage times the whole
+  combination against the defaults, so a tune that saves nothing (`-n`, an
+  `-a` experiment without `-w`) marks a combination as not confirmed.
+
+**Arms that lose a round are out early.** An arm slower than the defaults
+in any round can never be adopted, so in stage 1 it is not timed again
+after that round. Stage 2 does the same against the base. A stage whose arms
+are all out stops there. An arm with no real effect then costs about 2 runs
+whatever the round count, instead of one per round; re-scored from their
+recorded runs, the two 5070 tunes of 2026-11-18 (3 rounds) needed 29% and
+63% fewer. Every decision is the one timing every arm in every round would
+give from the same runs, except under `-t`: the time saved can let more of
+the search fit, and stage-2 knobs are left out in order of their stage-1
+gains, where an out arm's gain is over the rounds it ran. The ladder passes
+and the confirmation stage still time every arm in every round, since their
+rules compare two arms that may both lose to the defaults. `-f` turns early
+dropping off, for a table of every arm's median.
+
+Pick `--nq` so one run takes 10-60 s. The default grid of 17 arms (up to 21 on a
+card whose own defaults bring in W256, F4608 and the steps either side of
+them) is then at
+most 20-105 minutes for stage 1 alone, or up to 20 arms on a plan of several
+slabs per q, where `--no-fill-merge` drops out and the `--slab-fill-ahead`
+grids of 6 blocks per SM up to the card's resident limit come in. Stage 2
+re-times most of the grid on top of the base, so a whole tune can take up to
+twice that, plus about 4 arms' worth per ladder pass. Two options bound it:
+- `-t MINUTES` holds the confirmation stage's time back from the start
+  (none when the tune cannot save: `-n`, an `-a` experiment without `-w`),
+  and leaves out the ladder steps and stage-2 knobs that would eat into it,
+  smallest stage-1 gain first, naming them in the report. It counts every
+  arm in every round when it plans, so a tune usually ends well inside the
+  budget. It refuses to start if stage 1 and the confirmation cannot fit. If
+  the confirmation itself runs out of time, nothing is written (exit 4).
+- `-q` skips stage 2, so the best single setting is the recommendation.
+
+It refuses to start with anything on any card or an NFS@Home CUDA client
+running (the CPU client is fine, and so is the client's own `tune`
+subcommand, which is what runs tune.sh), and stops if either appears. On a host
+with several cards, all must be idle. Under WSL, `nvidia-smi` cannot see
+Windows programs, so close them first (finding 137). Its output directory,
+`tune.HOST.DATE` in the working directory unless `-o` says otherwise, is
+gitignored.
+
+```sh
+sh bench/tune.sh -b bench/bench -- --pipeline --cofactor --poly JOB.job \
+    --logI 14 --qrange Q0: --nq 2000
+```
+
+**tune.sh saves what wins, and bench applies it from then on.** The file is
+`~/.config/cuda-sieve/tuned.txt` (`$XDG_CONFIG_HOME/cuda-sieve/tuned.txt` if
+that is set; `%APPDATA%\cuda-sieve\tuned.txt` on Windows). It holds one entry
+per card per logI, keyed on the card's name, compute capability and SM
+count. Every `--pipeline` run on that card at that logI applies the entry
+without being told: no `--fill-blocks` on the command line, and nothing to
+pass through a work client. The banner's `tuned:` line says what was
+applied and from where, and the run log records it. The grids it sets
+(`--fill-blocks`, the small-sieve cuts, `--slab-fill-blocks`) are also
+tagged `[tuned]` where the banner prints them. `--no-tuned` applies none of
+it, and `--tuned PATH` names another file. A BOINC build reads only
+`--tuned`.
+
+An entry applies whole or not at all. Its knobs were confirmed together, and
+they interact: on the 3060 a saved `--slab-fill-ahead` beside a hand-given
+`--fill-blocks 589824` was slower than either alone (finding 161). So a
+speed knob on the command line, or a flag of its family (`--fill-merge-cut`,
+`--no-fill-gate`, `--no-smallsieve`, `--fill-concurrent` and the like), sets
+the whole entry aside, and the `tuned:` line says so.
+
+Every knob in it is output-identical, so a stale entry costs speed, never
+relations. For that reason a saved value that does not fit a run is skipped
+with a note rather than refused. That covers:
+- the gate shift without the gate;
+- `--slab-fill-ahead` on a one-slab plan;
+- a grid above the card's limit.
+
+An entry is declined as a whole when it was tuned at another J or region,
+or under another tuning policy (`TUNED_POLICY`, bumped when a change makes
+old tuning untrustworthy). Policy 2 (finding 162, 2026-11-24) gave cards
+their own built-in defaults, so an entry tuned under policy 1 is declined
+until the card is re-tuned. bench only notes a factor-base bound more than 2×
+from the tuned job's, another special-q side, or another slab-plan shape.
+
+tune.sh times every arm with `--no-tuned`, against the built-in defaults. It
+then runs a confirmation stage that times three things in the same rounds:
+- the defaults;
+- the entry already saved, as bench would apply it;
+- its recommendation.
+
+It writes the recommendation only if it beats both by the adoption rule.
+If it doesn't, and the defaults clearly beat the saved entry, it writes an
+empty entry (the defaults won). If there was no entry, it writes an empty
+one to record the tune. Otherwise the file is left alone. The saved entry is
+timed as bench runs it, so one whose `--slab-fill-ahead` turns itself off on
+this job is timed as the defaults it then is.
+
+It never writes:
+- after a failed or differing run;
+- with `-n`;
+- for an `-a` experiment unless `-w FILE` is given;
+- when the job line carries flags outside the plain base entries are tuned
+  on, which bench names on its `tuned-run:` line;
+- when the job line has no `--pipeline`, since only pipeline runs read the
+  file.
+
+`-w FILE` compares against and writes that file instead of the default.
+The format is plain text, and it is documented in `bench/tuned.h`.
+
+**Timing on a machine with an entry.** Every `--pipeline` run applies it, an
+A/B timing included. A binary from before saved tuning reads no file, so
+timing it against a new one would credit the saved knobs to the code
+change, and a "default against `--fill-blocks X`" A/B would time X against
+the saved grid. To time the built-in defaults, run every binary with
+`XDG_CONFIG_HOME=/nonexistent` in the environment: a new bench then finds
+no file, and an old one never looks. `--no-tuned` does the same on a new
+binary, but an old one refuses it. `abcheck.sh` compares output, not time,
+and is unaffected.
+
+**Defaults by card (RESULTS.md finding 162).** bench.h's defaults were
+measured on a 5070 (sm_120). Since 2026-11-24, `--pipeline` runs on three
+architectures use their own, from the tunes of finding 162 (`tuned_card_defaults`
+in `bench/tuned.h`):
+- sm_89 (Ada): `--ss-warp-cut 1024`.
+- sm_86 and sm_89 at logI 16: `--fill-blocks 589824`.
+- sm_120 (Blackwell), any SM count: `--slab-fill-ahead` on, at 384 blocks per
+  30 SMs scaled to the card (614 on the 5070's 48, 384 on the 5060's 30).
+
+A flag or a saved entry still wins over them, and the banner marks a card
+default `[this card's default]`. tune.sh reads them from the defaults' first
+run, so it times the arms around this card's default and leaves out the arm
+equal to it. W256 and F4608 are timed where those are not the defaults, and
+W2048, F294912 and F1048576 where they are the next steps either side of the
+card's default, so the search sees both sides of it. Every knob is
+output-identical, so on a card no one has timed the worst case is speed. A
+report from any other card is still useful, even one that keeps the defaults.
+A recommendation becomes that card's saved entry, so the card uses it from
+then on without a change to the built-in defaults.
+`DIR/report.txt` names the card, driver, binary and job (RESULTS.md
+finding 146).
+
 Three rules for comparing cards, all learned the hard way (RESULTS.md
 findings 48–53):
 
@@ -1577,6 +1888,11 @@ findings 48–53):
   larger sieve area explains part of that drop and the rest is unexplained.
   Treat any host load as a real, nonzero cost that the kernel timers cannot
   see.)
+  **Run competing CPU work at nice 19** (`nice -n 19 <cmd>`). On a 4-core box
+  without SMT (finding 152), twice the cores of nice-0 work cost C143 37%,
+  and the same load at nice 19 cost 1.6%. The sieve cannot raise its own
+  priority without root, so the competitors have to be lowered. BOINC already
+  runs CPU tasks at the lowest priority.
 
   **The pipeline** prints `GPU-accounted / wall (excl cofac)` for this — the
   standalone does not, so a wall-clock or ETA claim has to come from a pipeline
@@ -1672,9 +1988,11 @@ cp bench/bench ../cudasieve
 - **Sign on the machine that holds the key,** never on the build host:
   `crypt_prog -sign cudasieve <private key> > cudasieve.sig`.
 - **The BOINC runtime redirects stderr to `stderr.txt`** in the working
-  directory, even standalone. Tests that grep the binary's stderr from a pipe
-  (three cases in `cofcheck.sh`) therefore miss when run against this binary.
-  The messages are in that file.
+  directory, even standalone. Any test that greps the binary's stderr from a
+  pipe — several cases in `cofcheck.sh` do — therefore sees nothing and
+  passes for the wrong reason when run against a `HAVE_BOINC=1` binary. The
+  messages are in that file. Gate such a build by reading `stderr.txt`, not
+  the pipe.
 
 ## Checking the output
 
