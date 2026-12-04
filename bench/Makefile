@@ -401,7 +401,7 @@ CXXFLAGS   = -O3 $(HOST_TUNE) -Wall -Wextra -std=c++17 -MMD -MP \
              $(DEFS) $(CF_LMAX_DEF) $(BOINC_DEFS) $(BOINC_CPPFLAGS)
 
 CU_SRCS  = bench_main.cu bench_kernels.cu
-C_SRCS   = fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c tuned.c
+C_SRCS   = fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c tuned.c sym.c
 CPP_SRCS = boinc_support.cpp
 
 CU_OBJS  = $(CU_SRCS:.cu=.o)
@@ -515,16 +515,22 @@ fbtest: fbtest.c $(C_OBJS)
 
 # Native algebraic factor-base generator; deliberately CPU-only and free of
 # CADO/GMP dependencies. It shares the job/poly parser and prime enumerator.
-fbgen: fbgen.c poly.o primes.o
-	$(CC) $(CFLAGS) -o $@ fbgen.c poly.o primes.o -lm -pthread
+# sqgen groups a q's roots into symmetry orbits (--sym), so EVERY target
+# that links the generator now links sym.o too.  sym.c needs nothing but
+# bench.h, so this costs a few hundred bytes; omitting it is a link error,
+# which is the right failure -- the silent one was a STALE fbgen_lib.o left
+# behind by an interrupted build, calling an int-returning declaration
+# against the void-returning definition it was compiled from.
+fbgen: fbgen.c poly.o primes.o sym.o
+	$(CC) $(CFLAGS) -o $@ fbgen.c poly.o primes.o sym.o -lm -pthread
 
 # Standalone GPU factor-base generator and benchmark.  It can either price the
 # ordinary-root kernels or write a reusable native roots file with --out.
 # In `all` since 2026-08-27; see the note there for why compiling this
 # translation unit twice turned out to be free.
-fbgen_gpu: fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o $(ARCH_STAMP) $(LINK_STAMP)
+fbgen_gpu: fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o sym.o $(ARCH_STAMP) $(LINK_STAMP)
 	$(NVCC) $(NVCC_ARCH) --cudart $(CUDART_LINK) -o $@ \
-		fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o -lm
+		fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o sym.o -lm
 
 fbgen_gpu.o: $(ARCH_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
@@ -542,14 +548,25 @@ fbgen_gpu_lib.o: fbgen_gpu.cu bench.h $(ARCH_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAM
 fbgen_lib.o: fbgen.c bench.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -DFBGEN_LIBRARY -c $< -o $@
 
-sqgentest: sqgentest.c fbgen_lib.o poly.o primes.o
+sqgentest: sqgentest.c fbgen_lib.o poly.o primes.o sym.o
 	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ $^ -ldl -lm
 
 # Planning-time norm-width survey. Same objects the siever uses -- sqgen for
 # (q,rho), qlat_build/norm_setup for the bound -- so it cannot drift from what
 # pipe_side_prepare_q will actually enforce. CPU only, no CUDA.
-normscan: normscan.c fbgen_lib.o poly.o primes.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
-	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ normscan.c fbgen_lib.o poly.o primes.o -ldl -lm
+normscan: normscan.c fbgen_lib.o poly.o primes.o sym.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ normscan.c fbgen_lib.o poly.o primes.o sym.o -ldl -lm
+
+# Symmetry gate. It links sym.o -- the module the pipeline itself calls -- so
+# this is a check on the product's own code, not on a copy of it. CPU only.
+# `map` mode is the one that matters: it re-derives, independently, that the
+# mapped basis really is a basis of the image lattice and that it equals
+# qlat_build's own reduction of that lattice up to (eps,sigma).
+# fbgen_lib.o and primes.o are here for sqgen: the "resume" mode walks the
+# real special-q generator, because --sym's resume contract is a property of
+# the SOURCE's emission order and of nothing else.
+symcheck: symcheck.c poly.o sym.o fbgen_lib.o primes.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -o $@ symcheck.c poly.o sym.o fbgen_lib.o primes.o -ldl -lm
 
 dumpcmp: dumpcmp.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 	$(CC) $(CFLAGS) -o $@ $< -lm
@@ -603,7 +620,7 @@ clean:
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck wdcheck runlogcheck tunedcheck tunecheck mulcheck xfcheck cofcheck instcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
+check: all ckptcheck stopcheck wdcheck runlogcheck tunedcheck tunecheck symcheck-gate mulcheck xfcheck cofcheck instcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
 	./fbtest --fb1 ../oracle/c183.fb1
 
 # The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
@@ -666,6 +683,12 @@ wdcheck: wdtest
 runlogcheck: runlogtest
 	@d=`mktemp -d`; ./runlogtest $$d/runlog.log; rc=$$?; \
 	 rm -f $$d/runlog.log; rmdir $$d; exit $$rc
+
+# --sym's basis machinery (sym.c), against an independent re-derivation of
+# each mapped basis plus a control that must refuse every one.  CPU only: no
+# card, and no job data beyond oracle/sym.
+symcheck-gate: symcheck
+	sh ./symcheck.sh
 
 # Saved tuning (tuned.h). A CPU gate: no card.
 tunedcheck: tunedtest
