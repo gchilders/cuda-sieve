@@ -2958,11 +2958,24 @@ static int cofq_init(cofq_t *Q, cofq_out_t *O, uint32_t cap,
     if ((Q->L0 == 4 && Q->mixed[0] && Q->meth[0]) ||
         (Q->L1 == 4 && Q->mixed[1] && Q->meth[1])) {
         if (cf_mix_init(&Q->mix, cap, 0) == 0) {
+            /* Once per process, per side.  --cof-async initialises a SECOND,
+             * deliberately identical queue -- the spare the flush thread
+             * double-buffers through -- so without this guard every
+             * mixed-width run announces itself twice.  That is noise in a
+             * volunteer's stderr.txt, and because cofcheck.sh COUNTS this
+             * line it also reads as a correctness failure that it is not:
+             * the relation files were byte-identical throughout.
+             * Both queues are initialised from the main thread before the
+             * flush thread starts, so no lock is needed here. */
+            static int announced[2] = { 0, 0 };
             for (int sd = 0; sd < 2; sd++)
-                if ((sd ? Q->L1 : Q->L0) == 4 && Q->mixed[sd] && Q->meth[sd])
+                if ((sd ? Q->L1 : Q->L0) == 4 && Q->mixed[sd] && Q->meth[sd]
+                    && !announced[sd]) {
+                    announced[sd] = 1;
                     printf("  cofactor mixed-width: side %d splits <=96-bit"
                            " cofactors on 3 limbs when co-residency is"
                            " available\n", sd);
+                }
         }
     }
 #endif
