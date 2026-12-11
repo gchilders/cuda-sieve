@@ -6419,7 +6419,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * q was sieved in full, honestly, and a zero from it is a Poisson
              * tail rather than a fault. Found on the C155 of 13^249+11^249 at
              * q = 21387733 = F(-3,1), which killed the band and with it the
-             * whole hcngpu job; RESULTS.md finding 171 has the measurements.
+             * whole hcngpu job; RESULTS.md finding 187 has the measurements.
              *
              * WHY THIS DOES NOT BLUNT THE INVARIANT. The exemption is decided
              * by the lattice alone, before anything about this q's sieve is
