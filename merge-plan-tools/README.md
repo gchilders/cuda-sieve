@@ -3,7 +3,7 @@
 Item 4a (`mz<2>` PTX), item 8 (the slab chooser), and Phase 5's
 `--target-rels` lag.
 
-Untracked, like `MERGE_PLAN.md` itself. Two of these stand in for tools that
+Tracked here, as is `MERGE_PLAN.md`. Two of these stand in for tools that
 live in Kyle's `work/` directory and are not in this repository; whether any
 of them should be committed under `bench/` is his call.
 
@@ -15,6 +15,7 @@ of them should be committed under `bench/` is his call.
 | `sasscount.cu` | SASS instructions per `mz_mul<L>` product, a chain of 9 against a chain of 1 so the prologue cancels | the header's own quoted counts |
 | `lagpatch.py` | patches `bench/pipeline.cuh` for the Phase 5 `--target-rels` lag: `trace` adds a line at every cofactor flush hand-over and every join plus a per-path slab counter, `fix` hoists the opportunistic `cofa_wait` out of the host-only enqueue branch, `fixtrace` both. Every `src.replace` is asserted | nothing — the defect is the merge's own |
 | `slabchoosecheck.sh` | item 8's GPU gate for the free-VRAM slab chooser: 8 assertions, including `--slab-fixed` byte-identical to a pre-change control binary, and a forced `PIPE_RC_NOVRAM` retry. Reports **VACUOUS** rather than passing when the geometry leaves the chooser nothing to up-size | nothing — the host half is `make slabcheck` |
+| `hunkoverlap.py` | counts, for two refs off one base, how many changed-line pairs OVERLAP (git conflicts, a human looks) against how many sit within N lines without overlapping (git merges them silently). The second kind is the section 2 hazard | nothing -- written to put a number on "do not merge" |
 
 Run against a built tree on a CUDA host:
 

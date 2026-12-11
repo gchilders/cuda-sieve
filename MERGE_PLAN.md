@@ -2683,3 +2683,248 @@ The one place ours has something his wants is the bucket record (§4.1): his
 side-0 resieve index runs out on `2,1147+` and the obvious fix costs VRAM that
 job hasn't got, which our fine-slice idea would halve. That is a contribution
 to his design, not an argument against it.
+
+---
+
+## 9. Kyle's next nine, 2026-12-10
+
+Written after section 8, which summarised the merge as it stood on 12-03.
+Nothing below changes that summary's conclusions; it extends them to nine
+commits Kyle pushed afterwards.
+
+**The situation is not the one section 1 describes.** That was two trees 3.5
+weeks and ~19k lines apart on an old base. This tree now *contains* Kyle's
+`fd8094f` as an ancestor, and his nine commits sit directly on top of it, so
+the shape is the ordinary one: upstream moved. We are 53 commits ahead of that
+same base, his nine are new, and the merge base is exactly `fd8094f`.
+
+**What has not changed is the section 2 hazard**, and it is now measured for
+this specific pair rather than argued from the previous one.
+
+### The nine
+
+All performance on the shared hot path. None of it is a feature this tree has
+to decide about; the decisions are about where it collides with ours.
+
+| commit | what | his claim |
+|---|---|---|
+| `25cc8a4` | cofactorisation | 2-8% |
+| `27f433a` | a test script only (`ab_r62.sh`) | -- |
+| `cec862e` | co-residency, small resieve change | 3-6% |
+| `7d95c4a` | rational-side fill | 8-10% r-side SNFS, ~3% a-side |
+| `8bba396` | preparation | ~1% large jobs, 5-10% small |
+| `c7f737b` | td and ecm | 3-5% |
+| `8ba343b` `ce0be68` `88467db` | an Ampere flag, then tuning it | -- |
+
+**His own `RESULTS.md` entries report the relations unmoved**, in byte-identity
+tables covering 24/24, 36/36 and 8/8 rounds across `sm_86` and `sm_89` on three
+jobs. Read the figures carefully: the `cofcheck.sh` 115/115 and `fillcheck.sh`
+125/125 in that file belong to ONE of the ports documented there (the
+`--norm interp` default promotion, dated 11-28), not to all nine. What the
+record supports is the general claim -- he gates, and relation output is his
+invariant too -- not a specific pass count for this range. **No gate in this
+tree has been run against his nine.** This is his report, not our measurement,
+and the distinction matters because the next section leans on it.
+
+### The merge hazard, measured: 26 visible, 261 silent
+
+`merge-plan-tools/hunkoverlap.py` takes both diffs against the common base, so
+the hunks are in one coordinate system, and counts the two kinds of collision.
+A conflict is the SAFE kind: git stops and a human looks. The dangerous kind is
+two edits near enough to be about the same code and far enough apart that git
+takes both without comment -- which is exactly how `sl` became a prime log on
+one line and a slice id on the next.
+
+```
+python3 merge-plan-tools/hunkoverlap.py fd8094f main kyle/main 25
+
+file                                   a     b  conflict  SILENT
+bench/pipeline.cuh                   103   174        12     119
+bench/cofac.cuh                       51    63         8     112
+bench/bench_main.cu                   33    13         2      15
+bench/slabtest.cpp                     4     3         3       6
+bench/cofcheck.sh                      4     1         0       4
+bench/STATUS.md                        8    18         0       3
+bench/bench.h                         18     5         0       2
+...
+26 overlapping hunk pairs -- git CONFLICTS, a human looks
+261 pairs within 25 lines but not overlapping -- git merges SILENTLY
+```
+
+**The silent kind outnumbers the visible kind 10 to 1**, and the two worst
+files are the two this tree's own work is deepest in. Section 2's rule stands
+unchanged, now with a number behind it for this pair: port, do not merge.
+
+### Three places the nine land on `--sym`
+
+`--sym` (section 6's Phase 6 investigation, landed 2026-12-04 as `4843a9a`)
+gives a follower special-q the leader's reduced basis MAPPED, so the follower
+reads the leader's bitmap, cursors, `plat` and `rowrt` verbatim and skips
+side-1 *preparation*. Three of the nine touch what that rests on.
+
+1. **`8bba396` adds `pl_transform_batch8` and `pl_qinv32`** -- a batched
+   per-prime transform. That is precisely the work a follower skips. The two
+   compose, and both still help, but **`--sym`'s measured saving was taken
+   against the slower preparation**, so the ~24% at orbit size 2 is an
+   overstatement until it is re-measured on his base. This is the honest risk
+   to our own numbers, not to correctness.
+
+2. **`cec862e` ("more work on co-residency") plus `--fill-s0-dyn`** -- a
+   dedicated side-0 fill kernel on its own grid, whose own comment says it
+   leaves 512 threads/SM, 24K registers and 100 KB SMEM free *for concurrent
+   TD*. `bench_main.cu` refuses `--fill-concurrent` under `--sym` because it
+   issues side 0 before side 1's bitmap exists and a follower has no side 1 of
+   its own. **A new concurrency path is a new instance of that same question
+   and needs an explicit decision.** Silence is the failure mode: the gate that
+   takes the overlap options away is one `if`, and a new option that is not
+   named in it is simply not covered.
+
+3. **`--fill-u2`** upgrades side 0's records to interleaved `uint2 {rec, fbi}`.
+   Side 0 only, and `--sym` shares side 1, so it should be untouched -- but a
+   bucket-record format change is the exact class that produced the section 2
+   corruption, so this wants checking rather than assuming.
+
+### The finding numbers collide again
+
+Section 1 records that both trees numbered a finding 115 and a 116. It has
+happened again: his nine add findings 169-184, and this tree already has
+Finding 169, 170 and 171. `RESULTS.md` is one of the 26 real conflicts.
+
+### What does NOT need re-deriving
+
+This tree compares every non-symmetric run against two frozen bands:
+`a1.unify.rels` at 13,438 relations, sha256 `51d61b75…`, and `a2.unify.rels` at
+139,417, sha256 `12d2ea91…`. They are the oracle for the hard requirement that
+a non-symmetric polynomial is untouched, and their value is that they predate
+the change under test, so regenerating them from a rebased build would be
+circular.
+
+If relation output really is invariant across his nine, which his own tables
+assert and we have not checked, those two survive the replay unchanged and that
+arm keeps working. **Verify rather than assume** -- but it is the expensive
+thing to lose, so it is worth checking early rather than at the end.
+
+### The plan, and the mechanic it got wrong
+
+**The command below is kept because it is wrong, and the way it is wrong is
+this document's own subject one level up: a history whose SHAPE was never
+checked.**
+
+```bash
+git rebase --onto kyle/main fd8094f main     # DO NOT -- see below
+```
+
+`main` is not a line of 53 commits standing on `fd8094f`. It is a **merge**,
+`6ecd776`, with two parents:
+
+- `bcbce1d` -- our work *already* replayed onto Kyle's base: 22 curated
+  commits, descending from `fd8094f`;
+- `fb2f5c4` -- the old pre-merge line, which does **not** descend from
+  `fd8094f`, and whose content was selectively ported into those 22.
+
+So `fd8094f..main` is 52 commits, and half of them are the superseded
+originals of work the other half already carries. The rebase swept them all
+in and the first, `74fcba0`, conflicted in five files against changes that
+were its own descendants.
+
+The shape calls for the two ranges taken separately:
+
+```bash
+git checkout -b replay-20261210 kyle/main
+git cherry-pick fd8094f..bcbce1d     # the 22 curated
+git cherry-pick 6ecd776..main        # the 5 since the merge
+```
+
+**27 commits, not 53.** `git log --oneline fd8094f..main | wc -l` answers a
+question nobody asked; `git rev-list --parents -1 main` is the one that
+matters, and it costs nothing to run first. Note that the wrong number was
+not a miscount -- it was the right count of the wrong set, which is why it
+looked plausible.
+
+Then:
+
+1. the CPU gates: `make symcheck-gate`, `sqgencheck`, `cofcheck.sh`,
+   `fillcheck.sh` -- his `cofcheck.sh` gained 81 lines in `c7f737b`, so the
+   pinned counts are his now and ours have to be reconciled against them;
+2. decide item 2 above before running anything with the new fill options on a
+   symmetric poly;
+3. the GPU arms (`sym5.sbatch`), which **cannot run until p6 is
+   re-provisioned**: `symfix` was deleted on 12-06 and `oracle/c183.fb1` has to
+   be restored from `~/row0/unify/oracle/` by hand, because it is `.gitignore`d
+   and absent from every checkout.
+
+### What this section is not
+
+This is a reading of nine commit messages, their diffstats, the line ranges
+they touch, the flags and `cfg` fields they add, and Kyle's own reported gate
+results. **No commit of his has been read line by line here, and nothing has
+been built or run** -- true as written, and superseded the same day by the
+subsection below, which is what building and running it actually found.
+The three `--sym` interactions above are identified from
+the symbols and comments the diffs introduce, not from tracing his code; each
+is a question to answer during the replay, not a defect claimed against his
+work.
+
+
+### What the replay found, 2026-12-10
+
+Done: 29 commits on `replay-20261210`, built and gated on an H200 (CUDA
+12.9.1, sm_90). `--sym` itself (`4843a9a`) is not among them yet.
+
+**Fourteen of fifteen gates pass**, `cofcheck` at **120 PASS / 0 FAIL**.
+The one failure, `tunecheck`, fails **identically on pristine `kyle/main`**
+-- 103/51 on both trees, the failure sets differing only in one measured
+duration -- so it is his new `--fill-gate-shift` card-default logic meeting
+an H200's 50 MB L2, not ours.
+
+**Four collisions, and the ratio is the lesson.** The section above measured
+26 hunk pairs git would mark against 261 it would merge in silence. That 10:1
+is what the replay then felt:
+
+| what | how it was caught | cost |
+|---|---|---|
+| `cofq_init` gained `const int mixed[2]`; our `--cof-async` spare call kept the old arity | **nvcc**, immediately | minutes |
+| his new `cf_run_rounds_mixed` ran ~14 operations on stream 0, including `cudaStreamSynchronize(0)`, and `cofq_flush` calls it | reading, before building | would have read relation counts the kernels had not written |
+| his new `ckpt_fingerprint_matches` had one caller; our `resume_prepare` refactor extracted the block around it | reading, before building | would have refused resume to every volunteer holding a legacy `norm=interp` checkpoint |
+| our `--cof-async` spare queue announced mixed width a second time | **`cofcheck.sh`**, which counts that line | gate failure that read as a correctness difference and was not |
+
+The two middle rows are the 261. `k_cof_part_unpack3` appears three times in
+`kyle/main`, zero times in our commit and zero times in the merge base --
+there is nothing for git to mark, and nothing for a conflict to teach. Both
+were found by reading his new functions and asking which of our changes had
+an opinion about them; neither would have survived to a gate, because both
+produce plausible numbers rather than errors.
+
+The arity row is worth its own note in the other direction: it is the only
+one the toolchain could catch, and it caught it in seconds. **Prefer
+resolutions the compiler can check.** Passing `cfg->cof_mixed` to the spare
+is not bookkeeping -- the spare must be initialised exactly as the primary
+is, or the two halves of the double buffer disagree about whether side 0
+runs mixed width, and which half a flush lands on decides how it factors.
+
+**Three controls were invalid before one was decisive, and each failed in a
+way that looked like a result.**
+
+1. A `kyle/main` control scored 33 PASS / 36 FAIL and looked like evidence
+   his tree was broken. `git archive` had already created `oracle/`, so
+   `cp -a` nested it as `oracle/oracle/` and every run died on
+   `cannot open ../oracle/c183.fb1`. **A dead binary scores a third of a
+   working one, because every refusal assertion passes vacuously when the
+   process exits non-zero.** Fixed: 118 PASS / 0 FAIL.
+2. A revert probe removed only the mixed-width stream commit and reproduced
+   the failure, which read as exoneration. It had left `cofq_flush` on
+   `g_cof_stream` while the mixed path went back to stream 0 -- an
+   inconsistent state that fails either way. **Reverting half of a pair
+   tests neither half.**
+3. The gate suite itself then ran against a tree still carrying that
+   probe's revert, because `git checkout .` restores from the **index**, and
+   the index still held it. The suite reported 14/15 about a tree missing
+   the commit it was meant to validate. The re-run prints the threading
+   count before it tests anything, so the artifact says what it covered.
+
+**`--cof-chunk`-style count assertions deserve a word.** `cofcheck.sh`'s
+mixed-width case prints `cmp mismatch` whichever of its four conditions
+failed, and the one that failed was `got_mix = 1`. The relation files were
+byte-identical throughout. A catch-all failure message on a compound
+assertion sends you to the wrong half of the test; the fix was one line in
+our code, found only by reading the gate rather than its output.
