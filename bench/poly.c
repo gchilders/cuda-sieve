@@ -1121,7 +1121,7 @@ void qlat_build(qlat_t *L, uint64_t q, uint64_t rho, double skew)
  * merely an ordinary q's 10th percentile, and the MEDIAN cell is 191 bits
  * against an ordinary q's ~133 -- 57 bits worse, plus 10 on the rational
  * side. Yield collapses with it, to 0-5% of an ordinary root's two-sided
- * survivors (RESULTS.md finding 171); the case above had none at all, and
+ * survivors (RESULTS.md finding 187); the case above had none at all, and
  * pipeline.cuh's whole-q invariant then failed the band.
  *
  * THE TEST is exactly that geometric condition, I*|u|^2 <= q, in the same

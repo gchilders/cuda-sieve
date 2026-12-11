@@ -1975,6 +1975,14 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
                                cof_peak_t *pk4, cof_peak_t *pk3,
                                int *mode_out = NULL)
 {
+    /* Every operation below runs on g_cof_stream, not the default stream.
+     * Under --cof-async this function is reached from cofq_flush on the flush
+     * thread, and a flush must not launch on the stream the q loop is sieving
+     * on, nor sync the device out from under it -- it would read buffers its
+     * own kernels had not written.  g_cof_stream is thread_local and 0 off the
+     * flush thread, so cf_run_side is unchanged.  M->s3 and M->s4 stay as they
+     * are: they are this function's own children, forked from the parent
+     * stream and joined back to it. */
     if (mode_out) *mode_out = CF_MIX_NONE;
     if (!n) return 0;
     mz<4> lim2_4;
@@ -2009,18 +2017,18 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
     const uint32_t nb4 = (n + 1023u) >> 10;
     const int use_part = (S->abort_after && S->abort_after < S->rounds && W->d_part);
 
-    if (CUDA_CHECKED(cudaMemsetAsync(M->d_counts, 0, 8, 0))) return -1;
-    k_cof_part_flags3<<<blocks, threads, 0, 0>>>(n, d_status, d_n, M->W3.d_flag,
+    if (CUDA_CHECKED(cudaMemsetAsync(M->d_counts, 0, 8, g_cof_stream))) return -1;
+    k_cof_part_flags3<<<blocks, threads, 0, g_cof_stream>>>(n, d_status, d_n, M->W3.d_flag,
                                                  M->d_counts + 1);
-    k_scan_pass1_v4<<<nb4, TD_SCAN_BLK, 0, 0>>>(M->W3.d_flag, n, M->W3.d_off, M->W3.d_bsum);
-    k_scan_pass2<<<1, 1024, 0, 0>>>(M->W3.d_bsum, nb4);
-    k_scan_pass3_v4<<<nb4, TD_SCAN_BLK, 0, 0>>>(M->W3.d_off, n, M->W3.d_bsum);
-    k_cof_part_pack3<<<blocks, threads, 0, 0>>>(n, d_status, d_n, M->W3.d_flag,
+    k_scan_pass1_v4<<<nb4, TD_SCAN_BLK, 0, g_cof_stream>>>(M->W3.d_flag, n, M->W3.d_off, M->W3.d_bsum);
+    k_scan_pass2<<<1, 1024, 0, g_cof_stream>>>(M->W3.d_bsum, nb4);
+    k_scan_pass3_v4<<<nb4, TD_SCAN_BLK, 0, g_cof_stream>>>(M->W3.d_off, n, M->W3.d_bsum);
+    k_cof_part_pack3<<<blocks, threads, 0, g_cof_stream>>>(n, d_status, d_n, M->W3.d_flag,
                                                 M->W3.d_off, M->d_c3, M->d_map3,
                                                 M->d_st3, M->d_nsp3, M->d_counts);
     if (CUDA_CHECKED(cudaMemcpyAsync(M->h_counts, M->d_counts, 8,
-                                     cudaMemcpyDeviceToHost, 0)) ||
-        CUDA_CHECKED(cudaStreamSynchronize(0)))
+                                     cudaMemcpyDeviceToHost, g_cof_stream)) ||
+        CUDA_CHECKED(cudaStreamSynchronize(g_cof_stream)))
         return -1;
 
     const uint32_t hn3 = M->h_counts[0];
@@ -2028,16 +2036,16 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
     unsigned long long *it3 = (d_iters && M->d_iters3) ? M->d_iters3 : NULL;
 
     if (!hn3 && !hn4) {
-        if (use_part && CUDA_CHECKED(cudaMemsetAsync(W->d_part, 0, n, 0))) return -1;
+        if (use_part && CUDA_CHECKED(cudaMemsetAsync(W->d_part, 0, n, g_cof_stream))) return -1;
         return 0;
     }
     if (hn3 && !hn4) {
         if (mode_out) *mode_out = CF_MIX_SINGLE3;
-        if (use_part && CUDA_CHECKED(cudaMemsetAsync(W->d_part, 0, n, 0))) return -1;
-        if (it3 && CUDA_CHECKED(cudaMemsetAsync(it3, 0, (size_t)hn3 * 8, 0))) return -1;
+        if (use_part && CUDA_CHECKED(cudaMemsetAsync(W->d_part, 0, n, g_cof_stream))) return -1;
+        if (it3 && CUDA_CHECKED(cudaMemsetAsync(it3, 0, (size_t)hn3 * 8, g_cof_stream))) return -1;
         cf_run_rounds_stream<3>(M->d_c3, lim2_3, lpb, hn3, M->d_st3, M->d_sp3, M->d_nsp3,
                                 S, &M->W3, it3, blocks, threads, g_cof_stream, pk3);
-        k_cof_part_unpack3<<<blocks, threads, 0, 0>>>(
+        k_cof_part_unpack3<<<blocks, threads, 0, g_cof_stream>>>(
             hn3, M->d_map3, M->d_st3, M->d_sp3, M->d_nsp3,
             use_part ? M->W3.d_part : NULL, it3,
             d_status, d_fac, d_nfac, use_part ? W->d_part : NULL, d_iters);
@@ -2066,7 +2074,7 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
             /* Balanced ~40-65% L=3 (e.g. AS276): 1 blk/SM each avoids 2x L=4 spill contention */
             b3 = b1; b4 = b1; s4_first = 0;
         }
-        if (CUDA_CHECKED(cudaEventRecord(M->ev_fork, 0)) ||
+        if (CUDA_CHECKED(cudaEventRecord(M->ev_fork, g_cof_stream)) ||
             CUDA_CHECKED(cudaStreamWaitEvent(M->s3, M->ev_fork, 0)) ||
             CUDA_CHECKED(cudaStreamWaitEvent(M->s4, M->ev_fork, 0)))
             return -1;
@@ -2084,12 +2092,12 @@ static int cf_run_rounds_mixed(const mz<4> *d_n, uint64_t lim, uint32_t lpb, uin
         }
         if (CUDA_CHECKED(cudaEventRecord(M->ev_j3, M->s3)) ||
             CUDA_CHECKED(cudaEventRecord(M->ev_j4, M->s4)) ||
-            CUDA_CHECKED(cudaStreamWaitEvent(0, M->ev_j3, 0)) ||
-            CUDA_CHECKED(cudaStreamWaitEvent(0, M->ev_j4, 0)))
+            CUDA_CHECKED(cudaStreamWaitEvent(g_cof_stream, M->ev_j3, 0)) ||
+            CUDA_CHECKED(cudaStreamWaitEvent(g_cof_stream, M->ev_j4, 0)))
             return -1;
     }
 
-    k_cof_part_unpack3<<<blocks, threads, 0, 0>>>(
+    k_cof_part_unpack3<<<blocks, threads, 0, g_cof_stream>>>(
         hn3, M->d_map3, M->d_st3, M->d_sp3, M->d_nsp3,
         use_part ? M->W3.d_part : NULL, it3,
         d_status, d_fac, d_nfac, use_part ? W->d_part : NULL, d_iters);
