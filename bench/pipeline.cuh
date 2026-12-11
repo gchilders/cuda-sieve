@@ -3981,7 +3981,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         cfg->cof_meth0, cfg->cof_meth1,
                         cfg->ecm_b1, cfg->ecm_b2, cfg->ecm_curves,
                         cfg->cof_abort_side,
-                        cfg->cof_limbs0, cfg->cof_limbs);
+                        cfg->cof_limbs0, cfg->cof_limbs,
+                        cfg->cof_mixed);
         g_cofq_quiet = 0;
 #ifdef PIPE_COF_ASYNC_NO_SPARE
         /* Gate hook: `make DEFS=-DPIPE_COF_ASYNC_NO_SPARE`. No card within
