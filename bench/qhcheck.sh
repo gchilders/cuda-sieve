@@ -137,10 +137,13 @@ pair() {
 }
 skip() { echo "   SKIP $1: $2"; nskip=$((nskip+1)); }
 
-C143="--poly ../oracle/c143.job --region 13 --maxbits 13 --sq-side 1 --lambda0 1.905 --lambda1 1.94 --qrange 2200000: --logI 13 --J 8192"
-C183="--poly ../oracle/input.job --fb1 ../oracle/c183.fb1 --logI 15 --qrange 130000000: --nq 20"
+# --no-slab-calib on every job: the cases assert how many slabs the pass
+# ahead enqueued, so the plan must not depend on the card (slabcal.cuh).
+# Every binary here is a DEFS variant of this tree and has the flag.
+C143="--poly ../oracle/c143.job --region 13 --maxbits 13 --sq-side 1 --lambda0 1.905 --lambda1 1.94 --qrange 2200000: --logI 13 --J 8192 --no-slab-calib"
+C183="--poly ../oracle/input.job --fb1 ../oracle/c183.fb1 --logI 15 --qrange 130000000: --nq 20 --no-slab-calib"
 C194="--poly ../oracle/c194.job --fb1 ../oracle/c194.roots1.m16 --logI 16 --J 32768 --qrange 80000023: --slab-j 4095"
-C135="--poly $C135_JOB --fb1 $C135_FB1 --logI 13 --J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94 --qrange 7000000: --nq 300"
+C135="--poly $C135_JOB --fb1 $C135_FB1 --logI 13 --J 4096 --region 13 --maxbits 13 --sq-side 1 --lambda0 1.89 --lambda1 1.94 --qrange 7000000: --nq 300 --no-slab-calib"
 NFS="--poly $NFS_JOB --fb1 $NFS_FB1 --sq-side 1 --logI 16 --J 32768 --qrange 297000000: --nq 10"
 have_c135=0; [ -f "$C135_JOB" ] && [ -f "$C135_FB1" ] && have_c135=1
 have_nfs=0;  [ -f "$NFS_JOB" ] && [ -f "$NFS_FB1" ] && have_nfs=1

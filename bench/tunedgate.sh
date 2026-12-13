@@ -26,6 +26,11 @@
 set -u
 BENCH=${BENCH:-./bench}
 [ -x "$BENCH" ] || { echo "tunedgate: no $BENCH -- run make first"; exit 2; }
+# --no-slab-calib: bench measures its slab plan at startup (slabcal.cuh), so
+# without it the plan -- and the "tuned-plan: N slabs per q" lines this gate
+# asserts -- would depend on which card runs the gate. Probed from --help so a
+# build without the flag (the Metal port's) still runs this unchanged.
+NOCAL=$("$BENCH" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib)
 if ps -eo args | grep -v grep | grep -E 'ggnfs-sieve-client' | grep -qE 'engine=cuda|cuda-bench'; then
   echo "tunedgate: the NFS@Home CUDA client is running"; exit 2
 fi
@@ -43,7 +48,7 @@ hasnt() { if grep -qE -- "$2" "$O/$1.out"; then bad "$1: $3 (/$2/ in $O/$1.out)"
 # run NAME REF ARGS...: one run; exit 0 and relations identical to REF's
 run() {
   nm=$1; ref=$2; shift 2
-  "$BENCH" "$@" --relations "$O/$nm.rel" --log "$O/$nm.log" > "$O/$nm.out" 2>&1; rc=$?
+  "$BENCH" $NOCAL "$@" --relations "$O/$nm.rel" --log "$O/$nm.log" > "$O/$nm.out" 2>&1; rc=$?
   if [ $rc -ne 0 ]; then bad "$nm: bench exited $rc (see $O/$nm.out)"; return; fi
   if [ "$ref" = - ]; then
     [ -s "$O/$nm.rel" ] && ok "$nm: ran, $(wc -l < "$O/$nm.rel") relations" || bad "$nm: no relations"
@@ -79,7 +84,10 @@ E() { echo "$K|$1|$side|$rest|$2|$3|tunedgate"; }   # nslab policy flags
 run c143.saved c143.base $C143 --tuned "$O/f.txt"
 has c143.saved "^tuned: applied --fill-blocks 9216 for " "applied"
 has c143.saved "^grid: 9216 x [0-9]+ for fill .*\[tuned\]" "tagged [tuned] in the banner"
-hasnt c143.saved "this run also sets" "--maxbits, at logI here, is part of the plain base, not an override"
+# Not "no override note at all": every run here carries $NOCAL, which bench
+# rightly reports as an override (tune.sh times entries under calibration).
+# The claim is about --maxbits, so the check looks for --maxbits in the list.
+hasnt c143.saved "this run also sets [^,]*--maxbits" "--maxbits, at logI here, is part of the plain base, not an override"
 if grep -q "^# tuned .*applied --fill-blocks 9216" "$O/c143.saved.log"; then ok "c143.saved: in the run log"
 else bad "c143.saved: no '# tuned' header line in the run log"; fi
 run c143.explicit c143.saved $C143 --tuned "$O/missing.txt" --fill-blocks 9216

@@ -57,6 +57,10 @@ int bench_file_id_equal(const bench_file_id_t *a, const bench_file_id_t *b);
 int bench_stat_path(const char *path, bench_stat_t *st);
 int bench_is_regular_mode(unsigned short mode);
 int bench_stdout_is_tty(void);
+/* stdout to the null device and back; see platform.c. mute returns the
+ * descriptor restore needs, or -1 having changed nothing. */
+int bench_stdout_mute(void);
+void bench_stdout_restore(int saved);
 int bench_path_exists(const char *path);
 int bench_atomic_replace(const char *src, const char *dst);
 int bench_sync_parent(const char *path);

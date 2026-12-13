@@ -166,6 +166,24 @@ static void pipe_request_stop(void)
  * prints nothing at all for. */
 static thread_local int g_pipe_need_limbs = 0;
 
+/* The band's wall clock per q -- the summary's "wall clock per q", acc_wall
+ * over nqdone -- or -1 where the band retired no q. Published for
+ * slabcal.cuh, whose probe bands print no summary.
+ *
+ * WALL, not the sieve stage, and the difference decides answers. The slab
+ * plan's cost does not stop at the sieve: trial division, resieve and
+ * classify run once per slab, so more slabs cost more there, and the sieve
+ * figure also credits a multi-slab probe with slab-under-TD overlap that a
+ * one-slab probe cannot earn. Ranked on the sieve alone, rungs near a tie
+ * lean toward more slabs. The usual objection to wall -- it carries the
+ * cofactoriser, the noisiest stage in a band -- does not apply to a probe,
+ * which runs with the cofactoriser off.
+ *
+ * thread_local for g_pipe_need_limbs's reason -- --instances runs several
+ * bands in one process -- though calibration itself runs before any split,
+ * on the thread that will do the splitting. */
+static thread_local double g_pipe_band_wall_ms = -1.0;
+
 /* Record a resume point.
  *
  * THE PRECONDITION IS THE WHOLE DESIGN: the caller must guarantee that the
@@ -3712,6 +3730,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * one's answer. Nothing does that today; the reset costs nothing and the
      * bug it prevents is a wrong width in a failure report. */
     g_pipe_need_limbs = 0;
+    g_pipe_band_wall_ms = -1.0;
 
     /* This must precede pipe_est_records(): that helper divides by every
      * modulus, so a zero modulus in an unvalidated object is already too late
@@ -7995,7 +8014,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     " %d bits this build carries, and no supported BN_LIMBS is"
                     " wide enough for every one of them. Run ./normscan over the"
                     " band. **", nqskip, BN_LIMBS * 32);
-    if (nqdone) {
+    /* Published for slabcal.cuh: the summary's own "wall clock per q". */
+    if (nqdone) g_pipe_band_wall_ms = acc_wall / nqdone;
+    /* A calibration probe prints no summary and writes no `band end` record.
+     * Its numbers describe a q that was sieved and thrown away, and in a log
+     * or on a console nothing would distinguish them from the real band's.
+     * slabcal.cuh reports the probes itself, labelled, one line per rung. */
+    if (nqdone && !cfg->calib_pass) {
         const double N = nqdone;
         const double dev = (tm.rank + tm.emit + tm.summary + tm.resieve + tm.td
                             + tm.classify + tm.compact + tm.record) / N;
@@ -8522,6 +8547,10 @@ static int pipe_impl_any(const slab_plan_t *P, const fb_t *fb1,
                                    cfg, P);
 }
 
+/* Startup slab-size calibration. After pipe_impl_any because it runs probe
+ * bands through it, before run_pipeline because that is its only caller. */
+#include "slabcal.cuh"
+
 /* ---- --instances N: N whole pipelines on one GPU ----------------------- *
  *
  * Several special-q in flight without restructuring the q loop: the bounded
@@ -8795,6 +8824,27 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                 cfg->logI, cfg->J, pmax, cfg->slab_j);
         return -1;
     }
+    /* ---- the slab target from the card ---------------------------------- *
+     *
+     * Before base_plan is taken, so a calibrated plan is what the NOVRAM
+     * retry below falls back to as well, and before the saved-tuning note,
+     * so that note sees the plan the band will really run. slabcal.cuh has
+     * the measurements; it returns 0 to keep the built-in default, and
+     * declines outright under --slab-j, --slab-vram or --no-slab-calib. */
+    const uint32_t calib_rows =
+        slabcal_rows(fb1, fbs1, fb0, fbs0, qlist, nq, POLY, cfg, pmax, &plan);
+    if (calib_rows && slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
+                                     calib_rows, &plan)) {
+        /* It planned once already, inside the probe that chose it, so this
+         * cannot fail -- but a plan is what the whole band is built on and a
+         * silent fallthrough with a half-built one is not a risk worth
+         * taking for a line of code. */
+        fprintf(stderr, "  pipeline: the calibrated slab plan (%u rows/slab)"
+                " could not be rebuilt; using the built-in default\n",
+                calib_rows);
+        if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
+                           cfg->slab_j, &plan)) return -1;
+    }
     /* ---- the slab target from free VRAM --------------------------------- *
      *
      * The default target is a constant; a bigger slab re-walks the factor
@@ -8949,7 +8999,12 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         if (!P.enabled) return;
         const uint32_t perf_jmax = slab_perf_jmax_r(cfg->logI, cfg->log_region,
                                                     cfg->J, regions);
-        if (!cfg->slab_j && perf_jmax != 0xffffffffu)
+        if (calib_rows)
+            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
+                   " (measured on this card at startup; --no-slab-calib"
+                   " keeps the built-in default)\n",
+                   P.nslab, P.nslab == 1 ? "" : "s", P.jmax);
+        else if (!cfg->slab_j && perf_jmax != 0xffffffffu)
             printf("  j-slabbing: %u slab%s, up to %u rows/slab"
                    " (auto target %u bucket regions at --region %d;"
                    " safety bounds may reduce it further)\n",

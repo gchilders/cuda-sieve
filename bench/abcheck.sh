@@ -73,6 +73,11 @@ BASE=$1; NEW=${2:-}
 cd "$(dirname "$0")" || exit 2
 case $BASE in /*) ;; *) BASE=$here/$BASE ;; esac
 case $NEW in "") NEW=$(pwd)/bench ;; /*) ;; *) NEW=$here/$NEW ;; esac
+# --no-slab-calib where the binary has it: bench measures its slab plan at
+# startup (slabcal.cuh), and BASE and NEW must run the SAME plan -- the cases
+# name one slab or several on purpose -- not two plans each picked by a
+# few-second probe. A BASE older than the flag has no calibration to turn off.
+nocal() { "$1" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib; }
 for b in "$BASE" "$NEW"; do
     [ -f "$b" ] && [ -x "$b" ] || { echo "abcheck: $b is not an executable file"; exit 2; }
 done
@@ -114,8 +119,8 @@ run_one() {
     # shellcheck disable=SC2086
     case $kind in
         sb)   "$bin" "$@" --reps 1 --survbits "$dir/sb.bin" > "$dir/out" 2>&1 ;;
-        cand) "$bin" --pipeline "$@" $extra --candidates "$dir/cand" --relations "$dir/rel" > "$dir/out" 2>&1 ;;
-        cof|stop) "$bin" --pipeline --cofactor "$@" $extra --relations "$dir/rel" > "$dir/out" 2>&1 ;;
+        cand) "$bin" --pipeline $(nocal "$bin") "$@" $extra --candidates "$dir/cand" --relations "$dir/rel" > "$dir/out" 2>&1 ;;
+        cof|stop) "$bin" --pipeline --cofactor $(nocal "$bin") "$@" $extra --relations "$dir/rel" > "$dir/out" 2>&1 ;;
     esac
     echo $? > "$dir/rc"
     if [ "$kind" = sb ]; then

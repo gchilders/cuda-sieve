@@ -212,6 +212,56 @@ int bench_stdout_is_tty(void)
 #endif
 }
 
+/* Point stdout at the null device until bench_stdout_restore, and return the
+ * descriptor that restores it, or -1 (stdout left exactly as it was) when
+ * any step fails. Flushed on the way in and out, so nothing buffered before
+ * the mute is lost and nothing written during it leaks out afterwards.
+ *
+ * For slab calibration's probe bands, which print their whole setup -- a
+ * band's worth of bucket sizing, grid and q-pipeline lines per rung -- at
+ * plans the real band will not run. Scripts read this output with grep, and
+ * a probe's "--q-pipeline: each slab's sieve..." on a one-slab job is read
+ * as the job's own. stderr is untouched: a probe that fails must still say
+ * so where a BOINC project will read it. */
+int bench_stdout_mute(void)
+{
+    int saved, nul;
+    fflush(stdout);
+#ifdef _WIN32
+    saved = _dup(_fileno(stdout));
+    if (saved < 0) return -1;
+    nul = _open("NUL", _O_WRONLY);
+    if (nul < 0) { _close(saved); return -1; }
+    if (_dup2(nul, _fileno(stdout)) < 0) {
+        _close(nul); _close(saved); return -1;
+    }
+    _close(nul);
+#else
+    saved = dup(fileno(stdout));
+    if (saved < 0) return -1;
+    nul = open("/dev/null", O_WRONLY);
+    if (nul < 0) { close(saved); return -1; }
+    if (dup2(nul, fileno(stdout)) < 0) {
+        close(nul); close(saved); return -1;
+    }
+    close(nul);
+#endif
+    return saved;
+}
+
+void bench_stdout_restore(int saved)
+{
+    if (saved < 0) return;
+    fflush(stdout);
+#ifdef _WIN32
+    _dup2(saved, _fileno(stdout));
+    _close(saved);
+#else
+    dup2(saved, fileno(stdout));
+    close(saved);
+#endif
+}
+
 int bench_path_exists(const char *path)
 {
 #ifdef _WIN32

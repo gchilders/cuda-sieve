@@ -44,6 +44,7 @@ static struct {
     double t_next;
     double t_open;              /* monotonic, for the elapsed column       */
     int    failed;              /* a write failed; warned once, log closed  */
+    int    quiet;               /* runlog_quiet: drop records (slabcal)     */
     void  *lib;                 /* libnvidia-ml handle, or NULL             */
     void  *dev;                 /* nvmlDevice_t for this process's card     */
     int  (*nvml_shutdown)(void);
@@ -52,6 +53,17 @@ static struct {
 } L;
 
 int runlog_active(void) { return L.f != NULL; }
+
+/* Drop every record and warning until turned back off.
+ *
+ * For slab calibration's throwaway probe bands and nothing else. Their
+ * conditions are real but describe a special-q that was sieved and discarded,
+ * and this file is the artifact that outlives the run -- a reader cannot tell
+ * a probe's "slab skipped" from the task's. Both halves of runlog_warn go,
+ * stderr included, because five probe bands' warnings at startup would bury
+ * the ones that mean something. A probe that FAILS is reported by the
+ * calibrator itself, by name and rung, outside this. */
+void runlog_quiet(int on) { L.quiet = on ? 1 : 0; }
 
 const char *runlog_build_desc(void) { return BENCH_GIT_DESC; }
 
@@ -197,6 +209,7 @@ static void runlog_fail(const char *what)
  * is a few hundred bytes. */
 static void runlog_vwrite(const char *prefix, const char *fmt, va_list ap)
 {
+    if (L.quiet) return;
 #ifdef RUNLOG_SPLIT_WRITE
     /* THE CONTROL, and nothing else should ever define this: the three-call
      * form this replaced. `make runlogcheck DEFS=-DRUNLOG_SPLIT_WRITE` must
@@ -289,6 +302,7 @@ void runlog_record(const char *fmt, ...)
 void runlog_warn(const char *fmt, ...)
 {
     va_list ap;
+    if (L.quiet) return;
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);

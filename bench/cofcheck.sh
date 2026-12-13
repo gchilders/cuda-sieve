@@ -29,7 +29,12 @@ fail=0
 #
 # The policy itself is pinned separately, in its own case below.
 PIN="--allowance 101.6 --allowance0 68.1"
-run() { ./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053:120000053 $PIN "$@" 2>&1; }
+# --no-slab-calib: bench measures its slab plan at startup (slabcal.cuh), so
+# without it the plan -- and the cost of every single-q case here, three to
+# eight probe bands each -- multiply. Probed from --help so a
+# build without the flag (the Metal port's) still runs this unchanged.
+NOCAL=$(./bench --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib)
+run() { ./bench --pipeline --cadofb $FB --poly $POLY --qrange 120000053:120000053 $PIN $NOCAL "$@" 2>&1; }
 
 expect_rel() {   # name expected <bench args...>
     name=$1; want=$2; shift 2

@@ -512,6 +512,17 @@ int  bench_boinc_gpu_device(void);
 int  bench_boinc_resolve_path(const char *option, const char *logical_name,
                               const char **resolved_name);
 void bench_boinc_fraction_done(double fraction_done);
+/* Drop fraction-done reports while on, WITHOUT advancing the high-water mark.
+ *
+ * It exists for the slab calibration's throwaway bands. run_pipeline_impl
+ * reports fraction done from its own arguments, and a probe band is one q of
+ * one, which reads as 1/1 the instant that q retires. Reports must be
+ * nondecreasing (bench_boinc_fraction_done enforces it), so that single
+ * number becomes the FLOOR for the rest of the work unit: the HIP port
+ * shipped exactly this and volunteers saw tasks pinned near 100% for hours.
+ * Suspending around the probes is what keeps the real band's progress its
+ * own. Nothing but slabcal.cuh calls this. */
+void bench_boinc_progress_suspend(int on);
 /* True while the client has this task suspended. The runtime pauses only the
  * thread that called bench_boinc_init (its SIGALRM handler sleeps on Unix,
  * SuspendThread on Windows); a thread doing the work elsewhere -- an
@@ -670,6 +681,39 @@ typedef struct {
      * FITS; it does not say what is fast, and slab size is a card
      * performance property -- bench/tune.sh is the mechanism for those. */
     int      slab_vram;
+    /* --no-slab-calib: skip the startup slab measurement. ON by default.
+     *
+     * The auto target in slab.h is one constant for every card, and a sweep
+     * of twelve GPUs (2026-12-12, c183 at logI 15, 288 q, each arm
+     * byte-identical at 13,438 relations / sha 51d61b75) found it right on
+     * four of them and wrong on eight, by 3% to 61%:
+     *
+     *   GTX 1080 Ti  2.75 MB L2   8 slabs best   auto costs 60.7%
+     *   TITAN Xp     3 MB         4 slabs        46.9%
+     *   Tesla T4     4 MB         4 slabs        44.6%
+     *   Quadro RTX 6000  6 MB     2 slabs        16.6%
+     *   RTX 2080 Ti  5.5 MB       4 slabs        14.9%
+     *   V100 32GB    6 MB         4 slabs        12.9%
+     *   RTX A5000    6 MB         2 slabs         4.7%
+     *   A10          6 MB         2 slabs         3.2%
+     *   RTX 3090, A100, H200, RTX 4090           0 to 0.2%
+     *
+     * Total L2 orders that table and nothing else computable does -- SM count
+     * inverts it (the 64-SM A5000 beats the 80-SM V100), and L2 per SM is
+     * refuted outright (the 3090 has the least of any card here and the
+     * smallest penalty). But the three 6 MB Ampere parts still want 2, 2 and
+     * 1 slabs with no mechanism separating them, so twelve points and two
+     * confounded parameters is not a rule worth compiling. Ask the hardware
+     * instead: slabcal.cuh walks the ladder on the run's own first special-q.
+     *
+     * Every rung of every one of those sweeps emitted identical relations, so
+     * this knob is speed only and a wrong answer never costs yield. */
+    int      slab_calib;
+    /* Internal, never a flag: this band is slabcal.cuh's throwaway probe.
+     * It suppresses the band summary and the `band end` log record -- a
+     * calibration pass's numbers describe no task and a reader cannot tell
+     * them from the real band's -- and nothing else. See run_pipeline_impl. */
+    int      calib_pass;
     int      log_region;    /* bucket region = 2^log_region positions */
     int      record_bytes;  /* 2, 4 or 8 */
     int      fill_mode;     /* see FILL_* below */

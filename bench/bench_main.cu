@@ -146,6 +146,17 @@ static void usage(void)
 "                   (V100 +37%%, A10 +56%% of wall, same relations), so it\n"
 "                   is off by default. Time it with bench/tune.sh before\n"
 "                   turning it on. --slab-j overrides both. Same relations\n"
+"  --no-slab-calib  pipeline: skip the startup slab measurement and use the\n"
+"                   built-in auto target. Calibration is ON by default: it\n"
+"                   times the run's own first special-q at each rung of the\n"
+"                   slab ladder and keeps the fastest, because one constant\n"
+"                   cannot serve every card. Measured over twelve GPUs, the\n"
+"                   built-in target is right on four and costs the other\n"
+"                   eight 3%% to 61%% of wall (GTX 1080 Ti 60.7%%,\n"
+"                   TITAN Xp 46.9%%, Tesla T4 44.6%%), with identical\n"
+"                   relations at every rung. Costs a few special-q at\n"
+"                   startup. Skipped under --slab-j or --slab-vram.\n"
+"                   Same relations\n"
 "  --instances N|auto  pipeline, bounded --qrange: split the band N ways (1-4)\n"
 "                   and sieve the shares concurrently on the one GPU, each with\n"
 "                   its own NAME.inst<k> .part and checkpoint, merged into NAME\n"
@@ -1996,6 +2007,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     cfg.slab_fill_ahead = -1;   /* this card's default, resolved at the device query */
     cfg.slab_fill_default = 0; cfg.slab_fill_blocks = 0;
     cfg.slab_fill_saved = 0; cfg.tuned_nslab = 0;
+    /* ON by default: see --no-slab-calib's help text and slabcal.cuh. The
+     * knob is output-identical, so the default is a speed decision only. */
+    cfg.slab_calib = 1; cfg.calib_pass = 0;
     cfg.td_ahead = -1;     /* resolved with --q-pipeline */
     cfg.q_prep = PIPE_QPREP_AUTO;
     cfg.qspan = 0;
@@ -2106,6 +2120,7 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                                     &cfg.slab_j)) return 1;
         }
         else if (!strcmp(argv[i], "--slab-vram")) { cfg.slab_vram = 1; }
+        else if (!strcmp(argv[i], "--no-slab-calib")) { cfg.slab_calib = 0; }
         else if (!strcmp(argv[i], "--instances") && i + 1 < argc) {
             uint32_t ni = 1;
             g_instances_set = 1;
@@ -3680,7 +3695,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
              * still freeze forever. --watchdog itself is NOT here; its
              * reporting works in any mode. */
             "--watchdog-kill",
-            "--slab-j", "--slab-vram", "--qspan", "--fill-concurrent",
+            "--slab-j", "--slab-vram", "--no-slab-calib",
+            "--qspan", "--fill-concurrent",
             "--instances",
             "--fill-rows", "--fill-row-bands", "--fill-gate", "--resieve-rows",
             "--fill-merge", "--no-fill-merge", "--fill-merge-cut",
