@@ -1,4 +1,10 @@
-/* Optional buffer arguments: metal_rt supplies bit i = "argument i is bound". */
+/* ---- constants from bench.h, lifted by name (portlib.lift_used_defines) ---- */
+#ifndef ROWRT_NONE
+#define ROWRT_NONE 0xFFFFFFFFu
+#endif
+
+/* Optional buffer arguments: see metal/portlib.py, emit_kernels.
+ * metal_rt supplies bit i = "kernel argument i is bound". */
 constant uint mtl_bound_mask [[function_constant(0)]];
 constant bool mtl_bound_2 = (mtl_bound_mask & (1u << 2)) != 0;
 constant bool mtl_bound_3 = (mtl_bound_mask & (1u << 3)) != 0;
@@ -7,10 +13,14 @@ constant bool mtl_bound_16 = (mtl_bound_mask & (1u << 16)) != 0;
 constant bool mtl_bound_17 = (mtl_bound_mask & (1u << 17)) != 0;
 constant bool mtl_bound_18 = (mtl_bound_mask & (1u << 18)) != 0;
 
-#ifndef ROWRT_NONE
-#define ROWRT_NONE 0xFFFFFFFFu
-#endif
 
+/* td_inv_odd32: host code, see the CUDA source */
+
+#ifndef TD_SMHIT_K
+#define TD_SMHIT_K 24u
+#endif
+static_assert(TD_SMHIT_K >= 1u && TD_SMHIT_K < 255u,
+              "TD_SMHIT_K must be in [1, 254] so hit_cnt == 255 remains a distinct overflow sentinel");
 
 /* Move the direct-test congruence origin forward by delta_j global rows. This
  * is deliberately a separate tiny kernel: it performs one 64-bit modulo per
@@ -18,8 +28,10 @@ constant bool mtl_bound_18 = (mtl_bound_mask & (1u << 18)) != 0;
  * original 32-bit multiply/high-multiply sequence. */
 kernel void k_tdsmall_advance(
     device tdsmall_t * sm [[buffer(0)]],
-    constant uint32_t &n [[buffer(1)]],
-    constant uint32_t &delta_j [[buffer(2)]],
+    device uint4 * sm_fast [[buffer(1)]],
+    constant uint32_t &n [[buffer(2)]],
+    constant uint32_t &nfast [[buffer(3)]],
+    constant uint32_t &delta_j [[buffer(4)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -33,8 +45,12 @@ kernel void k_tdsmall_advance(
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         tdsmall_t v = sm[t];
-        if (v.magic) v.cst = slab_phase_cst(v.cst, v.rt, v.m, delta_j);
-        sm[t] = v;
+        if (v.magic) {
+            v.cst = slab_phase_cst(v.cst, v.rt, v.m, delta_j);
+            sm[t] = v;
+            if (sm_fast && t < nfast)
+                sm_fast[t].y = (v.cst == 0u) ? 0u : (v.m - v.cst);
+        }
     }
 }
 
@@ -91,6 +107,7 @@ kernel void k_cand_stats(
     constant uint32_t &lpb1 [[buffer(6)]],
     constant uint32_t &fmax [[buffer(7)]],
     device uint32_t * out [[buffer(8)]],
+    device const uint32_t * dn [[buffer(9)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -101,6 +118,7 @@ kernel void k_cand_stats(
     CUDA_KERNEL_IDS
 
     const uint64_t stride = bench_grid_stride_x();
+    if (dn) n = min(n, *dn);
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         if (fn0[t] > fmax || fn1[t] > fmax) { atomicAdd(&out[2], 1u); continue; }
@@ -251,6 +269,113 @@ kernel void k_scan_pass3(
 }
 
 
+/* Vectorized uint4 warp-shuffle exclusive scan (row 68): 1024 uint32s per
+ * 256-thread block (4x fewer blocks, 2 barriers instead of 16, exact tail for
+ * arbitrary n). Callers must pass 16-byte aligned in/out (every cudaMalloc
+ * buffer qualifies) and nb4 = (n + 1023u) >> 10 into k_scan_pass2. */
+kernel void k_scan_pass1_v4(
+    device const uint32_t * in [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    device uint32_t * out [[buffer(2)]],
+    device uint32_t * bsum [[buffer(3)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+
+    static_assert(TD_SCAN_BLK == 256, "k_scan_pass1_v4 assumes TD_SCAN_BLK == 256");
+    threadgroup uint32_t s_warp[8];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t qidx = blockIdx.x * 256u + tid;
+    const uint32_t i0   = qidx << 2;
+
+    uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+    if (i0 + 4u <= n) {
+        const uint4 q = reinterpret_cast<const uint4 *>(in)[qidx];
+        v0 = q.x; v1 = q.y; v2 = q.z; v3 = q.w;
+    } else {
+        if (i0 + 0u < n) v0 = in[i0 + 0u];
+        if (i0 + 1u < n) v1 = in[i0 + 1u];
+        if (i0 + 2u < n) v2 = in[i0 + 2u];
+        if (i0 + 3u < n) v3 = in[i0 + 3u];
+    }
+
+    const uint32_t s0  = v0;
+    const uint32_t s1  = s0 + v1;
+    const uint32_t s2  = s1 + v2;
+    const uint32_t tot = s2 + v3;
+
+    uint32_t wscan = tot;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, wscan, off);
+        if (lane >= (uint32_t)off) wscan += u;
+    }
+    if (lane == 31u) s_warp[warp] = wscan;
+    __syncthreads();
+
+    if (warp == 0u) {
+        const uint32_t wv = (lane < 8u) ? s_warp[lane] : 0u;
+        uint32_t wi = wv;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const uint32_t u = __shfl_up_sync(0xFFFFFFFFu, wi, off);
+            if (lane >= (uint32_t)off) wi += u;
+        }
+        if (lane < 8u) s_warp[lane] = wi - wv;
+        if (lane == 7u) bsum[blockIdx.x] = wi;
+    }
+    __syncthreads();
+
+    const uint32_t base_t = s_warp[warp] + (wscan - tot);
+    if (i0 + 4u <= n) {
+        reinterpret_cast<uint4 *>(out)[qidx] =
+            make_uint4(base_t, base_t + s0, base_t + s1, base_t + s2);
+    } else {
+        if (i0 + 0u < n) out[i0 + 0u] = base_t;
+        if (i0 + 1u < n) out[i0 + 1u] = base_t + s0;
+        if (i0 + 2u < n) out[i0 + 2u] = base_t + s1;
+        if (i0 + 3u < n) out[i0 + 3u] = base_t + s2;
+    }
+}
+
+
+kernel void k_scan_pass3_v4(
+    device uint32_t * out [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    device const uint32_t * bsum [[buffer(2)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t add = bsum[blockIdx.x];
+    if (!add) return;
+    const uint32_t qidx = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t i0   = qidx << 2;
+    if (i0 + 4u <= n) {
+        uint4 q = reinterpret_cast<uint4 *>(out)[qidx];
+        q.x += add; q.y += add; q.z += add; q.w += add;
+        reinterpret_cast<uint4 *>(out)[qidx] = q;
+    } else {
+        if (i0 + 0u < n) out[i0 + 0u] += add;
+        if (i0 + 1u < n) out[i0 + 1u] += add;
+        if (i0 + 2u < n) out[i0 + 2u] += add;
+        if (i0 + 3u < n) out[i0 + 3u] += add;
+    }
+}
+
+
 /* ---- rank-ordered compaction ------------------------------------------- */
 
 /* Same output as k_intersect_compact's atomic path, but at a deterministic
@@ -362,6 +487,135 @@ kernel void k_emit_ranked_1(
 }
 
 
+/* Summary-driven rank-ordered emission (row 68): walks the 1-bit-per-2-words
+ * summary (1 MB instead of 64 MB d_two). Each 4-bit nibble covers one
+ * TD_GROUP_W=8 group in ascending word order, so every non-empty group writes
+ * the exact same rank slots as k_emit_ranked without reading zero bitmap words
+ * or redoing per-word popcount prefix scans. */
+template <bool SLABBED>
+static inline void k_emit_ranked_sum_body(
+    device const uint32_t * bits,
+    device const uint32_t * summary,
+    device const uint32_t * gbase,
+    constant uint32_t &nword,
+    constant uint32_t &logI,
+    constant int64_t &a0,
+    constant int64_t &a1,
+    constant int64_t &b0,
+    constant int64_t &b1,
+    device uint32_t * out_x,
+    device int64_t * out_a,
+    device int64_t * out_b,
+    constant uint32_t &cap,
+    constant uint32_t &j_base,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    static_assert(TD_GROUP_W == 8, "k_emit_ranked_sum assumes TD_GROUP_W == 8");
+    const uint32_t Imask  = (1u << logI) - 1u;
+    const int32_t  Ihalf  = (int32_t)(1u << (logI - 1u));
+    const uint32_t ngroup = nword >> 3;
+    const uint32_t nsw    = (nword + 63u) >> 6;
+    const uint64_t stride = bench_grid_stride_x();
+
+    for (uint64_t sww = bench_grid_thread_x(); sww < nsw; sww += stride) {
+        const uint32_t sw = (uint32_t)sww;
+        uint32_t sm = summary[sw];
+        if (!sm) continue;
+        while (sm) {
+            const uint32_t bit0 = (uint32_t)__ffs((int)sm) - 1u;
+            const uint32_t q    = bit0 >> 2;
+            uint32_t nib = (sm >> (q << 2)) & 0xFu;
+            sm &= ~(0xFu << (q << 2));
+            const uint32_t g = (sw << 3) + q;
+            if (g >= ngroup) break;
+            uint32_t slot = gbase[g];
+            const uint32_t wbase = g << 3;
+            while (nib) {
+                const uint32_t p = (uint32_t)__ffs((int)nib) - 1u;
+                nib &= nib - 1u;
+                #pragma unroll
+                for (uint32_t d = 0u; d < 2u; d++) {
+                    const uint32_t w = wbase + (p << 1) + d;
+                    if (w >= nword) break;
+                    uint32_t m = bits[w];
+                    while (m) {
+                        const uint32_t k = (uint32_t)__ffs((int)m) - 1u;
+                        m &= m - 1u;
+                        const uint32_t x = (w << 5) + k;
+                        const int32_t  i = (int32_t)(x & Imask) - Ihalf;
+                        uint32_t j = x >> logI;
+                        if constexpr (SLABBED) j += j_base;
+                        if (slot < cap) {
+                            out_x[slot] = x;
+                            out_a[slot] = (int64_t)i * a0 + (int64_t)j * b0;
+                            out_b[slot] = (int64_t)i * a1 + (int64_t)j * b1;
+                        }
+                        slot++;
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void k_emit_ranked_sum_0(
+    device const uint32_t * bits [[buffer(0)]],
+    device const uint32_t * summary [[buffer(1)]],
+    device const uint32_t * gbase [[buffer(2)]],
+    constant uint32_t &nword [[buffer(3)]],
+    constant uint32_t &logI [[buffer(4)]],
+    constant int64_t &a0 [[buffer(5)]],
+    constant int64_t &a1 [[buffer(6)]],
+    constant int64_t &b0 [[buffer(7)]],
+    constant int64_t &b1 [[buffer(8)]],
+    device uint32_t * out_x [[buffer(9)]],
+    device int64_t * out_a [[buffer(10)]],
+    device int64_t * out_b [[buffer(11)]],
+    constant uint32_t &cap [[buffer(12)]],
+    constant uint32_t &j_base [[buffer(13)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    k_emit_ranked_sum_body<false>(bits, summary, gbase, nword, logI, a0, a1, b0, b1, out_x, out_a, out_b, cap, j_base, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_emit_ranked_sum_1(
+    device const uint32_t * bits [[buffer(0)]],
+    device const uint32_t * summary [[buffer(1)]],
+    device const uint32_t * gbase [[buffer(2)]],
+    constant uint32_t &nword [[buffer(3)]],
+    constant uint32_t &logI [[buffer(4)]],
+    constant int64_t &a0 [[buffer(5)]],
+    constant int64_t &a1 [[buffer(6)]],
+    constant int64_t &b0 [[buffer(7)]],
+    constant int64_t &b1 [[buffer(8)]],
+    device uint32_t * out_x [[buffer(9)]],
+    device int64_t * out_a [[buffer(10)]],
+    device int64_t * out_b [[buffer(11)]],
+    constant uint32_t &cap [[buffer(12)]],
+    constant uint32_t &j_base [[buffer(13)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    k_emit_ranked_sum_body<true>(bits, summary, gbase, nword, logI, a0, a1, b0, b1, out_x, out_a, out_b, cap, j_base, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+
 /* ---- resieve that scatters into per-survivor lists --------------------- *
  *
  * k_resieve_rewalk with the output changed from an unordered (x,p) array to a
@@ -393,7 +647,92 @@ kernel void k_emit_ranked_1(
  * any of them multiplies memory-level parallelism per warp by UNROLL. The walk
  * itself is pure register arithmetic, so running ahead costs nothing and needs
  * no speculation.
+ *
+ * AT I16 THE BOUND IS DIFFERENT, and COARSE is for it. Measured 2026-10-16
+ * (ncu, NFS@Home lpba-34 job, 2^29-position slabs): L2 throughput 78-89% of
+ * peak with issue active 21-26%, ~0.83 L2 sectors per step and an L1 hit rate
+ * of 23% -- the 1 MB summary of a slab no longer sits close, so every probe is
+ * a 32-byte L2 sector for one bit. COARSE puts a bitmap of the summary's
+ * nonzero words (one bit per 2048 positions, 32 KB per such slab) in shared
+ * memory and loads the summary only where that bit is set. Unlike the global
+ * pre-filter above, a rejecting probe here costs no L2 traffic at all. The
+ * set of (survivor, prime) pairs is unchanged: a coarse bit is clear only
+ * when every summary bit under it is.
  */
+template <int UNROLL, bool SLABBED, bool COARSE>
+static inline ulong
+rs_walk_one(uint32_t k, const device plat_t * plat,
+            const device uint32_t * primes, const device uint8_t * ispow,
+            uint32_t xmax, int logI, uint32_t Imask,
+            const device uint32_t * summary, const device uint32_t * bits,
+            const device uint32_t * gbase, device uint32_t * plist,
+            device uint32_t * pcnt, uint32_t K, int log_gran,
+            const device uint64_t * walk_cur,
+            const threadgroup uint32_t * s_coarse, int cshift)
+{
+    const uint32_t NONE = 0xFFFFFFFFu;      /* local x < 2^31, cannot collide */
+    plat_t P = plat[k];
+    if (P.inc_warp == PL_INVALID) return 0;
+    if (ispow && ispow[k]) return 0;
+
+    /* Resieve never carries walk state forward, so the only slab difference is
+     * WHERE the walk starts -- one loop serves both. The walk itself is 64-bit
+     * in both, for the reason measured in k_fill_atomic: pl_next's saturating
+     * add is a branch per increment and pl_next64's is not. The run-ahead
+     * buffer stays uint32 because every in-slab position is below 2^31. */
+    uint64_t x;
+    if constexpr (SLABBED) x = walk_cur[k];   /* may already be past xmax */
+    else                   x = pl_first64(&P, logI);
+    ulong ovf = 0;
+    while (x < xmax) {
+        uint32_t xs[UNROLL], hit[UNROLL];
+
+        #pragma unroll
+        for (int u = 0; u < UNROLL; u++) {
+            if (x < xmax) { xs[u] = (uint32_t)x; x = pl_next64(x, &P, Imask); }
+            else xs[u] = NONE;
+        }
+        if constexpr (COARSE) {
+            /* shared memory first; only a step whose coarse bit is set loads
+             * its summary word. The loads stay independent, so they still
+             * issue together. */
+            uint32_t pass[UNROLL];
+            #pragma unroll
+            for (int u = 0; u < UNROLL; u++) {
+                const uint32_t c = (xs[u] >> (log_gran + 5)) >> cshift;
+                pass[u] = (xs[u] == NONE) ? 0u
+                                          : ((s_coarse[c >> 5] >> (c & 31u)) & 1u);
+            }
+            #pragma unroll
+            for (int u = 0; u < UNROLL; u++) {
+                uint32_t sb = xs[u] >> log_gran;
+                hit[u] = pass[u] ? ((summary[sb >> 5] >> (sb & 31u)) & 1u) : 0u;
+            }
+        } else {
+            /* every one of these is independent, so they issue together */
+            #pragma unroll
+            for (int u = 0; u < UNROLL; u++) {
+                uint32_t sb = xs[u] >> log_gran;
+                hit[u] = (xs[u] == NONE) ? 0u
+                                         : ((summary[sb >> 5] >> (sb & 31u)) & 1u);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < UNROLL; u++) {
+            if (!hit[u]) continue;
+            uint32_t xv = xs[u];
+            if (!((bits[xv >> 5] >> (xv & 31u)) & 1u)) continue;
+            uint32_t idx = td_rank(bits, gbase, xv);
+            uint32_t slot = atomicAdd(&pcnt[idx], 1u);
+            /* Lazy primes[k] load: < 1% of bucketed primes hit a two-sided
+             * survivor, so deferring avoids ~54 MB/slab of cold DRAM reads. */
+            if (slot < K) plist[(size_t)idx * K + slot] = primes[k];
+            else ovf++;
+        }
+    }
+    return ovf;
+}
+
 template <int UNROLL, bool SLABBED>
 static inline void k_resieve_scatter_body(
     device const plat_t * plat,
@@ -421,52 +760,14 @@ static inline void k_resieve_scatter_body(
     CUDA_KERNEL_IDS
 
     const uint32_t Imask = (1u << logI) - 1;
-    const uint32_t NONE = 0xFFFFFFFFu;      /* local x < 2^31, cannot collide */
     const uint64_t stride = bench_grid_stride_x();
     ulong ovf = 0;
 
     for (uint64_t kk = bench_grid_thread_x(); kk < n; kk += stride) {
-        const uint32_t k = (uint32_t)kk;
-        plat_t P = plat[k];
-        if (P.inc_warp == PL_INVALID) continue;
-        if (ispow && ispow[k]) continue;
-        uint32_t p = primes[k];
-
-        /* Resieve never carries walk state forward, so the only slab
-         * difference is WHERE the walk starts -- one loop serves both. The
-         * walk itself is 64-bit in both, for the reason measured in
-         * k_fill_atomic: pl_next's saturating add is a branch per increment
-         * and pl_next64's is not. The run-ahead buffer stays uint32 because
-         * every in-slab position is below 2^31. */
-        uint64_t x;
-        if constexpr (SLABBED) x = walk_cur[k];   /* may already be past xmax */
-        else                   x = pl_first64(&P, logI);
-        while (x < xmax) {
-            uint32_t xs[UNROLL], hit[UNROLL];
-
-            #pragma unroll
-            for (int u = 0; u < UNROLL; u++) {
-                if (x < xmax) { xs[u] = (uint32_t)x; x = pl_next64(x, &P, Imask); }
-                else xs[u] = NONE;
-            }
-            /* every one of these is independent, so they issue together */
-            #pragma unroll
-            for (int u = 0; u < UNROLL; u++) {
-                uint32_t sb = xs[u] >> log_gran;
-                hit[u] = (xs[u] == NONE) ? 0u
-                                         : ((summary[sb >> 5] >> (sb & 31u)) & 1u);
-            }
-            #pragma unroll
-            for (int u = 0; u < UNROLL; u++) {
-                if (!hit[u]) continue;
-                uint32_t xv = xs[u];
-                if (!((bits[xv >> 5] >> (xv & 31u)) & 1u)) continue;
-                uint32_t idx = td_rank(bits, gbase, xv);
-                uint32_t slot = atomicAdd(&pcnt[idx], 1u);
-                if (slot < K) plist[(size_t)idx * K + slot] = p;
-                else ovf++;
-            }
-        }
+        ovf += rs_walk_one<UNROLL, SLABBED, false>(
+            (uint32_t)kk, plat, primes, ispow, xmax, logI, Imask,
+            summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
+            nullptr, 0);
     }
     if (ovf) atomicAdd64(noverflow, ovf);
 }
@@ -561,6 +862,36 @@ kernel void k_resieve_scatter_4_0(
     k_resieve_scatter_body<4, false>(plat, primes, ispow_opt, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
+kernel void k_resieve_scatter_4_1(
+    device const plat_t * plat [[buffer(0)]],
+    device const uint32_t * primes [[buffer(1)]],
+    device const uint8_t * ispow [[buffer(2), function_constant(mtl_bound_2)]],
+    constant uint32_t &n [[buffer(3)]],
+    constant uint32_t &xmax [[buffer(4)]],
+    constant int &logI [[buffer(5)]],
+    device const uint32_t * summary [[buffer(6)]],
+    device const uint32_t * bits [[buffer(7)]],
+    device const uint32_t * gbase [[buffer(8)]],
+    device uint32_t * plist [[buffer(9)]],
+    device uint32_t * pcnt [[buffer(10)]],
+    constant uint32_t &K [[buffer(11)]],
+    device uint32_t * noverflow [[buffer(12)]],
+    constant int &log_gran [[buffer(13)]],
+    device const uint64_t * walk_cur [[buffer(14), function_constant(mtl_bound_14)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint8_t * ispow_opt = nullptr;
+    if (mtl_bound_2) ispow_opt = ispow;
+    device const uint64_t * walk_cur_opt = nullptr;
+    if (mtl_bound_14) walk_cur_opt = walk_cur;
+    k_resieve_scatter_body<4, true>(plat, primes, ispow_opt, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
 kernel void k_resieve_scatter_8_0(
     device const plat_t * plat [[buffer(0)]],
     device const uint32_t * primes [[buffer(1)]],
@@ -591,10 +922,91 @@ kernel void k_resieve_scatter_8_0(
     k_resieve_scatter_body<8, false>(plat, primes, ispow_opt, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
-kernel void k_resieve_scatter_4_1(
+
+/* Coarse-filtered persistent resieve (PIPE_RS_THREADS = 512, one wave of
+ * resident blocks to amortise the 32 KB shared-memory coarse bitmap).
+ *
+ * A static grid-stride loop on one wave piles all 512 smallest bucketed primes
+ * (p ~ I, ~8,192 steps each at I16) plus 185 subsequent passes onto block 0,
+ * leaving a 22-29% SM-idle tail (ncu: SM Active/Elapsed 71.4% de222, 78.4% nfs).
+ * Seeding each warp round-robin across blocks for [0, tot_w) spreads the heavy
+ * warps one per block across all SMs, and dynamic warp work-stealing via d_next
+ * for [tot_w, nwarps) lets heavy warps exit once their small prime finishes
+ * instead of carrying 185 extra passes (SM Active/Elapsed 71.4% -> 86.0%,
+ * achieved occupancy 83.5% -> 96.9%, resieve -20% to -26%, byte-identical).
+ *
+ * __launch_bounds__(512, 3) keeps 40 regs / 0 B stack (3 blocks/SM) on
+ * sm_80..120; caller must launch with PIPE_RS_THREADS == 512 (whole warps). */
+template <int UNROLL, bool SLABBED>
+static inline void k_resieve_scatter_coarse_body(
+    device const plat_t * plat,
+    device const uint32_t * primes,
+    device const uint8_t * ispow,
+    constant uint32_t &n,
+    constant uint32_t &xmax,
+    constant int &logI,
+    device const uint32_t * summary,
+    device const uint32_t * bits,
+    device const uint32_t * gbase,
+    device uint32_t * plist,
+    device uint32_t * pcnt,
+    constant uint32_t &K,
+    device uint32_t * noverflow,
+    constant int &log_gran,
+    device const uint64_t * walk_cur,
+    device const uint32_t * coarse,
+    constant uint32_t &ncoarse,
+    constant int &cshift,
+    device uint32_t * d_next,
+    constant uint32_t &chunk_warps,
+    threadgroup uint32_t *s_coarse,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t Imask = (1u << logI) - 1;
+    ulong ovf = 0;
+    
+    for (uint32_t w = threadIdx.x; w < ncoarse; w += blockDim.x)
+        s_coarse[w] = coarse[w];
+    __syncthreads();
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tot_w = gridDim.x * (blockDim.x >> 5);
+    const uint32_t nwarps = (uint32_t)(((uint64_t)n + 31u) >> 5);
+    if (!chunk_warps) chunk_warps = 1u;
+    uint32_t w = (threadIdx.x >> 5) * gridDim.x + blockIdx.x;
+    uint32_t w1 = (w < nwarps) ? (w + 1u) : w;
+    for (;;) {
+        if (w >= w1) {
+            uint32_t rel = 0;
+            if (lane == 0) rel = atomicAdd(d_next, chunk_warps);
+            rel = __shfl_sync(0xffffffffu, rel, 0);
+            if (rel >= nwarps || tot_w >= nwarps - rel) break;
+            w = tot_w + rel;
+            w1 = (chunk_warps < nwarps - w) ? (w + chunk_warps) : nwarps;
+        }
+        const uint32_t k = (w << 5) + lane;
+        w++;
+        if (k < n) {
+            ovf += rs_walk_one<UNROLL, SLABBED, true>(
+                k, plat, primes, ispow, xmax, logI, Imask,
+                summary, bits, gbase, plist, pcnt, K, log_gran, walk_cur,
+                s_coarse, cshift);
+        }
+    }
+    if (ovf) atomicAdd64(noverflow, ovf);
+}
+
+kernel void k_resieve_scatter_coarse_4_0(
     device const plat_t * plat [[buffer(0)]],
     device const uint32_t * primes [[buffer(1)]],
-    device const uint8_t * ispow [[buffer(2), function_constant(mtl_bound_2)]],
+    device const uint8_t * ispow [[buffer(2)]],
     constant uint32_t &n [[buffer(3)]],
     constant uint32_t &xmax [[buffer(4)]],
     constant int &logI [[buffer(5)]],
@@ -606,7 +1018,13 @@ kernel void k_resieve_scatter_4_1(
     constant uint32_t &K [[buffer(11)]],
     device uint32_t * noverflow [[buffer(12)]],
     constant int &log_gran [[buffer(13)]],
-    device const uint64_t * walk_cur [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint64_t * walk_cur [[buffer(14)]],
+    device const uint32_t * coarse [[buffer(15)]],
+    constant uint32_t &ncoarse [[buffer(16)]],
+    constant int &cshift [[buffer(17)]],
+    device uint32_t * d_next [[buffer(18)]],
+    constant uint32_t &chunk_warps [[buffer(19)]],
+    threadgroup uint32_t *s_coarse [[threadgroup(0)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -614,11 +1032,39 @@ kernel void k_resieve_scatter_4_1(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    device const uint8_t * ispow_opt = nullptr;
-    if (mtl_bound_2) ispow_opt = ispow;
-    device const uint64_t * walk_cur_opt = nullptr;
-    if (mtl_bound_14) walk_cur_opt = walk_cur;
-    k_resieve_scatter_body<4, true>(plat, primes, ispow_opt, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_resieve_scatter_coarse_body<4, false>(plat, primes, ispow, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur, coarse, ncoarse, cshift, d_next, chunk_warps, s_coarse, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_resieve_scatter_coarse_4_1(
+    device const plat_t * plat [[buffer(0)]],
+    device const uint32_t * primes [[buffer(1)]],
+    device const uint8_t * ispow [[buffer(2)]],
+    constant uint32_t &n [[buffer(3)]],
+    constant uint32_t &xmax [[buffer(4)]],
+    constant int &logI [[buffer(5)]],
+    device const uint32_t * summary [[buffer(6)]],
+    device const uint32_t * bits [[buffer(7)]],
+    device const uint32_t * gbase [[buffer(8)]],
+    device uint32_t * plist [[buffer(9)]],
+    device uint32_t * pcnt [[buffer(10)]],
+    constant uint32_t &K [[buffer(11)]],
+    device uint32_t * noverflow [[buffer(12)]],
+    constant int &log_gran [[buffer(13)]],
+    device const uint64_t * walk_cur [[buffer(14)]],
+    device const uint32_t * coarse [[buffer(15)]],
+    constant uint32_t &ncoarse [[buffer(16)]],
+    constant int &cshift [[buffer(17)]],
+    device uint32_t * d_next [[buffer(18)]],
+    constant uint32_t &chunk_warps [[buffer(19)]],
+    threadgroup uint32_t *s_coarse [[threadgroup(0)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    k_resieve_scatter_coarse_body<4, true>(plat, primes, ispow, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur, coarse, ncoarse, cshift, d_next, chunk_warps, s_coarse, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -767,10 +1213,174 @@ kernel void k_resieve_rows_4_1(
 }
 
 
+/* ---- --resieve-scan: side 0's resieve from its own records ------------- *
+ *
+ * Under the fill gate side 0 writes a bucket record only within 2^shift
+ * positions of a side-1 survivor, and every two-sided survivor is one. Gate
+ * and --sieve-skip drop no record on a two-sided survivor, and fill and
+ * resieve walk the same entries from the same cursors. So side 0's records
+ * on two-sided survivors are exactly the pairs its walk would find: equal
+ * survivor by survivor on five jobs (finding 118). Yet they are 1-6% of side
+ * 0's records, which are themselves a few percent of side 1's. A record
+ * carries log p, not the prime (finding 130), so side 0's fill also stores
+ * each record's factor-base index at the same (region, slot) of `index`
+ * (fill_store_index).
+ *
+ * k_record_scan runs right after the intersection. Under --q-pipeline the
+ * next slab's fill reuses the bucket array before this slab's TD, so the scan
+ * copies each record on a two-sided survivor out as (position, prime) into a
+ * list it owns. k_pair_scatter then does in TD what k_resieve_scatter does
+ * with a pair: rank the position, append the prime. Only the order of primes
+ * within a survivor's list changes. Nothing downstream sees it: k_td divides
+ * them in any order, and both writers sort each factor list.
+ *
+ * One block per region, whole warps per pass so the ballot has every lane.
+ * The index shares the bucket's layout (finding 132); a test's
+ * --resieve-scan-cap limits it to icap slots a region. Slots past that have no
+ * index. The fill counted them, and the host walks that slab instead, so the
+ * scan stops there. *npair is the true total even past pcap, so the host can
+ * grow the list. */
+kernel void k_record_scan(
+    device const uint32_t * bucket [[buffer(0)]],
+    device const uint32_t * cursor [[buffer(1)]],
+    constant bklay_t &lay [[buffer(2)]],
+    device const uint32_t * index [[buffer(3)]],
+    constant uint32_t &icap [[buffer(4)]],
+    constant int &log_region [[buffer(5)]],
+    device const uint32_t * two [[buffer(6)]],
+    device const uint32_t * primes [[buffer(7)]],
+    device uint32_t * px [[buffer(8)]],
+    device uint32_t * pp [[buffer(9)]],
+    constant uint32_t &pcap [[buffer(10)]],
+    device uint32_t * npair [[buffer(11)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t b = blockIdx.x;
+    const uint32_t offmask = (1u << log_region) - 1u;
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t cap;
+    const uint32_t at = bklay_base(lay, b, &cap);
+    device const uint32_t *rec = bucket + at;
+    device const uint32_t *idx = index + at;
+    const uint32_t m = min(cursor[b], min(cap, icap));
+
+    for (uint32_t base = threadIdx.x & ~31u; base < m; base += blockDim.x) {
+        const uint32_t k = base + lane;
+        uint32_t x = 0;
+        bool hit = false;
+        if (k < m) {
+            x = (b << log_region) | (rec[k] & offmask);
+            hit = (two[x >> 5] >> (x & 31u)) & 1u;
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (!mask) continue;
+        uint32_t slot = 0;
+        if (lane == 0) slot = atomicAdd(npair, (uint32_t)__popc(mask));
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0) + __popc(mask & ((1u << lane) - 1u));
+        if (hit && slot < pcap) { px[slot] = x; pp[slot] = primes[idx[k]]; }
+    }
+}
+
+
+/* Interleaved uint2 {rec, fbi} counterpart of k_record_scan for slabbed gated
+ * side-0 fills when free VRAM grants the 2x side-0 record array. */
+kernel void k_record_scan_u2(
+    device const uint2 * bkt_u2 [[buffer(0)]],
+    device const uint32_t * cursor [[buffer(1)]],
+    constant bklay_t &lay [[buffer(2)]],
+    constant int &log_region [[buffer(3)]],
+    device const uint32_t * two [[buffer(4)]],
+    device const uint32_t * primes [[buffer(5)]],
+    device uint32_t * px [[buffer(6)]],
+    device uint32_t * pp [[buffer(7)]],
+    constant uint32_t &pcap [[buffer(8)]],
+    device uint32_t * npair [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t b = blockIdx.x;
+    const uint32_t offmask = (1u << log_region) - 1u;
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t cap;
+    const uint32_t at = bklay_base(lay, b, &cap);
+    device const uint2 *rec = bkt_u2 + at;
+    const uint32_t m = min(cursor[b], cap);
+
+    for (uint32_t base = threadIdx.x & ~31u; base < m; base += blockDim.x) {
+        const uint32_t k = base + lane;
+        uint32_t x = 0, fbi = 0;
+        bool hit = false;
+        if (k < m) {
+            const uint2 p = rec[k];
+            x = (b << log_region) | (p.x & offmask);
+            fbi = p.y;
+            hit = (two[x >> 5] >> (x & 31u)) & 1u;
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (!mask) continue;
+        uint32_t slot = 0;
+        if (lane == 0) slot = atomicAdd(npair, (uint32_t)__popc(mask));
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0) + __popc(mask & ((1u << lane) - 1u));
+        if (hit && slot < pcap) { px[slot] = x; pp[slot] = primes[fbi]; }
+    }
+}
+
+
+/* k_resieve_scatter's append, for the pairs k_record_scan copied out. */
+kernel void k_pair_scatter(
+    device const uint32_t * px [[buffer(0)]],
+    device const uint32_t * pp [[buffer(1)]],
+    constant uint32_t &n [[buffer(2)]],
+    device const uint32_t * bits [[buffer(3)]],
+    device const uint32_t * gbase [[buffer(4)]],
+    device uint32_t * plist [[buffer(5)]],
+    device uint32_t * pcnt [[buffer(6)]],
+    constant uint32_t &K [[buffer(7)]],
+    device uint32_t * noverflow [[buffer(8)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+
+    const uint64_t stride = bench_grid_stride_x();
+    ulong ovf = 0;
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        const uint32_t idx = td_rank(bits, gbase, px[t]);
+        const uint32_t slot = atomicAdd(&pcnt[idx], 1u);
+        if (slot < K) plist[(size_t)idx * K + slot] = pp[t];
+        else ovf++;
+    }
+    if (ovf) atomicAdd64(noverflow, ovf);
+}
+
+
 /* ---- the trial-division kernel ----------------------------------------- */
 
 #define TDF_NORM_OVERFLOW  1u
 #define TDF_LIST_TRUNCATED 2u
+/* The flags pipe_td_perq refuses a slab on (fails the band, or skips the
+ * slab). k_scatter_sel zeroes its device count on these, so a flag added to
+ * the host's refusals belongs here too; pipe_td_perq checks the device's
+ * count against its own decision on every slab and fails on a mismatch. */
+#define TDF_REFUSE (TDF_NORM_OVERFLOW | TDF_LIST_TRUNCATED)
 
 /* One thread per survivor. The norm is built in registers, divided down in
  * place, and only the residual cofactor is written out -- a 224-bit norm never
@@ -974,7 +1584,7 @@ static inline void k_td_body(
 
         if (active) {
             cof[t] = N;
-            cofbits[t] = (uint8_t)bn_bits(&N);
+            cofbits[t] = td_cofbits_sat(&N);
             if (RECORD) faccnt[t] = nf;
             if (myflags) atomicOr(flags, myflags);
         }
@@ -1270,6 +1880,662 @@ kernel void k_td_1_1_1_1(
 }
 
 
+/* ---- Row 60: decoupled high-occupancy small-prime TD scan + div -------- *
+ *
+ * Finding 169 showed k_td spent ~92% of its time in the small-prime scan at
+ * 31% occupancy (94 regs, because bn_t N and hitp/hitr stayed live across the
+ * loop) while branching on (g > 1) and (magic != 0) and running td_mod_magic
+ * on all ~6,635 entries. Partitioning odd g==1 entries into 16-byte uint4
+ * {rt, neg_cst, inv_m, 0xFFFFFFFFu/m} enables Granlund-Montgomery exact
+ * divisibility ((rt*j + hi + neg_cst) * inv_m <= lim) in 4 instructions at
+ * 100% occupancy (34-40 regs, 0 spills), followed by k_td_norm_and_div.
+ *
+ * Bounds proof: slab_td_jmax enforces rt*j_local + hi <= 2^31 - 1, and
+ * neg_cst < m <= 2^30 (bkthresh cap), so u = rt*j_local + hi + neg_cst <
+ * 3*2^30 < 2^32 (no unsigned wrap). Because m is odd, u*inv_m mod 2^32 <=
+ * floor((2^32-1)/m) iff m | u. Rare >TD_SMHIT_K overflows set hit_cnt = 255
+ * and fall back to an inline exact scan in k_td_norm_and_div. */
+
+template <bool SLABBED>
+static inline void k_td_scan_1x_body(
+    device const uint32_t * X,
+    constant uint32_t &n,
+    constant int &logI,
+    device const uint4 * sm_fast,
+    constant uint32_t &nfast,
+    device const tdsmall_t * sm_slow,
+    constant uint32_t &nslow,
+    device uint16_t * hit_idx,
+    device uint8_t * hit_cnt,
+    constant uint32_t &j_base,
+    threadgroup uint4 *tile,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool active = (t < n);
+    const uint32_t x = active ? X[t] : 0u;
+    const uint32_t jlocal = x >> logI;
+    const uint32_t hi = I - (x & Imask);
+    uint32_t nh = 0;
+
+    for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+        const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
+        __syncthreads();
+        for (uint32_t k = threadIdx.x; k < cnt; k += 256u)
+            tile[k] = sm_fast[base + k];
+        __syncthreads();
+        if (!active) continue;
+        uint32_t e = 0;
+        for (; e + 4u <= cnt; e += 4u) {
+            #pragma unroll
+            for (uint32_t u = 0; u < 4u; u++) {
+                const uint4 f = tile[e + u];
+                if ((f.x * jlocal + (hi + f.y)) * f.z <= f.w) {
+                    if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(base + e + u);
+                    nh++;
+                }
+            }
+        }
+        for (; e < cnt; e++) {
+            const uint4 f = tile[e];
+            if ((f.x * jlocal + (hi + f.y)) * f.z <= f.w) {
+                if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(base + e);
+                nh++;
+            }
+        }
+    }
+    if (active) {
+        const uint32_t jg = SLABBED ? (jlocal + j_base) : jlocal;
+        for (uint32_t e = 0; e < nslow; e++) {
+            const tdsmall_t s = sm_slow[e];
+            uint32_t jp = jlocal;
+            if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+            if (s.magic) {
+                if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+            }
+            if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(nfast + e);
+            nh++;
+        }
+        hit_cnt[t] = (nh > TD_SMHIT_K) ? 255u : (uint8_t)nh;
+    }
+}
+
+kernel void k_td_scan_1x_0(
+    device const uint32_t * X [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    constant int &logI [[buffer(2)]],
+    device const uint4 * sm_fast [[buffer(3)]],
+    constant uint32_t &nfast [[buffer(4)]],
+    device const tdsmall_t * sm_slow [[buffer(5)]],
+    constant uint32_t &nslow [[buffer(6)]],
+    device uint16_t * hit_idx [[buffer(7)]],
+    device uint8_t * hit_cnt [[buffer(8)]],
+    constant uint32_t &j_base [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint4 tile[TD_TILE];
+    k_td_scan_1x_body<false>(X, n, logI, sm_fast, nfast, sm_slow, nslow, hit_idx, hit_cnt, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_td_scan_1x_1(
+    device const uint32_t * X [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    constant int &logI [[buffer(2)]],
+    device const uint4 * sm_fast [[buffer(3)]],
+    constant uint32_t &nfast [[buffer(4)]],
+    device const tdsmall_t * sm_slow [[buffer(5)]],
+    constant uint32_t &nslow [[buffer(6)]],
+    device uint16_t * hit_idx [[buffer(7)]],
+    device uint8_t * hit_cnt [[buffer(8)]],
+    constant uint32_t &j_base [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint4 tile[TD_TILE];
+    k_td_scan_1x_body<true>(X, n, logI, sm_fast, nfast, sm_slow, nslow, hit_idx, hit_cnt, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+
+template <bool SLABBED>
+static inline void k_td_scan_2x_body(
+    device const uint32_t * X,
+    constant uint32_t &n,
+    constant int &logI,
+    device const uint4 * sm_fast,
+    constant uint32_t &nfast,
+    device const tdsmall_t * sm_slow,
+    constant uint32_t &nslow,
+    device uint16_t * hit_idx,
+    device uint8_t * hit_cnt,
+    constant uint32_t &j_base,
+    threadgroup uint4 *tile,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
+    const uint32_t t0 = (blockIdx.x * blockDim.x + threadIdx.x) << 1;
+    const uint32_t t1 = t0 + 1u;
+    const bool a0 = (t0 < n), a1 = (t1 < n);
+    const uint32_t x0 = a0 ? X[t0] : 0u;
+    const uint32_t x1 = a1 ? X[t1] : 0u;
+    const uint32_t j0 = x0 >> logI, j1 = x1 >> logI;
+    const uint32_t h0 = I - (x0 & Imask);
+    const uint32_t h1 = I - (x1 & Imask);
+    const bool same_j = (__all_sync(0xFFFFFFFFu, !a1 || (j0 == j1)) != 0);
+    uint32_t nh0 = 0, nh1 = 0;
+
+    for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+        const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
+        __syncthreads();
+        for (uint32_t k = threadIdx.x; k < cnt; k += 256u)
+            tile[k] = sm_fast[base + k];
+        __syncthreads();
+        if (!a0) continue;
+        if (same_j) {
+            uint32_t e = 0;
+            for (; e + 4u <= cnt; e += 4u) {
+                #pragma unroll
+                for (uint32_t u = 0; u < 4u; u++) {
+                    const uint4 f = tile[e + u];
+                    const uint32_t b = f.x * j0 + f.y;
+                    if ((b + h0) * f.z <= f.w) {
+                        if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e + u);
+                        nh0++;
+                    }
+                    if (a1 && (b + h1) * f.z <= f.w) {
+                        if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e + u);
+                        nh1++;
+                    }
+                }
+            }
+            for (; e < cnt; e++) {
+                const uint4 f = tile[e];
+                const uint32_t b = f.x * j0 + f.y;
+                if ((b + h0) * f.z <= f.w) {
+                    if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e);
+                    nh0++;
+                }
+                if (a1 && (b + h1) * f.z <= f.w) {
+                    if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e);
+                    nh1++;
+                }
+            }
+        } else {
+            uint32_t e = 0;
+            for (; e + 4u <= cnt; e += 4u) {
+                #pragma unroll
+                for (uint32_t u = 0; u < 4u; u++) {
+                    const uint4 f = tile[e + u];
+                    if ((f.x * j0 + (h0 + f.y)) * f.z <= f.w) {
+                        if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e + u);
+                        nh0++;
+                    }
+                    if (a1 && (f.x * j1 + (h1 + f.y)) * f.z <= f.w) {
+                        if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e + u);
+                        nh1++;
+                    }
+                }
+            }
+            for (; e < cnt; e++) {
+                const uint4 f = tile[e];
+                if ((f.x * j0 + (h0 + f.y)) * f.z <= f.w) {
+                    if (nh0 < TD_SMHIT_K) hit_idx[(size_t)t0 * TD_SMHIT_K + nh0] = (uint16_t)(base + e);
+                    nh0++;
+                }
+                if (a1 && (f.x * j1 + (h1 + f.y)) * f.z <= f.w) {
+                    if (nh1 < TD_SMHIT_K) hit_idx[(size_t)t1 * TD_SMHIT_K + nh1] = (uint16_t)(base + e);
+                    nh1++;
+                }
+            }
+        }
+    }
+    auto do_slow = [&](uint32_t t, uint32_t jl, uint32_t hi, uint32_t nh) {
+        const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+        for (uint32_t e = 0; e < nslow; e++) {
+            const tdsmall_t s = sm_slow[e];
+            uint32_t jp = jl;
+            if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+            if (s.magic) {
+                if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+            }
+            if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(nfast + e);
+            nh++;
+        }
+        hit_cnt[t] = (nh > TD_SMHIT_K) ? 255u : (uint8_t)nh;
+    };
+    if (a0) do_slow(t0, j0, h0, nh0);
+    if (a1) do_slow(t1, j1, h1, nh1);
+}
+
+kernel void k_td_scan_2x_0(
+    device const uint32_t * X [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    constant int &logI [[buffer(2)]],
+    device const uint4 * sm_fast [[buffer(3)]],
+    constant uint32_t &nfast [[buffer(4)]],
+    device const tdsmall_t * sm_slow [[buffer(5)]],
+    constant uint32_t &nslow [[buffer(6)]],
+    device uint16_t * hit_idx [[buffer(7)]],
+    device uint8_t * hit_cnt [[buffer(8)]],
+    constant uint32_t &j_base [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint4 tile[TD_TILE];
+    k_td_scan_2x_body<false>(X, n, logI, sm_fast, nfast, sm_slow, nslow, hit_idx, hit_cnt, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_td_scan_2x_1(
+    device const uint32_t * X [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    constant int &logI [[buffer(2)]],
+    device const uint4 * sm_fast [[buffer(3)]],
+    constant uint32_t &nfast [[buffer(4)]],
+    device const tdsmall_t * sm_slow [[buffer(5)]],
+    constant uint32_t &nslow [[buffer(6)]],
+    device uint16_t * hit_idx [[buffer(7)]],
+    device uint8_t * hit_cnt [[buffer(8)]],
+    constant uint32_t &j_base [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint4 tile[TD_TILE];
+    k_td_scan_2x_body<true>(X, n, logI, sm_fast, nfast, sm_slow, nslow, hit_idx, hit_cnt, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+
+template <int G, bool SLABBED>
+static inline void k_td_scan_subwarp_2x_body(
+    device const uint32_t * X,
+    constant uint32_t &n,
+    constant int &logI,
+    device const uint4 * sm_fast,
+    constant uint32_t &nfast,
+    device const tdsmall_t * sm_slow,
+    constant uint32_t &nslow,
+    device uint16_t * hit_idx,
+    device uint8_t * hit_cnt,
+    constant uint32_t &j_base,
+    threadgroup uint4 *tile,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t p = gid / (uint32_t)G;
+    const uint32_t t0 = p << 1;
+    const uint32_t t1 = t0 + 1u;
+    const uint32_t sub = gid & (uint32_t)(G - 1);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gmask = ((1u << G) - 1u) << (lane & ~(uint32_t)(G - 1));
+    const bool a0 = (t0 < n), a1 = (t1 < n);
+    const uint32_t x0 = a0 ? X[t0] : 0u;
+    const uint32_t x1 = a1 ? X[t1] : 0u;
+    const uint32_t j0 = x0 >> logI, j1 = x1 >> logI;
+    const uint32_t h0 = I - (x0 & Imask);
+    const uint32_t h1 = I - (x1 & Imask);
+    const bool same_j = (__all_sync(0xFFFFFFFFu, !a1 || (j0 == j1)) != 0);
+
+    uint64_t b00 = 0, b01 = 0, b10 = 0, b11 = 0;
+    uint32_t n0 = 0, n1 = 0;
+
+    for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+        const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
+        __syncthreads();
+        for (uint32_t k = threadIdx.x; k < cnt; k += 256u)
+            tile[k] = sm_fast[base + k];
+        __syncthreads();
+        if (!a0) continue;
+        if (same_j) {
+            uint32_t e = sub;
+            for (; e + 4u * (uint32_t)G <= cnt; e += 4u * (uint32_t)G) {
+                #pragma unroll
+                for (uint32_t u = 0; u < 4u; u++) {
+                    const uint32_t idx = e + u * (uint32_t)G;
+                    const uint4 f = tile[idx];
+                    const uint32_t b = f.x * j0 + f.y;
+                    if ((b + h0) * f.z <= f.w) {
+                        const uint64_t v = (uint64_t)(base + idx);
+                        if (n0 < 4u) b00 |= v << (n0 * 16u);
+                        else if (n0 < 8u) b01 |= v << ((n0 - 4u) * 16u);
+                        n0++;
+                    }
+                    if (a1 && (b + h1) * f.z <= f.w) {
+                        const uint64_t v = (uint64_t)(base + idx);
+                        if (n1 < 4u) b10 |= v << (n1 * 16u);
+                        else if (n1 < 8u) b11 |= v << ((n1 - 4u) * 16u);
+                        n1++;
+                    }
+                }
+            }
+            for (; e < cnt; e += (uint32_t)G) {
+                const uint4 f = tile[e];
+                const uint32_t b = f.x * j0 + f.y;
+                if ((b + h0) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n0 < 4u) b00 |= v << (n0 * 16u);
+                    else if (n0 < 8u) b01 |= v << ((n0 - 4u) * 16u);
+                    n0++;
+                }
+                if (a1 && (b + h1) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n1 < 4u) b10 |= v << (n1 * 16u);
+                    else if (n1 < 8u) b11 |= v << ((n1 - 4u) * 16u);
+                    n1++;
+                }
+            }
+        } else {
+            for (uint32_t e = sub; e < cnt; e += (uint32_t)G) {
+                const uint4 f = tile[e];
+                if ((f.x * j0 + (h0 + f.y)) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n0 < 4u) b00 |= v << (n0 * 16u);
+                    else if (n0 < 8u) b01 |= v << ((n0 - 4u) * 16u);
+                    n0++;
+                }
+                if (a1 && (f.x * j1 + (h1 + f.y)) * f.z <= f.w) {
+                    const uint64_t v = (uint64_t)(base + e);
+                    if (n1 < 4u) b10 |= v << (n1 * 16u);
+                    else if (n1 < 8u) b11 |= v << ((n1 - 4u) * 16u);
+                    n1++;
+                }
+            }
+        }
+    }
+
+    if (!a0) return;
+
+    if (sub == 0u) {
+        auto do_slow = [&](uint32_t jl, uint32_t hi, uint32_t &mn,
+                           uint64_t &lo, uint64_t &hi64) {
+            const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+            for (uint32_t e = 0; e < nslow; e++) {
+                const tdsmall_t s = sm_slow[e];
+                uint32_t jp = jl;
+                if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+                if (s.magic) {
+                    if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+                }
+                const uint64_t v = (uint64_t)(nfast + e);
+                if (mn < 4u) lo |= v << (mn * 16u);
+                else if (mn < 8u) hi64 |= v << ((mn - 4u) * 16u);
+                mn++;
+            }
+        };
+        do_slow(j0, h0, n0, b00, b01);
+        if (a1) do_slow(j1, h1, n1, b10, b11);
+    }
+
+    auto flush = [&](uint32_t t, uint32_t mn, uint64_t lo, uint64_t hi64) {
+        uint32_t sc = mn;
+        #pragma unroll
+        for (int off = 1; off < G; off <<= 1) {
+            const uint32_t v = __shfl_up_sync(gmask, sc, off, G);
+            if (sub >= (uint32_t)off) sc += v;
+        }
+        const uint32_t tot = __shfl_sync(gmask, sc, G - 1, G);
+        const uint32_t ovf = __ballot_sync(gmask, mn > 8u);
+        if (tot <= TD_SMHIT_K && ovf == 0u) {
+            device uint16_t *out = hit_idx + (size_t)t * TD_SMHIT_K + (sc - mn);
+            const uint32_t c0 = min(mn, 4u);
+            for (uint32_t k = 0; k < c0; k++) { out[k] = (uint16_t)lo; lo >>= 16; }
+            for (uint32_t k = 4u; k < mn; k++) { out[k] = (uint16_t)hi64; hi64 >>= 16; }
+            if (sub == 0u) hit_cnt[t] = (uint8_t)tot;
+        } else if (sub == 0u) {
+            hit_cnt[t] = 255u;
+        }
+    };
+    flush(t0, n0, b00, b01);
+    if (a1) flush(t1, n1, b10, b11);
+}
+
+kernel void k_td_scan_subwarp_2x_8_0(
+    device const uint32_t * X [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    constant int &logI [[buffer(2)]],
+    device const uint4 * sm_fast [[buffer(3)]],
+    constant uint32_t &nfast [[buffer(4)]],
+    device const tdsmall_t * sm_slow [[buffer(5)]],
+    constant uint32_t &nslow [[buffer(6)]],
+    device uint16_t * hit_idx [[buffer(7)]],
+    device uint8_t * hit_cnt [[buffer(8)]],
+    constant uint32_t &j_base [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint4 tile[TD_TILE];
+    k_td_scan_subwarp_2x_body<8, false>(X, n, logI, sm_fast, nfast, sm_slow, nslow, hit_idx, hit_cnt, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_td_scan_subwarp_2x_8_1(
+    device const uint32_t * X [[buffer(0)]],
+    constant uint32_t &n [[buffer(1)]],
+    constant int &logI [[buffer(2)]],
+    device const uint4 * sm_fast [[buffer(3)]],
+    constant uint32_t &nfast [[buffer(4)]],
+    device const tdsmall_t * sm_slow [[buffer(5)]],
+    constant uint32_t &nslow [[buffer(6)]],
+    device uint16_t * hit_idx [[buffer(7)]],
+    device uint8_t * hit_cnt [[buffer(8)]],
+    constant uint32_t &j_base [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint4 tile[TD_TILE];
+    k_td_scan_subwarp_2x_body<8, true>(X, n, logI, sm_fast, nfast, sm_slow, nslow, hit_idx, hit_cnt, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+
+template <bool SLABBED>
+static inline void k_td_norm_and_div_body(
+    device const int64_t * A,
+    device const int64_t * B,
+    device const uint32_t * X,
+    constant uint32_t &n,
+    constant int &logI,
+    device const tdpoly_t * P,
+    constant uint32_t &sq,
+    device const uint32_t * plist,
+    device const uint32_t * pcnt,
+    constant uint32_t &K,
+    device const tdsmall_t * sm,
+    device const uint4 * sm_fast,
+    constant uint32_t &nfast,
+    constant uint32_t &nsm,
+    device const uint16_t * hit_idx,
+    device const uint8_t * hit_cnt,
+    device bn_t * cof,
+    device uint8_t * cofbits,
+    device uint32_t * flags,
+    constant uint32_t &j_base,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    const int64_t a = A[t], b = B[t];
+    const uint64_t ua = (uint64_t)(a < 0 ? -a : a);
+    const uint64_t ub = (uint64_t)(b < 0 ? -b : b);
+    const int sa = (a < 0) ? -1 : 1, sb = (b < 0) ? -1 : 1;
+    const int deg = P->deg;
+    uint32_t myflags = 0, nf = 0;
+
+    bns_t acc; bns_zero(&acc);
+    for (int k = 0; k <= deg; k++) {
+        bn_t term = P->c[k];
+        int sg = P->sign[k];
+        if (bn_is_zero(&term)) continue;
+        for (int e = 0; e < k; e++) {
+            if (bn_mul_u64(&term, ua)) myflags |= TDF_NORM_OVERFLOW;
+            sg *= sa;
+        }
+        for (int e = 0; e < deg - k; e++) {
+            if (bn_mul_u64(&term, ub)) myflags |= TDF_NORM_OVERFLOW;
+            sg *= sb;
+        }
+        if (bns_addmag(&acc, &term, sg)) myflags |= TDF_NORM_OVERFLOW;
+    }
+    bn_t N = acc.m;
+    if (sq) td_divide_out<0>(&N, sq, bn_recip_u32(sq), NULL, &nf, 0);
+    uint32_t c = pcnt[t];
+    if (c > K) { c = K; myflags |= TDF_LIST_TRUNCATED; }
+    for (uint32_t k = 0; k < c; k++) {
+        const uint32_t p = plist[(size_t)t * K + k];
+        td_divide_out<0>(&N, p, bn_recip_u32(p), NULL, &nf, 0);
+    }
+    const uint8_t hc = hit_cnt[t];
+    if (hc != 255u) {
+        device const uint16_t *in = hit_idx + (size_t)t * TD_SMHIT_K;
+        for (uint32_t k = 0; k < hc; k++) {
+            const tdsmall_t d = sm[in[k]];
+            td_divide_out<0>(&N, d.m * d.g, d.recip, NULL, &nf, 0);
+        }
+    } else {
+        const uint32_t I = 1u << logI;
+        const uint32_t Imask = I - 1u;
+        const uint32_t x = X[t];
+        const uint32_t jl = x >> logI;
+        const uint32_t hi = I - (x & Imask);
+        for (uint32_t e = 0; e < nfast; e++) {
+            const uint4 f = sm_fast[e];
+            if ((f.x * jl + (hi + f.y)) * f.z <= f.w) {
+                const tdsmall_t d = sm[e];
+                td_divide_out<0>(&N, d.m, d.recip, NULL, &nf, 0);
+            }
+        }
+        const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+        for (uint32_t e = nfast; e < nsm; e++) {
+            const tdsmall_t s = sm[e];
+            uint32_t jp = jl;
+            if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+            if (s.magic) {
+                if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+            }
+            td_divide_out<0>(&N, s.m * s.g, s.recip, NULL, &nf, 0);
+        }
+    }
+    cof[t] = N;
+    cofbits[t] = td_cofbits_sat(&N);
+    if (myflags) atomicOr(flags, myflags);
+}
+
+kernel void k_td_norm_and_div_0(
+    device const int64_t * A [[buffer(0)]],
+    device const int64_t * B [[buffer(1)]],
+    device const uint32_t * X [[buffer(2)]],
+    constant uint32_t &n [[buffer(3)]],
+    constant int &logI [[buffer(4)]],
+    device const tdpoly_t * P [[buffer(5)]],
+    constant uint32_t &sq [[buffer(6)]],
+    device const uint32_t * plist [[buffer(7)]],
+    device const uint32_t * pcnt [[buffer(8)]],
+    constant uint32_t &K [[buffer(9)]],
+    device const tdsmall_t * sm [[buffer(10)]],
+    device const uint4 * sm_fast [[buffer(11)]],
+    constant uint32_t &nfast [[buffer(12)]],
+    constant uint32_t &nsm [[buffer(13)]],
+    device const uint16_t * hit_idx [[buffer(14)]],
+    device const uint8_t * hit_cnt [[buffer(15)]],
+    device bn_t * cof [[buffer(16)]],
+    device uint8_t * cofbits [[buffer(17)]],
+    device uint32_t * flags [[buffer(18)]],
+    constant uint32_t &j_base [[buffer(19)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    k_td_norm_and_div_body<false>(A, B, X, n, logI, P, sq, plist, pcnt, K, sm, sm_fast, nfast, nsm, hit_idx, hit_cnt, cof, cofbits, flags, j_base, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_td_norm_and_div_1(
+    device const int64_t * A [[buffer(0)]],
+    device const int64_t * B [[buffer(1)]],
+    device const uint32_t * X [[buffer(2)]],
+    constant uint32_t &n [[buffer(3)]],
+    constant int &logI [[buffer(4)]],
+    device const tdpoly_t * P [[buffer(5)]],
+    constant uint32_t &sq [[buffer(6)]],
+    device const uint32_t * plist [[buffer(7)]],
+    device const uint32_t * pcnt [[buffer(8)]],
+    constant uint32_t &K [[buffer(9)]],
+    device const tdsmall_t * sm [[buffer(10)]],
+    device const uint4 * sm_fast [[buffer(11)]],
+    constant uint32_t &nfast [[buffer(12)]],
+    constant uint32_t &nsm [[buffer(13)]],
+    device const uint16_t * hit_idx [[buffer(14)]],
+    device const uint8_t * hit_cnt [[buffer(15)]],
+    device bn_t * cof [[buffer(16)]],
+    device uint8_t * cofbits [[buffer(17)]],
+    device uint32_t * flags [[buffer(18)]],
+    constant uint32_t &j_base [[buffer(19)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    k_td_norm_and_div_body<true>(A, B, X, n, logI, P, sq, plist, pcnt, K, sm, sm_fast, nfast, nsm, hit_idx, hit_cnt, cof, cofbits, flags, j_base, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+
 /* ---- the recording pass, one WARP per candidate ------------------------ *
  *
  * `k_td` is the right shape for the two dense passes, which run over every
@@ -1303,8 +2569,8 @@ kernel void k_td_1_1_1_1(
  *     until p no longer divides, so an entry consumes the whole power of its
  *     prime whichever entry reaches it first, and distinct primes commute:
  *     the recorded multiset is order-invariant. Both emitters sort before
- *     writing anyway (`cf_emit_sorted`, cofac.cuh:1613; `std::sort`,
- *     pipeline.cuh:1002), so relation TEXT cannot see the order either.
+ *     writing anyway (`cf_fmt_sorted`, cofac.cuh; `std::sort`,
+ *     pipeline.cuh), so relation TEXT cannot see the order either.
  *     Order is load-bearing in exactly one place -- when `nf` exceeds `fmax`
  *     the tail is dropped, so which factors survive depends on it -- and that
  *     path is a hard error the host reports as "raise TD_FMAX". A
@@ -1349,6 +2615,8 @@ static inline void k_td_record_warp_body(
     constant uint32_t &K,
     device const tdsmall_t * sm,
     constant uint32_t &nsm,
+    device const uint4 * sm_fast,
+    constant uint32_t &nfast,
     device bn_t * cof,
     device uint8_t * cofbits,
     device uint32_t * flags,
@@ -1356,7 +2624,8 @@ static inline void k_td_record_warp_body(
     device uint32_t * faccnt,
     constant uint32_t &fmax,
     constant uint32_t &j_base,
-    threadgroup tdsmall_t *tile,
+    device const uint32_t * dn,
+    threadgroup uint4 *tile_f,
     uint _tid,
     uint _ntid,
     uint _bid,
@@ -1366,10 +2635,15 @@ static inline void k_td_record_warp_body(
 {
     CUDA_KERNEL_IDS
 
-    const uint32_t Imask = (1u << logI) - 1;
-    const int32_t  Ihalf = (int32_t)(1u << (logI - 1));
+    const uint32_t I = 1u << logI;
+    const uint32_t Imask = I - 1u;
     const uint32_t lane  = threadIdx.x & 31u;
     const uint32_t wpb   = blockDim.x >> 5;            /* warps per block */
+    /* A grid sized for a bound (dn) has blocks with no candidate in any
+     * iteration: they leave before the tile loop, whole blocks at once, so
+     * its __syncthreads never see a partial block. */
+    if (dn) n = min(n, *dn);
+    if ((uint64_t)blockIdx.x * wpb >= n) return;
     const uint64_t nwarp = (uint64_t)gridDim.x * wpb;
     const uint64_t w0    = (uint64_t)blockIdx.x * wpb + (threadIdx.x >> 5);
     const uint64_t iters = ((uint64_t)n + nwarp - 1) / nwarp;
@@ -1434,48 +2708,59 @@ static inline void k_td_record_warp_body(
         /* ---- small primes, direct test, 32 entries at a time ---- */
         {
             const uint32_t x = active ? X[s] : 0u;
-            const int32_t  i = (int32_t)(x & Imask) - Ihalf;
             const uint32_t jlocal = x >> logI;
-            uint32_t jglobal = jlocal;
-            if constexpr (SLABBED) jglobal += j_base;
-            const uint32_t hi = (uint32_t)(Ihalf - i);      /* in (0, 2^logI] */
+            const uint32_t jglobal = SLABBED ? (jlocal + j_base) : jlocal;
+            const uint32_t hi = I - (x & Imask);
 
-            for (uint32_t base = 0; base < nsm; base += TD_TILE) {
-                const uint32_t cnt = min((uint32_t)TD_TILE, nsm - base);
+            for (uint32_t base = 0; base < nfast; base += TD_TILE) {
+                const uint32_t cnt = min((uint32_t)TD_TILE, nfast - base);
                 __syncthreads();
                 for (uint32_t k = threadIdx.x; k < cnt; k += blockDim.x)
-                    tile[k] = sm[base + k];
+                    tile_f[k] = sm_fast[base + k];
                 __syncthreads();
                 if (!active) continue;
                 for (uint32_t c = 0; c < cnt; c += 32) {
                     const uint32_t e = c + lane;
                     bool hit = false;
                     if (e < cnt) {
-                        const tdsmall_t te = tile[e];
-                        const uint32_t m = te.m, g = te.g;
-                        uint32_t jp = jlocal;
-                        hit = true;
-                        if (g > 1) {
-                            if (jglobal % g) hit = false;
-                            else jp = jglobal / g;
-                        }
-                        if (hit && tile[e].magic) {
-                            const uint32_t w = te.rt * jp + hi;
-                            if (td_mod_magic(w, m, tile[e].magic, tile[e].sh)
-                                != tile[e].cst) hit = false;
+                        const uint4 f = tile_f[e];
+                        hit = ((f.x * jlocal + (hi + f.y)) * f.z <= f.w);
+                    }
+                    uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                    if (lane == 0) {
+                        while (mask) {
+                            const uint32_t z = base + c + (uint32_t)__ffs(mask) - 1u;
+                            mask &= mask - 1u;
+                            td_divide_out<1>(&N, sm[z].m, sm[z].recip,
+                                             myfac, &nf, fmax);
                         }
                     }
-                    /* Ascending lane order == ascending entry order == the
-                     * order k_td divides in. Convenient for diffing factor
-                     * arrays, but NOT required: see the header -- the multiset
-                     * is order-invariant and both emitters sort. */
+                }
+            }
+            if (active) {
+                for (uint32_t c = nfast; c < nsm; c += 32) {
+                    const uint32_t e = c + lane;
+                    bool hit = false;
+                    if (e < nsm) {
+                        const tdsmall_t se = sm[e];
+                        uint32_t jp = jlocal;
+                        hit = true;
+                        if (se.g > 1u) {
+                            if (jglobal % se.g) hit = false;
+                            else jp = jglobal / se.g;
+                        }
+                        if (hit && se.magic) {
+                            if (td_mod_magic(se.rt * jp + hi, se.m, se.magic, se.sh)
+                                != se.cst) hit = false;
+                        }
+                    }
                     uint32_t mask = __ballot_sync(0xffffffffu, hit);
                     if (lane == 0) {
                         while (mask) {
                             const uint32_t z = c + (uint32_t)__ffs(mask) - 1u;
                             mask &= mask - 1u;
-                            td_divide_out<1>(&N, tile[z].m * tile[z].g,
-                                             tile[z].recip, myfac, &nf, fmax);
+                            td_divide_out<1>(&N, sm[z].m * sm[z].g,
+                                             sm[z].recip, myfac, &nf, fmax);
                         }
                     }
                 }
@@ -1484,7 +2769,7 @@ static inline void k_td_record_warp_body(
 
         if (leader) {
             cof[t] = N;
-            cofbits[t] = (uint8_t)bn_bits(&N);
+            cofbits[t] = td_cofbits_sat(&N);
             faccnt[t] = nf;
             if (myflags) atomicOr(flags, myflags);
         }
@@ -1505,13 +2790,16 @@ kernel void k_td_record_warp_0(
     constant uint32_t &K [[buffer(10)]],
     device const tdsmall_t * sm [[buffer(11)]],
     constant uint32_t &nsm [[buffer(12)]],
-    device bn_t * cof [[buffer(13)]],
-    device uint8_t * cofbits [[buffer(14)]],
-    device uint32_t * flags [[buffer(15)]],
-    device uint32_t * fac [[buffer(16)]],
-    device uint32_t * faccnt [[buffer(17)]],
-    constant uint32_t &fmax [[buffer(18)]],
-    constant uint32_t &j_base [[buffer(19)]],
+    device const uint4 * sm_fast [[buffer(13)]],
+    constant uint32_t &nfast [[buffer(14)]],
+    device bn_t * cof [[buffer(15)]],
+    device uint8_t * cofbits [[buffer(16)]],
+    device uint32_t * flags [[buffer(17)]],
+    device uint32_t * fac [[buffer(18)]],
+    device uint32_t * faccnt [[buffer(19)]],
+    constant uint32_t &fmax [[buffer(20)]],
+    constant uint32_t &j_base [[buffer(21)]],
+    device const uint32_t * dn [[buffer(22)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -1519,8 +2807,8 @@ kernel void k_td_record_warp_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    threadgroup tdsmall_t tile[TD_TILE];
-    k_td_record_warp_body<false>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, fac, faccnt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    threadgroup uint4 tile_f[TD_TILE];
+    k_td_record_warp_body<false>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_record_warp_1(
@@ -1537,13 +2825,16 @@ kernel void k_td_record_warp_1(
     constant uint32_t &K [[buffer(10)]],
     device const tdsmall_t * sm [[buffer(11)]],
     constant uint32_t &nsm [[buffer(12)]],
-    device bn_t * cof [[buffer(13)]],
-    device uint8_t * cofbits [[buffer(14)]],
-    device uint32_t * flags [[buffer(15)]],
-    device uint32_t * fac [[buffer(16)]],
-    device uint32_t * faccnt [[buffer(17)]],
-    constant uint32_t &fmax [[buffer(18)]],
-    constant uint32_t &j_base [[buffer(19)]],
+    device const uint4 * sm_fast [[buffer(13)]],
+    constant uint32_t &nfast [[buffer(14)]],
+    device bn_t * cof [[buffer(15)]],
+    device uint8_t * cofbits [[buffer(16)]],
+    device uint32_t * flags [[buffer(17)]],
+    device uint32_t * fac [[buffer(18)]],
+    device uint32_t * faccnt [[buffer(19)]],
+    constant uint32_t &fmax [[buffer(20)]],
+    constant uint32_t &j_base [[buffer(21)]],
+    device const uint32_t * dn [[buffer(22)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -1551,8 +2842,8 @@ kernel void k_td_record_warp_1(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    threadgroup tdsmall_t tile[TD_TILE];
-    k_td_record_warp_body<true>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, fac, faccnt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    threadgroup uint4 tile_f[TD_TILE];
+    k_td_record_warp_body<true>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -1631,6 +2922,12 @@ kernel void k_accept_flags(
 }
 
 
+/* spec, if not NULL: the count the record pass queued ahead of the host's
+ * read of the counter block takes (--q-pipeline, finding 135) -- the accepted
+ * count, or 0 wherever the host will not record this slab from this scatter:
+ * a flag it skips the slab or fails the band on, or more candidates than sel
+ * holds (it grows sel and scatters and records again). tdflags are final
+ * here: every kernel that raises them ran before this one. */
 kernel void k_scatter_sel(
     device const uint32_t * flag [[buffer(0)]],
     device const uint32_t * off [[buffer(1)]],
@@ -1638,6 +2935,8 @@ kernel void k_scatter_sel(
     device uint32_t * sel [[buffer(3)]],
     constant uint32_t &cap [[buffer(4)]],
     device uint32_t * nacc [[buffer(5)]],
+    device const uint32_t * tdflags [[buffer(6)]],
+    device uint32_t * spec [[buffer(7)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -1651,11 +2950,19 @@ kernel void k_scatter_sel(
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         if (flag[t] && off[t] < cap) sel[off[t]] = t;
-        if (t == n - 1) *nacc = off[t] + flag[t];
+        if (t == n - 1) {
+            const uint32_t na = off[t] + flag[t];
+            *nacc = na;
+            if (spec)
+                *spec = ((*tdflags & TDF_REFUSE) || na > cap) ? 0u : na;
+        }
     }
 }
 
 
+/* dn, here and in the record pass's other kernels: a device count (k_scatter_sel's
+ * spec) that replaces n when it is smaller; n is then only the bound the grid
+ * was sized for. */
 kernel void k_gather_ab(
     device const int64_t * A [[buffer(0)]],
     device const int64_t * B [[buffer(1)]],
@@ -1663,6 +2970,7 @@ kernel void k_gather_ab(
     constant uint32_t &n [[buffer(3)]],
     device int64_t * oa [[buffer(4)]],
     device int64_t * ob [[buffer(5)]],
+    device const uint32_t * dn [[buffer(6)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -1673,129 +2981,11 @@ kernel void k_gather_ab(
     CUDA_KERNEL_IDS
 
     const uint64_t stride = bench_grid_stride_x();
+    if (dn) n = min(n, *dn);
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
         oa[t] = A[sel[t]]; ob[t] = B[sel[t]];
     }
 }
 
-
-
-#ifndef FINE_SHIFT
-#define FINE_SHIFT     14u
-#endif
-#ifndef FINE_BITS
-#define FINE_BITS      18u
-#endif
-#ifndef FINE_PER_GROUP
-#define FINE_PER_GROUP 1024u
-#endif    /* fine ids per coarse log-p group */
-
-/* pipe_build_fine: host-side, see pipeline.cuh */
-
-
-/* Recover each bucketed prime hitting a two-sided survivor from the side's
- * bucket records rather than by re-walking its lattice (k_resieve_scatter),
- * after glas. One block per region. A record at a survivor names its fine
- * slice; every entry in that slice is tested at the survivor's (a, b) --
- * p | a - r*b for an affine root, p | r'*a - b for a projective one (the
- * convention pl_transform_gen uses) -- skipping the lattice-degenerate entries
- * the walk also skips. Two hitting entries in one slice are each appended once
- * per record, i.e. twice: harmless, k_td divides a listed prime out
- * completely, and the factor list it records is the same. */
-static inline uint32_t rb_mod(int64_t a, uint32_t p)
-{
-    int64_t m = a % (int64_t)p;
-    return (uint32_t)(m < 0 ? m + p : m);
-}
-
-/* One block per region. The region's slice of the two-sided survivor bitmap
- * (2 KB at --region 14) is staged in shared memory once, so the test every
- * record faces is a shared-memory read rather than a global load that waits
- * on the record just loaded.
- *
- * A HIT IS HANDLED BY THE WHOLE WARP. Most of this kernel's time was never
- * the record scan: it was the hits, each one walking its fine slice -- ~120
- * factor-base entries on 2,1147+ -- in ONE lane, three dependent random loads
- * per entry, while the rest of the warp waited. The warp now finds its hits
- * with a ballot and takes them one at a time, lane l testing entries
- * start+l, start+l+32, ...: the slice is contiguous, so the loads coalesce,
- * and 120 serial steps become 4. Several primes of one slice can land in the
- * same survivor's list in any order; the emitters sort, so the relations do
- * not change. */
-kernel void k_resieve_bucket(
-    device const uint32_t * bucket [[buffer(0)]],
-    device const uint32_t * cnt [[buffer(1)]],
-    constant uint32_t &cap [[buffer(2)]],
-    constant int &log_region [[buffer(3)]],
-    device const uint32_t * bits [[buffer(4)]],
-    device const uint32_t * gbase [[buffer(5)]],
-    device const int64_t * A [[buffer(6)]],
-    device const int64_t * B [[buffer(7)]],
-    device const uint32_t * fine_start [[buffer(8)]],
-    device const uint32_t * primes [[buffer(9)]],
-    device const uint32_t * roots [[buffer(10)]],
-    device const plat_t * plat [[buffer(11)]],
-    device uint32_t * plist [[buffer(12)]],
-    device uint32_t * pcnt [[buffer(13)]],
-    constant uint32_t &K [[buffer(14)]],
-    device uint32_t * noverflow [[buffer(15)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    CUDA_KERNEL_IDS
-    threadgroup uint _sync_or_flag[1];
-
-    threadgroup uint32_t sbits[(1u << FINE_SHIFT) >> 5];  /* log_region <= 14 */
-    const uint32_t b = blockIdx.x, nth = blockDim.x;     /* a multiple of 32 */
-    const uint32_t lane = threadIdx.x & 31u, nwarp = nth >> 5;
-    const uint32_t ncell = 1u << log_region, offmask = ncell - 1;
-    const uint32_t w0 = (b << log_region) >> 5, nw = ncell >> 5;
-    int any = 0;
-    for (uint32_t w = threadIdx.x; w < nw; w += nth) {
-        const uint32_t v = bits[w0 + w];
-        sbits[w] = v;
-        any |= v != 0u;
-    }
-    if (!__syncthreads_or(any)) return;
-    uint32_t n = cnt[b];
-    if (n > cap) n = cap;
-    device const uint32_t *rec = bucket + (size_t)b * cap;
-    ulong ovf = 0;
-    /* Warp-uniform trip count: every lane takes part in every ballot. */
-    for (uint32_t base = (threadIdx.x >> 5) * 32u; base < n; base += nwarp * 32u) {
-        const uint32_t i = base + lane;
-        const uint32_t r = i < n ? rec[i] : 0u;
-        const uint32_t off = r & offmask;
-        const bool hit = i < n && ((sbits[off >> 5] >> (off & 31u)) & 1u);
-        uint32_t m = __ballot_sync(0xffffffffu, hit);
-        while (m) {
-            const int src = __ffs((int)m) - 1;
-            m &= m - 1u;
-            const uint32_t rr = __shfl_sync(0xffffffffu, r, src);
-            const uint32_t x = (b << log_region) | (rr & offmask);
-            const uint32_t f = rr >> FINE_SHIFT;
-            const uint32_t idx = td_rank(bits, gbase, x);
-            const int64_t a = A[idx], bb = B[idx];
-            for (uint32_t k = fine_start[f] + lane, ke = fine_start[f + 1];
-                 k < ke; k += 32u) {
-                if (plat[k].inc_warp == PL_INVALID) continue;
-                const uint32_t p = primes[k], re = roots[k];
-                const uint64_t am = rb_mod(a, p), bm = rb_mod(bb, p);
-                const uint64_t t = re < p
-                    ? (am + p - ((uint64_t)re * bm) % p) % p
-                    : (((uint64_t)(re - p) * am) % p + p - bm) % p;
-                if (t) continue;
-                const uint32_t slot = atomicAdd(&pcnt[idx], 1u);
-                if (slot < K) plist[(size_t)idx * K + slot] = p;
-                else ovf++;
-            }
-        }
-    }
-    if (ovf) atomicAdd64(noverflow, ovf);
-}
 

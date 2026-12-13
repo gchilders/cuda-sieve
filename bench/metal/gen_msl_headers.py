@@ -43,6 +43,18 @@ def convert(src_path, out_path, guard, fn_macros, first_marker, extra_head='',
     src = open(src_path).read()
     end = src.index(end_marker) if end_marker else src.rindex('#endif')
     body = src[src.index(first_marker):end]
+    # A function-qualifier macro's OWN definition must go before its uses are
+    # replaced. The unified tree moved td.cuh's
+    #     #ifdef __CUDACC__ / #define TD_MOD_HD static __host__ __device__ ... /
+    #     #else / #define TD_MOD_HD static inline / #endif
+    # inside this span, and replacing `TD_MOD_HD ` everywhere rewrote those two
+    # lines into `#define static inline ...` -- a macro NAMED `static`, which
+    # silently changed the meaning of every `static inline` function after it
+    # and surfaced as 23 'no matching function' errors nowhere near this file.
+    for m in fn_macros:
+        body = re.sub(r'^[ \t]*#[ \t]*define[ \t]+' + m + r'\b[^\n]*\n', '', body, flags=re.M)
+    body = re.sub(r'^[ \t]*#[ \t]*if(?:def)?[ \t]+(?:defined\()?__CUDACC__\)?[ \t]*\n'
+                  r'[ \t]*#[ \t]*else[ \t]*\n[ \t]*#[ \t]*endif[^\n]*\n', '', body, flags=re.M)
     for m in fn_macros:
         body = body.replace(m + ' ', 'static inline ')
     # some of those macros already expand to `static inline` in the non-CUDA
@@ -188,6 +200,9 @@ def convert(src_path, out_path, guard, fn_macros, first_marker, extra_head='',
                     + '\n'.join(picked) + '\n\n' + body)
             print('  lifted %d #define(s) from inside the guard' % len(picked))
 
+    assert not re.search(r'#\s*define\s+(static|inline|const|void|int)\b', hdr + body), (
+        '%s would #define a C keyword -- a qualifier macro was rewritten inside its'
+        ' own definition' % out_path)
     open(out_path, 'w').write(hdr + body + '\n#endif  /* %s */\n' % guard)
     print('  wrote %s (%d heads qualified)' % (out_path, n))
 
@@ -202,7 +217,10 @@ convert('bench/prp.cuh', 'bench/metal/prp_msl.h', 'CUDA_SIEVE_PRP_MSL_H',
         extra_head='\n#include "bigint_msl.h"\n#include "sf_sites.h"\n')
 print('slab.h:')
 convert('bench/slab.h', 'bench/metal/slab_msl.h', 'CUDA_SIEVE_SLAB_MSL_H',
-        ['SLAB_HD'], 'typedef struct')
+        ['SLAB_HD'], 'typedef struct',
+        # host-side layout construction; the device only READS a bklay_t,
+        # and its function-scope static table has no MSL spelling
+        drop_fns=('bklay_make',))
 print('td.cuh (shared section):')
 # Everything td.cuh defines ABOVE its __CUDACC__ guard: the types, the TD_*
 # bounds, td_mod_magic and SS_KSHIFT. Both td.metal and bench_kernels.metal
@@ -219,5 +237,10 @@ convert('bench/td.cuh', 'bench/metal/td_msl.h', 'CUDA_SIEVE_TD_MSL_H',
                             ('TD_GROUP_W', 'TD_GROUP_X', 'TD_SCAN_BLK',
                              'TD_TILE', 'TD_MAXHIT', 'TD_FMAX')))
 print('plattice.cuh:')
+# The span starts at the PL_CLZ32 block, not at the first typedef: the unified
+# tree's Montgomery transform uses PL_CLZ32/PL_MULHI32, which plattice.cuh
+# defines per platform ABOVE its types. Starting here lets convert()'s
+# __CUDA_ARCH__ resolution LIFT the device branches (__clz, __umulhi) instead
+# of this file retyping them.
 convert('bench/plattice.cuh', 'bench/metal/plattice_msl.h', 'CUDA_SIEVE_PLATTICE_MSL_H',
-        ['PL_FN'], 'typedef struct')
+        ['PL_FN'], '#if defined(__CUDA_ARCH__)\n#define PL_CLZ32')

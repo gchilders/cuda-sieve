@@ -115,17 +115,23 @@ static inline void td_magic_build(uint32_t m, thread uint32_t *magic, thread uin
  * half uses the single __umulhi instruction. Keeping the quotient/remainder
  * expression here prevents the regression test from validating a copied
  * formula instead of the code the kernel actually executes. */
-#ifdef __CUDACC__
-#define static inline static __forceinline__
-#else
-#define static inline static inline
-#endif
 static inline uint32_t td_mod_magic(uint32_t w, uint32_t m,
                                 uint32_t magic, uint32_t sh)
 {
     uint32_t q;
     q = mulhi(w, magic) >> sh;
     return w - q * m;
+}
+
+/* Saturate bn_bits() into the uint8_t cofbits[] channel. BN_LIMBS=12 carries
+ * up to 384-bit norms; casting directly wraps 256..256+lpb into 0..lpb, which
+ * cof_classify accepts as COF_SPLIT/COF_ACCEPT and k_cof_enqueue can mark
+ * CF_OK with the cofactor omitted. Since mfb <= 127 < 255, saturating at 255
+ * ensures every >=256-bit cofactor hits COF_REJECT_MFB. */
+static inline uint8_t td_cofbits_sat(const thread bn_t *x)
+{
+    const int b = bn_bits(x);
+    return (uint8_t)(b > 255 ? 255 : b);
 }
 #undef TD_MOD_HD
 
@@ -180,7 +186,8 @@ static inline uint32_t td_mod_magic(uint32_t w, uint32_t m,
  * finding 111). The bloat argument above did land, in a different form: the
  * tail is a k_apply template parameter (SSTAIL), so each pipeline
  * specialisation ships twice -- 11 k_apply instances instead of 9 in every
- * arch of a fat build -- and the source writes the magic path twice
+ * arch of a fat build (15 since --norm-gate's NGATE doubled the four
+ * pipeline ones, finding 141) -- and the source writes the magic path twice
  * (ss_first's one- and two-step forms). That was the price of keeping one
  * thread-tier loop per instance: two loops in one kernel lost reconvergence
  * and cost apply +24% at I16. */

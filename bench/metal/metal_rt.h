@@ -36,7 +36,9 @@
 
 #ifdef __cplusplus
 #include <type_traits>
+#include <initializer_list>
 #include <cstddef>
+#include <cstring>
 #endif
 
 /* THE PORT'S INTERACTIVITY BOUND, IN ONE PLACE.
@@ -103,10 +105,20 @@ typedef struct {
     int    maxThreadsPerBlock;
     int    warpSize;              /* threadExecutionWidth: 32               */
     int    unifiedMemory;
-    /* Metal publishes no cache size. Reported as 0 so the startup line that
-     * prints it stays honest rather than inventing a number; CUDA's value is
-     * used for reporting only, never for a sizing decision. */
+    /* Metal publishes no cache size, so this is 0 rather than an invented
+     * number. It is NO LONGER reporting-only: main's tuned_card_defaults gives
+     * --fill-gate-shift 2 to a card with a large L2 at small logI, and 0 keeps
+     * a Mac on the default (-1) -- the safe answer, since that threshold was
+     * measured on NVIDIA caches. */
     size_t l2CacheSize;
+    /* Compute capability 0.0, deliberately. main keys card-specific defaults
+     * on NVIDIA generations (tuned_card_defaults: 8.6, 8.9, 12.0 turn on
+     * sparse apply, norm interpolation, fill-ahead ...). 0.0 matches none, so
+     * a Mac takes the GENERIC path -- every one of those defaults was measured
+     * on an NVIDIA card, and inheriting one by accident of a number is how a
+     * port silently runs code nobody tuned for it. */
+    int    major, minor;
+    int    maxBlocksPerMultiProcessor;   /* 0: Metal does not publish one */
 } mtlDeviceProp;
 
 #ifdef __cplusplus
@@ -208,6 +220,10 @@ mtlError_t  mtl_launch_end(void);
 #ifdef __cplusplus
 }   /* extern "C" */
 
+/* Metal binds buffers at indices 0..30; a launch with more arguments than
+ * that sends arguments MTL_TAIL_INDEX.. as one struct (see mtl_launch). */
+enum { MTL_MAX_BUFFER_ARGS = 31, MTL_TAIL_INDEX = 30, MTL_TAIL_MAX_BYTES = 256 };
+
 /* One kernel argument. Pointers become buffer bindings; everything else is
  * copied inline. The MSL side must declare parameter i as [[buffer(i)]], in
  * the same order as the CUDA kernel's parameter list -- that one convention
@@ -287,16 +303,72 @@ inline mtlError_t mtl_launch(const char *kernel, mtlStream_t s, unsigned grid,
     static_assert(sizeof...(A) <= 32,
                   "kernel has more arguments than the nil-mask has bits; widen "
                   "nilmask to uint64_t and the constant in the .metal sources");
-    uint32_t nilmask = 0; int b = 0;
-    (..., (nilmask |= (mtl_arg_is_null(args) ? 1u : 0u) << b, ++b));
-    mtlError_t e = mtl_launch_begin(kernel, s, grid, block, smem, nilmask);
-    if (e != mtlSuccess) return e;
-    int i = 0;
-    (void)i;
-    /* Unary left fold over the comma operator: guaranteed left-to-right, so
-     * argument k lands at buffer index k. */
-    (..., mtl_bind_one(args, i++));
-    return mtl_launch_end();
+    if constexpr (sizeof...(A) <= MTL_MAX_BUFFER_ARGS) {
+        uint32_t nilmask = 0; int b = 0;
+        (..., (nilmask |= (mtl_arg_is_null(args) ? 1u : 0u) << b, ++b));
+        mtlError_t e = mtl_launch_begin(kernel, s, grid, block, smem, nilmask);
+        if (e != mtlSuccess) return e;
+        int i = 0;
+        (void)i;
+        /* Unary left fold over the comma operator: guaranteed left-to-right, so
+         * argument k lands at buffer index k. */
+        (..., mtl_bind_one(args, i++));
+        return mtl_launch_end();
+    } else {
+        /* THE TAIL. Metal binds at most 31 buffers (indices 0..30) and has no
+         * other slot for a scalar -- setBytes uses a buffer index too. k_apply
+         * had exactly 31 parameters and the unified tree gave it a 32nd. So a
+         * launch with MORE than 31 arguments sends arguments 30.. together as
+         * ONE struct at buffer(30), laid out by C struct rules (each field at
+         * its natural alignment, a pointer as an 8-byte GPU address, the total
+         * padded to the largest alignment). The device wrapper declares the
+         * same struct from the kernel's own parameter list (portlib.tail_struct),
+         * so neither side is told the layout by hand.
+         *
+         * Pointer fields are resolved BEFORE mtl_launch_begin, because
+         * mtlDeviceAddress takes g_lock and the bind window holds it; they are
+         * made resident INSIDE the window with mtlUseResource, which skips the
+         * lock -- the same discipline as mtl_argbuf_t. A pointer reached
+         * through a struct that is not made resident reads garbage rather than
+         * failing (CLAUDE.md, residency). */
+        unsigned char tail[MTL_TAIL_MAX_BYTES];
+        size_t off = 0, maxal = 1;
+        const void *res[MTL_TAIL_MAX_BYTES / 8];
+        int nres = 0, k = 0;
+        auto pack = [&](auto a) {
+            using T = decltype(a);
+            if (k++ < MTL_TAIL_INDEX) return;
+            constexpr bool ptr = std::is_pointer<T>::value || std::is_null_pointer<T>::value;
+            constexpr size_t al = ptr ? 8 : alignof(T), sz = ptr ? 8 : sizeof(T);
+            static_assert(ptr || std::is_trivially_copyable<T>::value,
+                          "a tail argument must be a pointer or trivially copyable");
+            off = (off + al - 1) & ~(al - 1);
+            if (al > maxal) maxal = al;
+            if (off + sz > sizeof tail) { off = sizeof tail + 1; return; }
+            if constexpr (std::is_pointer<T>::value) {
+                const uint64_t addr = a ? mtlDeviceAddress((const void *)a) : 0;
+                memcpy(tail + off, &addr, 8);
+                if (a) res[nres++] = (const void *)a;
+            } else if constexpr (std::is_null_pointer<T>::value) {
+                const uint64_t zero = 0; memcpy(tail + off, &zero, 8);
+            } else {
+                memcpy(tail + off, &a, sz);
+            }
+            off += sz;
+        };
+        (pack(args), ...);
+        if (off > sizeof tail) return mtlErrorInvalidValue;
+        off = (off + maxal - 1) & ~(maxal - 1);
+        uint32_t nilmask = 0; int b = 0;
+        (..., (b < MTL_TAIL_INDEX ? (nilmask |= (mtl_arg_is_null(args) ? 1u : 0u) << b) : 0u, ++b));
+        mtlError_t e = mtl_launch_begin(kernel, s, grid, block, smem, nilmask);
+        if (e != mtlSuccess) return e;
+        int i = 0;
+        (..., (i < MTL_TAIL_INDEX ? mtl_bind_one(args, i) : (void)0, ++i));
+        mtl_bind_bytes(tail, off, MTL_TAIL_INDEX);
+        for (int r = 0; r < nres; r++) mtlUseResource(res[r]);
+        return mtl_launch_end();
+    }
 }
 
 /* Same, but the kernel name is an expression rather than a token. Needed
@@ -358,6 +430,58 @@ inline mtlError_t mtlEventCreateWithFlags(mtlEvent_t *e, unsigned flags)
 inline mtlError_t mtlDeviceGetStreamPriorityRange(int *least, int *greatest)
 { if (least) *least = 0; if (greatest) *greatest = 0; return mtlSuccess; }
 
+/* ---- a kernel as a VALUE -------------------------------------------------
+ *
+ * CUDA code selects kernels through function pointers -- `auto *k = flag ?
+ * k_fill_merged<true> : k_fill_merged<false>; k<<<...>>>`, helpers that
+ * RETURN one, cudaFuncSetAttribute(k, ...). Metal launches by name, so the
+ * generators turn every kernel template-id used as a value into
+ *     mtlKernelName("k_fill_merged", {(long)(true)})
+ * built from the ACTUAL template argument values at run time, defaults filled
+ * from the kernel's own declaration. That replaces a mangler that knew one
+ * non-literal argument (SLABBED) and treated every other identifier as a
+ * literal -- `k_apply<PIPE_CELLBITS, ...>` would have mangled to
+ * "k_apply_PIPE_CELLBITS_...". A wrong name still fails closed: the launch
+ * reports the missing kernel by name.
+ *
+ * Names are interned: the pointer is stable for the life of the process and
+ * the pool is mutex-guarded, so a returned name may be kept, compared,
+ * returned from a helper and used from any thread. */
+const char *mtlKernelName(const char *base, std::initializer_list<long> args);
+
+enum { mtlFuncAttributeMaxDynamicSharedMemorySize = 8 };
+/* CUDA raises a kernel's dynamic shared-memory ceiling ahead of a launch.
+ * Metal sets threadgroup memory per DISPATCH, so there is nothing to raise --
+ * but there IS something to check: the request must fit Apple's hard 32 KB,
+ * which has no opt-in tier. So this is NOT a no-op: it goes through
+ * mtlFuncSetMaxThreadgroupMemory, which refuses an oversized request at setup
+ * time rather than letting the first launch fail. An attribute this shim does
+ * not know is a failure, not a silent success. */
+inline mtlError_t mtlFuncSetAttribute(const char *kernel, int attr, int value)
+{
+    if (attr == mtlFuncAttributeMaxDynamicSharedMemorySize)
+        return mtlFuncSetMaxThreadgroupMemory(kernel, value < 0 ? 0 : (size_t)value);
+    return mtlErrorInvalidValue;
+}
+
+/* A MODEL, not a measurement -- Metal publishes no per-core occupancy. The
+ * nearest honest input is the pipeline state's maxTotalThreadsPerThreadgroup,
+ * which Metal lowers for a kernel under register pressure; blocks per core is
+ * that budget over the block size, bounded by the 32 KB threadgroup budget when
+ * the launch asks for shared memory, and never below 1 (a grid of zero blocks
+ * would be a silent no-op launch). main sizes the ECM grid, the mixed-width
+ * split and the apply path from this, so it is a TUNING input: the value is
+ * written to the startup log, and should be measured before being believed. */
+mtlError_t mtlOccupancyMaxActiveBlocksPerMultiprocessor(int *nblocks,
+        const char *kernel, int block_threads, size_t dyn_smem);
+
+enum { mtlDevAttrMultiProcessorCount = 16, mtlDevAttrMaxGridDimX = 5,
+       mtlDevAttrMaxThreadsPerMultiProcessor = 39,
+       mtlDevAttrMaxSharedMemoryPerBlockOptin = 97 };
+/* The attributes main queries, answered from mtlGetDeviceProperties so there
+ * is one source for each number. Threads per multiprocessor is not published
+ * by Metal; reported as maxThreadsPerThreadgroup, the same model as above. */
+mtlError_t mtlDeviceGetAttribute(int *value, int attr, int dev);
 inline mtlError_t mtlEventRecord(mtlEvent_t e) { return mtlEventRecordOn(e, 0); }
 inline mtlError_t mtlEventRecord(mtlEvent_t e, mtlStream_t s) { return mtlEventRecordOn(e, s); }
 

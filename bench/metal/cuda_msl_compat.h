@@ -91,6 +91,18 @@ static inline int cu_syncthreads_or(threadgroup uint *flag, bool pred, uint lid)
     ((uint)((simd_vote::vote_t)simd_ballot((pred))))
 #define __shfl_sync(mask, v, lane)   simd_shuffle((v), (ushort)(lane))
 #define __shfl_up_sync(mask, v, d)   simd_shuffle_up((v), (ushort)(d))
+/* simd_shuffle_down leaves the upper `d` lanes holding their own value, which
+ * is CUDA's out-of-range rule for __shfl_down_sync at width 32. */
+#define __shfl_down_sync(mask, v, d) simd_shuffle_down((v), (ushort)(d))
+/* CUDA's optional WIDTH is dropped. That is exact only when every lane mask
+ * is below the width, so the XOR partner stays inside the lane's own aligned
+ * width-group -- true of every call in the tree (masks 1/2/4 at width 8). A
+ * mask >= width would wrap within the group on CUDA and leave it here. */
+#define __shfl_xor_sync(mask, v, m, ...) simd_shuffle_xor((v), (ushort)(m))
+/* L1-bypassing global load: a cache hint on CUDA, an ordinary load here. */
+#define __ldcg(p) (*(p))
+/* round-to-nearest-even, as CUDA's _rn; rint honours the default mode */
+#define __float2int_rn(x) ((int)rint(x))
 #define __activemask()               ((uint)0xffffffffu)
 
 #define __popc(x)    ((int)popcount((uint)(x)))
@@ -98,6 +110,9 @@ static inline int cu_syncthreads_or(threadgroup uint *flag, bool pred, uint lid)
 #define __umulhi(a, b) mulhi((uint)(a), (uint)(b))
 /* CUDA's __ffs is 1-based and returns 0 for 0; ctz(0) is undefined. */
 static inline int __ffs(uint x) { return x ? (int)ctz(x) + 1 : 0; }
+/* CUDA's vector constructors. A function rather than a macro, so the element
+ * conversion is explicit at one place instead of at every call site. */
+static inline uint2 make_uint2(uint x, uint y) { return uint2(x, y); }
 
 /* CUDA's __trap(): end the kernel, now, with an error. MSL has no trap
  * instruction and no abort, so this takes the one fault macOS reports BY

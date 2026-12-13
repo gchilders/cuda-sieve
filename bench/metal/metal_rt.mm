@@ -56,6 +56,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -701,6 +702,8 @@ extern "C" mtlError_t mtlGetDeviceProperties(mtlDeviceProp *p, int dev)
     p->maxThreadsPerBlock  = (int)g_dev.maxThreadsPerThreadgroup.width;
     p->warpSize            = 32;
     p->unifiedMemory       = g_dev.hasUnifiedMemory ? 1 : 0;
+    p->major = 0; p->minor = 0;          /* see metal_rt.h: generic path */
+    p->maxBlocksPerMultiProcessor = 0;   /* not published */
     return mtlSuccess;
 }
 
@@ -975,6 +978,65 @@ extern "C" mtlError_t mtlGetLastError(void)
 { mtlError_t e = g_last_error; g_last_error = mtlSuccess; return e; }
 
 extern "C" mtlError_t mtlPeekAtLastError(void) { return g_last_error; }
+
+/* See metal_rt.h: names are interned so a pointer outlives every caller and is
+ * safe from any thread. The pool only grows; distinct kernel instantiations
+ * number in the dozens. */
+const char *mtlKernelName(const char *base, std::initializer_list<long> args)
+{
+    std::string s(base ? base : "");
+    for (long a : args) { s += '_'; s += std::to_string(a); }
+    static std::mutex m;
+    static std::set<std::string> pool;
+    std::lock_guard<std::mutex> lk(m);
+    return pool.insert(std::move(s)).first->c_str();
+}
+
+mtlError_t mtlDeviceGetAttribute(int *value, int attr, int dev)
+{
+    mtlDeviceProp p;
+    mtlError_t e = mtlGetDeviceProperties(&p, dev);
+    if (e != mtlSuccess) return e;
+    if (!value) return fail(mtlErrorInvalidValue);
+    switch (attr) {
+    case mtlDevAttrMultiProcessorCount:          *value = p.multiProcessorCount; break;
+    case mtlDevAttrMaxGridDimX:                  *value = p.maxGridSize[0]; break;
+    case mtlDevAttrMaxThreadsPerMultiProcessor:  *value = p.maxThreadsPerBlock; break;
+    case mtlDevAttrMaxSharedMemoryPerBlockOptin: *value = (int)p.sharedMemPerBlock; break;
+    /* An attribute nobody taught this shim is a FAILURE, not a zero: a
+     * silently-zero core count or grid ceiling sizes a launch to nothing. */
+    default: return fail(mtlErrorInvalidValue);
+    }
+    return mtlSuccess;
+}
+
+mtlError_t mtlOccupancyMaxActiveBlocksPerMultiprocessor(int *nblocks,
+        const char *kernel, int block_threads, size_t dyn_smem)
+{
+    if (!nblocks || block_threads <= 0) return fail(mtlErrorInvalidValue);
+    id<MTLComputePipelineState> pso = nil;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        mtlError_t e = ensure_init_locked();
+        if (e != mtlSuccess) return e;
+        pso = pso_for(kernel, 0u);
+    }
+    /* A kernel this build does not carry must not yield a plausible number:
+     * that would size a grid for a launch that is about to fail. */
+    if (!pso) {
+        fprintf(stderr, "metal_rt: no kernel named '%s' in the shader library"
+                " (occupancy query)\n", kernel ? kernel : "(null)");
+        return fail(mtlErrorKernelNotFound);
+    }
+    long budget = (long)pso.maxTotalThreadsPerThreadgroup;
+    long n = budget / block_threads;
+    if (dyn_smem > 0) {
+        const long by_smem = (long)g_dev.maxThreadgroupMemoryLength / (long)dyn_smem;
+        if (by_smem < n) n = by_smem;
+    }
+    *nblocks = n < 1 ? 1 : (int)n;
+    return mtlSuccess;
+}
 
 namespace { const char *err_name(mtlError_t e) { return mtlGetErrorString(e); } }
 

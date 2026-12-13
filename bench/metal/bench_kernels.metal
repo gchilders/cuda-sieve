@@ -27,11 +27,11 @@
 #define SF_ONE_D ((sf64)0x3ff0000000000000ul)
 #include "plattice_msl.h"
 #include "td_msl.h"
+#include "slab_msl.h"     /* bklay_t: the row-class bucket layout (MERGE_PLAN 4.2) */
 
 #define BENCH_MAX_DEGREE 8
 #define BENCH_NCOEFF (BENCH_MAX_DEGREE + 1)
-#define NORM_CONST  0
-#define NORM_HORNER 1
+/* NORM_CONST/NORM_HORNER/NORM_INTERP are lifted from bench.h into the body. */
 
 #ifndef NORM_CANCEL_TOL
 #define NORM_CANCEL_TOL 4.9e-4f
