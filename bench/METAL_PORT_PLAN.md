@@ -7,6 +7,12 @@ Apple Silicon GPUs. Companion to the HIP port on `hip-port`; that port's
 Branched from `main` at `3e15fec`. Note that `hip-port` is 23 commits behind
 `main`, so it is a **reference for method, not a base to build on**.
 
+**Since 2026-12-13/14 the port is rebased onto upstream's unified `main`
+(branch `metal-unify`). Read §11 (near the end, before §9) before trusting
+band hashes (now `51d61b75` for A1, `72c34e5f` for the historical band, in
+place of `8e79762c`), 8g, 8n, the handover-barrier fix, or any stage time or
+CUDA ratio below.**
+
 ---
 
 ## 1. Scope and ground rules
@@ -35,8 +41,8 @@ Branched from `main` at `3e15fec`. Note that `hip-port` is 23 commits behind
 |---|---|
 | Chip | Apple M3, 10-core GPU, Apple family 9 |
 | Memory | 16 GB unified (UMA), shared with display and OS |
-| Metal | Metal 4 support, macOS 26.5 |
-| Xcode | 26.5 (17F42) at `/Applications/Xcode.app` |
+| Metal | Metal 4 support; macOS 26.5 at the start, 26.7.3 (25G342) as of 2026-12-14 |
+| Xcode | 26.5 (17F42) at the start; 27.1 (27A9275) from 2026-10-17; **27.2 (27B52), Metal Toolchain 27B47, `metal` 32023.922** as of 2026-12-14 |
 | `xcode-select -p` | `/Library/Developer/CommandLineTools` — **not** Xcode |
 
 `xcode-select` points at Command Line Tools, which ship no `metal` compiler.
@@ -172,7 +178,9 @@ the only kernel in the tree that does.
 | Max `log_region` | 15 | 14 | **13** |
 
 `apply_smem = 2^log_region * 2 + nslice_pow2 * sizeof(logp)`
-(`pipeline.cuh:285-286`). At the default `log_region = 14`
+(`pipeline.cuh:285-286`; pre-unification -- the unified tree's
+`k_apply_smem()` at `bench_kernels.cu:1000` is the cells plus 208 B of
+`--tiny-table` tables, with no LUT). At the default `log_region = 14`
 (`bench_main.cu:971`) the region alone is 32 KB, before slices — it will not
 fit. The Metal build must default to 13 and the existing
 `cuda_optin_smem_limit` check (`pipeline.cuh:287-292`) must be retargeted at
@@ -797,7 +805,9 @@ compiling with zero errors.
 17 GPU addresses — only the fields the kernels actually read; the host-side
 bookkeeping, including the `double` members MSL could not express, stays on
 the host. The host mirrors it in `cofq_argbuf()` and passes it as an
-`mtl_argbuf_t`, a new `metal_rt` type that binds the struct **and** calls
+`mtl_argbuf_t` (**since 2026-12-13 by value instead, as
+`mtl_argbytes_t<sizeof(cofq_dev_t), 17>`: a shared buffer is read at
+execution time, which raced under `--cof-async`**), a new `metal_rt` type that binds the struct **and** calls
 `mtlUseResource` on every pointer inside it in one step — so a call site
 cannot bind the buffer and forget the residency, which is the failure that
 gives garbage rather than an error.
@@ -2303,7 +2313,8 @@ task** that supplies no `--fb1`, which is this port's recommended shape (9e).
 
 The scan now reports **0 remaining**, with one deliberate exception that is not
 a defect: `CUDA_SIEVE_METAL_DEVICE`, an environment variable *name* belonging
-to this port.
+to this port. **(2026-12-13: it WAS a defect -- nothing reads that variable,
+so the message pointed at a setting with no effect. The clause is removed.)**
 
 **Gates:** eleven green including `validationcheck`, `cofcheck.sh` 54 PASS /
 0 FAIL, 288-q band `cmp`-identical at 13,485 relations. Re-staged and
@@ -2621,6 +2632,12 @@ leak was the full 2.7 GB.
 
 ### ECM saturates far below the derived B1 on c183 (measured, not acted on)
 
+**[Moot since 2026-12-13:** upstream now derives per-side B1 140 / 280 on
+c183 (B2 = 30*B1), at or below the knee measured here, so the "B1 2000 is
+over-provisioned" question no longer applies to the default. Not directly
+comparable: this table used one B1 for both sides. The unified band's
+12-relation loss comes from B1, curve count and the abort rule together.**]**
+
 `cof_auto_b1` derives B1 from `lpb`, in code every port shares. On
 `oracle/c183` at the production geometry, 144 special-q, relations against B1:
 
@@ -2920,7 +2937,10 @@ it reserves bytes the kernel never indexes; that figure had been written out
 three times -- the pipeline, the `bench_kernels` harness, and the Phase 5 gate
 -- so it is now `mtl_apply_smem()` in `metal_rt.h`, named once. A threadgroup
 length that disagrees with what the kernel indexes is not a compile error, it
-is a wrong answer.
+is a wrong answer. **(2026-12-13: retired for upstream's `k_apply_smem()`,
+still one definition. Region 14 after unification: refused at 32,976 B with
+the default `--tiny-table`, runs at 32,768 B without it, and is +7.2% wall --
+see §11.)**
 
 **Region 14 now runs.** It had been failing closed since Phase 5. At 4,096
 regions it needs exactly 32,768 B, the checks are all `>`, and it produces 37
@@ -2971,6 +2991,12 @@ timing is not a measurement.**
 display.**
 
 ### 8g. Slab auto-calibration, ported from the HIP port
+
+**REPLACED 2026-12-13 by upstream's calibrator** (`slabcal.cuh`, `101cbfc`):
+`metal/slab_calib.inc` is deleted and `gen_pipeline_host.py` inlines
+`slabcal.cuh`. Upstream walks down from the default plan, runs at every
+geometry, and declines under `--slab-j`/`--slab-vram`/`--no-slab-calib`. On
+c183 here it still keeps 2048 rows/slab. Kept below as history.
 
 8c set `SLAB_PERF_REGIONS` to 8192 from a sweep on **one** machine. The HIP
 port faced the same problem and solved it better than a constant: probe the
@@ -3581,8 +3607,11 @@ bound:
 Launch down 62%, cofactor stage down 22%, **identical relations** -- the same
 result 8l found at B1 2000, for the same reason.
 
-**Also bounded `--ecm-curves` at 994**, which nothing checked before. Sigma
-blocks are 1000 wide and indexed by round, so 1000+ curves in a round run into
+**Also bounded `--ecm-curves` at 994** (**corrected to 1000 on 2026-12-13**;
+994 was off by six -- `sigma = c0*1000 + cv + 6` with `cv < curves` first
+reaches the next block at 1001 curves -- and the bound now applies only when a
+side uses ECM), which nothing checked before. Sigma
+blocks are 1000 wide and indexed by round, so more than 1000 curves in a round run into
 the *next* round's sigmas and repeat them: arithmetically harmless, silently
 wasteful, and easier to hit now that many-rounds-of-few-curves is the
 recommended shape.
@@ -3592,6 +3621,10 @@ CUDA build keeps 24 and this needs no drift-ledger row. Six gates green.
 
 
 ### 8n. Curves-per-round is derived, not pinned -- and the optimum is 2
+
+**DROPPED 2026-12-13 (§11).** The unified build follows upstream's schedule
+(`COF_AUTO_CURVES` 8 x 4 rounds, per-side B1 140 / 280 on c183) for
+byte-identity with CUDA. Kept below as the measurement it was.
 
 8l recommended 8x24 and 8m lifted the round cap that constrained it. Swept
 properly, at constant 192-curve budget, `--nq 144`, B1 2000 / B2 60000:
@@ -3776,6 +3809,8 @@ B1/B2 handling is byte-identical to `bench_main.cu`.
 **The line this draws is worth stating, because this port already ships one
 cofactor default that CUDA does not** (8n's derived curves-per-round). The
 difference is what the change can move:
+**[No longer true since 2026-12-13: 8n is dropped and the unified build runs
+upstream's cofactor schedule. The line itself still stands.]**
 
 - **Curves-per-round is a SCHEDULE.** The same curve budget, the same B1, the
   same work, in a different launch shape -- and 8n/8o measured the relation set
@@ -4419,6 +4454,40 @@ never steers. 288 q `cmp`-identical at 13,485 relations / `8e79762c…`, wall
 bound exists for devices slower than this one, where a launch at 1.5-2x this
 cost now gets steered down instead of parking at 400-600 ms per submission.
 
+## 11. The unified-`main` port (2026-12-13/14)
+
+`metal-unify` is the 101 Metal-port commits rebased onto upstream's unified
+`main` (`42d7a52`, then `101cbfc`). The write-up -- what failed loudly and
+silently, the new generator mechanisms, the gates, the benchmark against
+`metal-port` (`e44b2cc`) -- is CLAUDE.md's "Rebase onto the unified `main`,
+2026-12-13/14". The numbers a reader of this plan needs:
+
+- **Reference band A1** (`--pipeline --cofactor --poly ../oracle/input.job
+  --fb1 ../oracle/c183.fb1 --logI 15 --qrange 120000000: --nq 288`): **13,438 relations, sha256
+  `51d61b757026636766e789985c042f177b7c3ae522ad14d3051e214881f8bcf4`**, equal
+  to upstream's Tesla T4 result. The historical band (c183.poly, allowances
+  101.6/68.1) is **13,473 / `72c34e5f…`**, Metal-only, no CUDA counterpart.
+- **Versus `metal-port`, A1, `--slab-j 2048` pinned, alternated 3+3 on a
+  10-core M3:** wall/q **512.1 -> 365.4 ms (-28.6%)**, relations/s **+40%**.
+  About 30% of that gain is upstream's cheaper cofactor science (device time
+  76.8 -> 32.2 ms/q), which also drops 12 relations; the unified set is a
+  strict subset of the baseline's. Not a Metal tuning result.
+- **Defaults re-measured:** region 13, `--apply-threads` 192, `--fill-rows` 0,
+  `--resieve-scan` on, `--norm-gate` on, `--fill-gate` on all confirmed.
+  **`--fill-s0-dyn` now defaults OFF** (-3.1% wall, fill -11%); upstream
+  defaults it on. Then 353.8 ms/q.
+- **Drift-ledger rows no longer a diff against `main`** (§9): `runlog.c`/`.h`
+  (`g_runlog_quiet`, retired), `bench_boinc_progress_suspend` (now
+  upstream's), the 2026-09-16 resume-progress row (upstream `75d4cf7`) and
+  the 2026-11-04 degenerate-q row (upstream `b122f15`). Still differing from
+  `main` and still owed their rows: `bench.h`, `boinc_support.cpp`,
+  `cofcheck.sh`, `fbgpucheck.sh`, `fillcheck.sh`, `slab.h`, `td.cuh`.
+- 8g (slab calibration) is replaced by upstream's `slabcal.cuh`; 8n is
+  dropped; the 2026-10-17 handover-barrier fix is replaced by upstream's
+  `e8480db`; the chunker's growth now aims at half the bound.
+
+---
+
 ## 9. Drift ledger — CUDA-side changes made for this port
 
 | date | CUDA file(s) | change | verified how |
@@ -4431,7 +4500,9 @@ cost now gets steered down instead of parking at 400-600 ms per submission.
 | 2026-09-15 | `bench/cofcheck.sh` | build detection from `--help` (`select Metal device` vs `select CUDA device`, refusing to guess if neither), and the `--ecm-b1 400000` case inverted on Metal to assert a refusal instead of an acceptance. **CUDA's path is unchanged**: `IS_METAL=0` takes the original branch verbatim. | Ran on Metal: 54 PASS / 0 FAIL / exit 0, with `large B1 with derived B2 -> refused, as Metal must`. The case it replaces crashed WindowServer twice on this machine. **Not run on a CUDA build** -- the CUDA branch is unchanged by inspection of a two-way `if`, not by execution. The HIP port skips this case for the same underlying reason (`cofac.cuh`'s own warning block says so). |
 | 2026-09-16 | `bench/boinc_support.cpp` | the accepted BOINC coprocessor type, and the two names in its rejection message, became macros selected by `BENCH_BOINC_METAL_GPU`. **Without the flag the CUDA build is byte-identical, message text included** -- `NVIDIA` / `CUDA` / `an NVIDIA`, so `"...is not an NVIDIA one."` survives verbatim. Only the Metal build defines the flag, to accept `apple_gpu`. Fixes a real rejection seen in a field log (plan 9z-g): the client assigned `apple_gpu` and the app refused it as non-NVIDIA, then reported that nothing had been assigned. | Compiled `boinc_support.cpp` both ways and compared the emitted strings: without the flag, `NVIDIA` and the original message; with it, `apple_gpu` and the Metal wording. Twelve Metal gates green. **Not compiled by nvcc** -- the CUDA branch is unchanged by inspection of an `#ifdef` whose `#else` holds the original literals. |
 | 2026-09-16 | `bench/boinc_support.cpp`, `bench/bench.h` | added `bench_boinc_temporary_exit(int delay_seconds, const char *reason)`, wrapping `boinc_temporary_exit` so a task that fails for a reason belonging to the MOMENT is rescheduled rather than recorded as an error. **Nothing in the CUDA build calls it**, so it is inert there in the same way `bench_boinc_progress_suspend` was when it was added. Motivated by a field task (client 8.2.9) that exited 1 seconds after starting with "this process sees no Metal device", on a host whose client had already assigned an `apple_gpu` -- the GPU was present and the PROCESS could not reach it, which on macOS is what happens outside a GUI login session. `boinc_finish(1)` burns the workunit and charges the host with a failure; a retry would have worked. | `make -f Makefile.metal boinccheck`: three new cases in the existing separate-process harness, covering **both halves** -- standalone must RETURN (a `HAVE_BOINC` binary run from a terminal still has to reach its own error path) and managed must call through with the delay and reason. The real `boinc_temporary_exit` does not return, so only the stub can test this, which is what the stub is for. `make -f Makefile.metal boinclinkcheck` now asserts the symbol resolves against the real 8.3.0 archive -- 9 checks, and **the control fails all four symbol checks** against a `HAVE_BOINC=0` binary. Compiles clean with `-Wall -Wextra` both with and without `HAVE_BOINC`. **Not compiled by nvcc**; the CUDA branch is unchanged by inspection of a new function no CUDA translation unit calls. Note `boinc_temporary_exit` is **not** `extern "C"` in BOINC's own API, unlike `boinc_finish` -- the link check demangles rather than guessing a name. |
-| 2026-09-16 | `bench/bench.h`, `bench/pipeline.cuh`, `bench/bench_main.cu` | **A REAL BEHAVIOUR CHANGE, not the inert kind, and the only one in this ledger.** The progress bar restarted at 0 on a resume; `pipe_progress_fraction` gains a `base_nq` argument and reads the band's original lower bound from a new `cfg.resume_qmin`, `bench_main.cu` saves that bound before resume overwrites `cfg.qmin`, and all three call sites now pass cross-session totals. Requested explicitly for the CUDA build (plan 9z-n) after the Metal-only fix (9z-m). **It reaches HIP**, which shares these files; nothing about the fix is platform-specific. No relation, no q schedule and no stopping condition changes — only the number printed as `pct=` and reported to BOINC. | **Run on the real CUDA build**: nvcc 12.8.93, GTX 1080 Ti (sm_61, driver 580.159.04), NRP/Nautilus pod on `nvidia/cuda:12.8.1-devel-ubuntu22.04`, factor base regenerated in-pod to the manifest hash `b4534cb6…`. `metal/progresscheck.sh` run against BOTH a pre-fix build and the fixed one, same checkpoint and same resume point: pre-fix `nq=141 pct=18.06` (three assertions FAIL), fixed `nq=141 pct=70.50` = 141/200 (all PASS). **Regression: a full 288-q band on that card emits `sha256 8e79762c…`, 13,485 relations, 564,696 enqueued — byte-identical to the Metal build and to Phase 7.** Metal side: `progresscheck` green plus `sievecheck`, `cofaccheck`, `validationcheck`, `cbtimecheck`, `boinccheck`, `cofcheck.sh` 54/0. **HIP not built or run** — unchanged by inspection only. |
+| 2026-09-16 | `bench/bench.h`, `bench/pipeline.cuh`, `bench/bench_main.cu` | **[UPSTREAM since `75d4cf7`; no longer a diff against `main`.]** **A REAL BEHAVIOUR CHANGE, not the inert kind, and the only one in this ledger.** The progress bar restarted at 0 on a resume; `pipe_progress_fraction` gains a `base_nq` argument and reads the band's original lower bound from a new `cfg.resume_qmin`, `bench_main.cu` saves that bound before resume overwrites `cfg.qmin`, and all three call sites now pass cross-session totals. Requested explicitly for the CUDA build (plan 9z-n) after the Metal-only fix (9z-m). **It reaches HIP**, which shares these files; nothing about the fix is platform-specific. No relation, no q schedule and no stopping condition changes — only the number printed as `pct=` and reported to BOINC. | **Run on the real CUDA build**: nvcc 12.8.93, GTX 1080 Ti (sm_61, driver 580.159.04), NRP/Nautilus pod on `nvidia/cuda:12.8.1-devel-ubuntu22.04`, factor base regenerated in-pod to the manifest hash `b4534cb6…`. `metal/progresscheck.sh` run against BOTH a pre-fix build and the fixed one, same checkpoint and same resume point: pre-fix `nq=141 pct=18.06` (three assertions FAIL), fixed `nq=141 pct=70.50` = 141/200 (all PASS). **Regression: a full 288-q band on that card emits `sha256 8e79762c…`, 13,485 relations, 564,696 enqueued — byte-identical to the Metal build and to Phase 7.** Metal side: `progresscheck` green plus `sievecheck`, `cofaccheck`, `validationcheck`, `cbtimecheck`, `boinccheck`, `cofcheck.sh` 54/0. **HIP not built or run** — unchanged by inspection only. |
 | 2026-09-15 | `bench/td.cuh` | wrapped `#define TD_TILE 512` in `#ifndef`/`#endif`. **Default unchanged**, so a build passing no `-D` sees the identical token; only the Metal build overrides it, and 8q measured that override to be worth nothing, so it does not. | `make slabcheck` passes; six Metal gates green including `sievecheck` (4,194,304 cells) and `cofcheck.sh` (54 cases). Behaviour change is nil by inspection of an `#ifndef` around an unchanged value. **Not compiled by nvcc** — no CUDA build was run against this edit. |
 | 2026-10-17 | `bench/fillcheck.sh` | three inert changes so the same script is the gate on Metal instead of being forked: `BENCH=${BENCH:-./bench}` (this port builds to `.metal-build/bench`); `| tail -1` on the `issued ahead (--q-pipeline)` grep, because a build that runs throwaway calibration bands prints one summary per probe and the real band's is the LAST; and a job whose `../oracle/` data is absent is reported and skipped rather than failing the run | Run on Metal: 48 arms over four job shapes all ok, with `c194-i16` reported as skipped for its missing factor base. **Each change is a no-op where the CUDA build runs**: `BENCH` defaults to the old literal, `tail -1` of one line is that line, and the skip cannot trigger where the data is present. The `tail -1` fixes a REAL defect in the gate rather than a portability wart -- multi-line `ah` made `[ "$nqa" -eq 0 ]` die with "integer expression expected", which inside an `if` does not trip `set -e`, so the assertion silently did not run while the arm printed `ok`. **Not re-run on CUDA**, so "no change there" is by inspection, as the `sha256sum` row above also is. |
-| 2026-11-04 | `bench/poly.c`, `bench/bench.h`, `bench/pipeline.cuh`, `bench/skipcheck.sh` (comment) | **A REAL BEHAVIOUR CHANGE, made for the CUDA build, NOT for this port** (RESULTS finding 116). New `qlat_degenerate()` (I·\|u\|² ≤ q in the skewed norm). At the whole-q `no survivors at this q` check, a q whose lattice is degenerate is passed over through the `nq_lost` exit (new counter `nq_degen`, not fed to `PIPE_LOST_MAX`) instead of failing the band. Every other zero is still fatal, and the fatal message now names (q, rho). It changes output only where the old build FAILED, so any band the old build completed is unaffected. `pipeline_host.inc` regenerated by `gen_pipeline_host.py`; the regenerated diff is exactly the `pipeline.cuh` hunks, with no generator change. **It reaches HIP**, which shares these files. | **Run on the real CUDA build**: A100 80 GB, nvcc 12.9.86, `main` `bba2da8` plus this patch, `GPU_ARCH=80`. The failing repro completes, with and without `--q-pipeline`; two bands are sorted-set identical to the deployed binary; and two `--allowance 0` controls still die at the check. **Metal, 10-core M3**: `make -f Makefile.metal benchbin` clean; the same repro passes the pair over with the same 893/154 per-side counts and emits the same 59 relations as the A100. **No Metal gate suite run** (`cofcheck.sh`, the 288-q hash): the change is a branch taken only on a zero that would otherwise abort, and the c183 oracle band never takes it. **HIP not built or run.** |
+| 2026-11-04 | `bench/poly.c`, `bench/bench.h`, `bench/pipeline.cuh`, `bench/skipcheck.sh` (comment) | **[UPSTREAM as `b122f15`; no longer a diff against `main`.]** **A REAL BEHAVIOUR CHANGE, made for the CUDA build, NOT for this port** (RESULTS finding 116). New `qlat_degenerate()` (I·\|u\|² ≤ q in the skewed norm). At the whole-q `no survivors at this q` check, a q whose lattice is degenerate is passed over through the `nq_lost` exit (new counter `nq_degen`, not fed to `PIPE_LOST_MAX`) instead of failing the band. Every other zero is still fatal, and the fatal message now names (q, rho). It changes output only where the old build FAILED, so any band the old build completed is unaffected. `pipeline_host.inc` regenerated by `gen_pipeline_host.py`; the regenerated diff is exactly the `pipeline.cuh` hunks, with no generator change. **It reaches HIP**, which shares these files. | **Run on the real CUDA build**: A100 80 GB, nvcc 12.9.86, `main` `bba2da8` plus this patch, `GPU_ARCH=80`. The failing repro completes, with and without `--q-pipeline`; two bands are sorted-set identical to the deployed binary; and two `--allowance 0` controls still die at the check. **Metal, 10-core M3**: `make -f Makefile.metal benchbin` clean; the same repro passes the pair over with the same 893/154 per-side counts and emits the same 59 relations as the A100. **No Metal gate suite run** (`cofcheck.sh`, the 288-q hash): the change is a branch taken only on a zero that would otherwise abort, and the c183 oracle band never takes it. **HIP not built or run.** |
+| 2026-12-13 | `bench/cofcheck.sh` | Where the Metal port's DEFAULTS differ from upstream's on purpose, the arm names upstream's setting instead of relying on the default. Seven variables, **each empty when `IS_METAL=0` except `NORM_FB`, which is the arm's old literal**: `SPARSE_EXTRA` (`--apply-threads 512` for every `--sparse-apply` arm, since Metal's default is 192 and it refuses sparse below 512), `MERGE_EXTRA` (`--fill-rows 4` for `--fill-merge`, since Metal's `--fill-rows` default is 0), `RHO_EXTRA` (`--cof-rho` on the rounds-overflow refusal, since Metal allows ECM rounds to 1000 and keeps rho's 24), `ONE_SLAB` (`--slab-j 16384` where an arm needs the parity q as ONE slab -- upstream's region 14 plans it so, Metal's region 13 / 8192-region target plans 8), and `NORM_DEF`/`NORM_FB`/`NORM_EXP` for the `--norm` arms, which need an interp shape (512 is one at Metal's geometry, 192 is not). **On CUDA `NORM_FB` is `--apply-threads 256`, exactly the literal the arm passed before.** Also `| tr -d ' '` on four `wc -l` results (`n0`, `n1`, `extra`, `ndup`) that are compared as strings (BSD `wc` pads; GNU does not, so it is a no-op there). These are unconditional, so they DO run on CUDA. **2026-12-14:** the first version piped `wc -l < f 2>/dev/null | tr -d ' ' || echo 0`, which made the `|| echo 0` fallback unreachable (no `pipefail`), so a missing `ab0`/`ab1` printed an empty count in the FAIL line instead of 0 -- on CUDA too; the verdict was unaffected. Now `{ wc -l < f || echo 0; } 2>/dev/null | tr -d ' '`, tested under bash and macOS `sh` with the file present and absent (3 and 0); **not tested under dash**. **2026-12-14, comment only:** the `--ecm-b1 400000` case's comment no longer quotes D=30's 320,000 giant steps / 15.9 s; it gives the D=60 step count, the D=210 measurement and the refusal's current estimate. | Run on Metal: `make -f Makefile.metal cofcheckgate` **120 PASS / 0 FAIL**, and the named one-slab plan reproduces upstream's pinned per-slab counts exactly (2-row 1 / 1-row 0). **Not run on a CUDA build**: the CUDA path is unchanged by inspection -- each variable is empty or the old literal under `IS_METAL=0`, and `tr -d ' '` cannot change GNU `wc` output. |
+| 2026-12-13 | `bench/fillcheck.sh` | On a build whose `--help` says `select Metal device`, arms containing `--sparse-apply` get `--apply-threads 512` appended (`SPARSE_EXTRA`), for the same reason as the `cofcheck.sh` row above. Empty otherwise. | Run on Metal: `make -f Makefile.metal fillcheck`, 100 arms byte-identical across four jobs, `c194-i16` skipped for missing data. **Not run on a CUDA build**; unchanged there by inspection of a `--help` probe whose miss leaves the variable empty. |

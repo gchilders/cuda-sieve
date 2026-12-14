@@ -4,12 +4,29 @@ Porting the CUDA NFS lattice sieve in `bench/` to Metal Shading Language for
 Apple Silicon. The plan of record is **`bench/METAL_PORT_PLAN.md`** — read it
 first; it also carries the drift ledger. This file carries the rules.
 
-**Rebased onto `main` at `0acfd8c` on 2026-09-17** (branched at `3e15fec`,
-rebased onto `75d4cf7` the day before).
+**The unified-`main` port lives on `metal-unify`, rebased onto `main` at
+`101cbfc` on 2026-12-13** (the 101 Metal-port commits replayed onto
+`42d7a52`, then onto `101cbfc`). `metal-port` (`e44b2cc`) is the
+pre-unification port, untouched, and was the benchmark baseline. Read
+"Rebase onto the unified `main`, 2026-12-13/14" below before trusting
+anything older in this file about cofactor defaults, band hashes or the
+handover barrier: unification changed all three.
 `hip-port` is a reference for method, not a base: it is well behind `main`.
 
+**Band hashes, current.** The port's reference band is now upstream's A1
+(`--pipeline --cofactor --poly ../oracle/input.job --fb1 ../oracle/c183.fb1
+--logI 15 --qrange 120000000: --nq 288`, `calibcheck.sh`'s job): **13,438 relations, sha256 `51d61b75…f8bcf4`**,
+identical to a Tesla T4 running `main`. The port's own historical band
+(`--poly c183.poly --allowance 101.6 --allowance0 68.1`) is now **13,473 /
+`72c34e5f…`**. Every `8e79762c` / 13,485 below is the pre-unification
+science and is no longer a target. **So are the stage times, CUDA ratios and
+"where the headroom is" diagnoses in Status** (Phase 7's speed comparison, 8h,
+8q, 8r): they describe pre-unification kernels at B1 2000, and none has been
+re-measured against CUDA on the unified tree. Current Metal stage times are in
+the unified entry's benchmark.
+
 **Rebasing means REGENERATING, and the generators' asserts are what tell you
-so.** The rebase brought in upstream's ECM occupancy fix (`2bc1c6e`), which
+so.** The 2026-09-16 rebase brought in upstream's ECM occupancy fix (`2bc1c6e`), which
 touches `cofac.cuh` -- a file this port generates from and never edits. Two
 generators failed immediately on their anchors, which is the system working;
 the dangerous one failed *quietly* underneath. See "Rebase, 2026-09-16" below.
@@ -17,9 +34,13 @@ the dangerous one failed *quietly* underneath. See "Rebase, 2026-09-16" below.
 ## This machine
 - Apple M3 MacBook Air (fanless), 10-core GPU, `MTLGPUFamilyApple9`, 16 GB
   unified, 8 CPU cores (4P + 4E).
-- macOS 26.7.1 (25G241), **Xcode 27.1 (27A9275), Metal Toolchain 27A266a**
-  (`metal` 32023.921). Was macOS 26.5 / Xcode 26.5 (17F42) until 2026-10-17 --
-  see "The toolchain moved" below for what that upgrade did and did not change.
+- macOS 26.7.3 (25G342), **Xcode 27.2 (27B52), Metal Toolchain 27B47**
+  (`metal` 32023.922), since the 2026-12 unification work. Before that:
+  Xcode 27.1 (27A9275) / `metal` 32023.921 from 2026-10-17, and macOS 26.5 /
+  Xcode 26.5 (17F42) until then -- see "The toolchain moved" below for what
+  the 26.5 -> 27.1 upgrade did and did not change. The 27.2 update arrived
+  mid-port and was not separately A/B'd; the unified band hashes above were
+  all produced on 27.2.
 - **Xcode 27 ships NO Metal compiler.** It is a separate 839 MB asset and
   `xcrun metal` says `missing Metal Toolchain` until you fetch it:
   `xcodebuild -downloadComponent MetalToolchain`. A fresh machine needs this
@@ -68,6 +89,9 @@ the dangerous one failed *quietly* underneath. See "Rebase, 2026-09-16" below.
   and belongs to Phase 7 — see below.
 - Warp width 32 is assumed throughout the source. Phase 0 confirmed it holds
   on Apple GPUs. Do not "fix" it.
+- **Run `make -f Makefile.metal cbtimecheck` before any long band on a newly
+  regenerated build.** This Mac's GPU drives the display; a multi-second
+  command buffer is a dead session, not a failed task.
 - `grep -rn __CUDACC__` across the **whole** tree before touching a shared
   header. The HIP port learned this the expensive way: reading a file's
   outline is not a substitute for compiling it end to end.
@@ -78,7 +102,9 @@ design decisions:
 
 1. **No `double`.** The compiler rejects it outright. The two device-side
    fp64 sites (`bench_kernels.cu:525` norm fallback, `td.cuh:981` →
-   `prp.cuh:194` `cof_classify`) need soft-fp64.
+   `prp.cuh:194` `cof_classify`) need soft-fp64. (Line numbers in this list
+   are 2026-09-14's; on the unified tree `cof_classify` is `prp.cuh:261`,
+   called from `td.cuh:2011`.)
 2. **No 64-bit atomics, at all.** Not add, not min/max.
    `__HAVE_ATOMIC_ULONG__` is never defined under `-std=metal3.2` or
    `metal4.0`. The two `unsigned long long` `atomicAdd` sites
@@ -86,6 +112,8 @@ design decisions:
 3. **`maxThreadgroupMemoryLength` = 32768 B**, against CUDA's ~100 KB opt-in
    and AMD's 64 KB. `apply_smem` (`pipeline.cuh:285`) forces
    `log_region <= 13`; the shipped default is 14 (`bench_main.cu:971`).
+   Unified tree: `k_apply_smem()` at `bench_kernels.cu:1000` (cells plus
+   208 B of `--tiny-table` tables), default at `bench_main.cu:1980`.
 4. **`metal::log2` differs from host `log2f` on 50.03% of inputs, by up to
    3 ULP**, and `precise::log2` is bit-identical to it — the `precise::`
    namespace is not a fix. Measured with `-fno-fast-math` already set.
@@ -98,6 +126,11 @@ design decisions:
    Horner, whose `s = fabsf(acc)` is deliberately a cancelled quantity; the
    existing `fmaxf(s, 1e-30f)` clamp and `NORM_CANCEL_TOL` guard look
    sufficient, but Phase 5 must confirm that rather than inherit it.
+6. **`simd_shuffle*` reject 64-bit lanes** (found 2026-12-13). Only
+   `__shfl_xor_sync`, the one 64-bit use, is emulated, as two 32-bit halves
+   via `as_type<uint2>` in `cuda_msl_compat.h`; verified on device, 2,240
+   checks, 0 mismatches. The other shuffle macros fail to compile on a
+   64-bit value.
 
 Everything else checked out clean: SIMD width 32, `simd_ballot` in ascending
 lane order (so `td.cuh:647` holds), `simd_shuffle_up` matching CUDA,
@@ -110,8 +143,9 @@ Set 2026-09-14. `METAL_MIN_MACOS` in `bench/Makefile.metal`, default 13.0,
 with `-std=metal3.0`.
 
 MSL 3.0 is this toolchain's floor, not a preference -- **re-checked on
-Xcode 27.1 (2026-10-17): `-std=metal2.4` is still rejected and
-`metal3.0` still accepted, so the upgrade cost no hardware coverage.**
+Xcode 27.1 (2026-10-17) and again on 27.2 (2026-12-14): `-std=metal2.4` is
+still rejected and `metal3.0` still accepted, so neither upgrade cost
+hardware coverage.**
 Xcode 26.5's Metal
 compiler lists `metal2.0`-`metal2.4` in its own `-std` help text and then
 refuses every one of them. MSL 3.0 requires macOS 13 at runtime. Reaching
@@ -180,8 +214,14 @@ disappointing GPU result. The HIP port's gfx1103 iGPU did comparable work in
   configurations** (rho and ECM x 3-limb and 4-limb). 37 is what `cofcheck.sh`
   pins and what las finds at this q.
   `make -f Makefile.metal argbufcheck` — the `cofq_t` argument-buffer
-  mechanism, proven with a negative control.
+  mechanism, proven with a negative control. (Since 2026-12-13 `cofq_t` no
+  longer uses it -- see below. The gate binds by hand and calls
+  `mtlUseResource` itself, so it covers the residency mechanism; the
+  `mtl_argbuf_t` type now has no callers and no gate.)
   **The device side of the port is COMPLETE: 84 kernels in one metallib**
+  (Phase 6's count; the unified tree has ~160 kernel entry points, plus
+  `cofac_arith_msl.h` among the generated headers -- `psocheck` builds every
+  pipeline state)
   across `bench_kernels.metal`, `td.metal`, `fbgen_gpu.metal`, `cofac.metal`
   and `scan.metal`, every translation unit compiling with zero errors. MSL
   copies of the shared arithmetic headers are generated from the untouched
@@ -209,9 +249,16 @@ threadgroup array, does improve at 14 exactly as predicted (136 vs 148 ms) —
 the two halves of the sieve want opposite things and apply is the bigger one.
 Dropping the copy was worth **-4.2% on apply** on its own (three runs each way,
 non-overlapping ranges), and the host-side length now has ONE definition,
-`mtl_apply_smem()` in `metal_rt.h`, because three copies of it existed and a
-threadgroup length that disagrees with the kernel is a wrong answer, not a
-compile error.
+because three copies of it existed and a threadgroup length that disagrees
+with the kernel is a wrong answer, not a compile error. That definition was
+`mtl_apply_smem()` in `metal_rt.h`; **since unification it is upstream's
+`k_apply_smem()` in `bench_kernels.cu`, and `mtl_apply_smem` is gone.**
+
+**Re-measured after unification (2026-12-14): 13 still wins.** `k_apply` has
+no LUT now (records carry `logp`), but the default `--tiny-table` adds 208 B
+past the cells, so region 14 asks for **32,976 B and is refused**. With
+`--no-tiny-table` it is exactly 32,768 B and runs, and is **+7.2% wall
+(apply +33 ms/q)** against region 13 on the A1 band. Same cliff, same answer.
 
 **Below 13 everything is worse (plan 8e).** Regions below 13 are monotonically much worse: apply is
 349.6 ms at 13 and 1497.8 at 10, fitting `182.3 ms + 20.07 us per region`
@@ -243,7 +290,15 @@ ordering and shuffle semantics but not this.
 verdicts differ from `prp.cuh`'s own fp64. The soft-float path is ruled out of
 the remaining candidate-count problem.
 
-**The `cofq_t` argument buffer is wired but NOT yet exercised.** `run_cofac`
+**[SUPERSEDED 2026-12-13: `cofq_t` is now bound BY VALUE** as
+`mtl_argbytes_t<sizeof(cofq_dev_t), 17>` (`cofq_arg_t`): `setBytes` at encode
+time plus `mtlUseResource` on its 17 pointers. A shared argument buffer is
+read at EXECUTION time, so two host threads under `--cof-async` could rewrite
+it under a queued launch. `metal_rt.h` says to prefer `mtl_argbytes_t`
+whenever the struct fits in 4 KB; `mtl_argbuf_t` remains for larger ones.
+Every `--cofactor` pipeline run exercises the by-value path end to end
+(`validationcheck`, `cbtimecheck`, the 288-q bands, `cofcheck.sh`).**]** The original
+note: **The `cofq_t` argument buffer is wired but NOT yet exercised.** `run_cofac`
 never reaches `k_cof_enqueue` or `k_rel_pack`; `cofcheck.sh` will be the first
 thing that runs them. Pass such a struct as `mtl_argbuf_t` — it binds the
 buffer and calls `mtlUseResource` on every pointer inside in one step, so a
@@ -308,6 +363,15 @@ call site cannot do one and forget the other.
   `--slab-j` is given or the geometry is below the trigger — which is also why
   `cofcheck.sh` is undisturbed.
 
+  **SUPERSEDED 2026-12-13: upstream's own calibrator (`slabcal.cuh`, 101cbfc)
+  replaced this one.** `metal/slab_calib.inc` is deleted and
+  `gen_pipeline_host.py` inlines `slabcal.cuh`. Upstream walks DOWN from the
+  default plan rather than trying three fixed sizes, runs at EVERY geometry
+  (so gates now see probe bands), and declines under `--slab-j`,
+  `--slab-vram` and `--no-slab-calib`. It still keeps 2048 rows/slab (8 slabs)
+  on c183 here. `bench_boinc_progress_suspend` is now upstream's too. See
+  the unified entry's rig notes before injecting faults.
+
   **THE BOINC HAZARD IS REAL AND IS GATED.** A calibration band is one q, which
   reads as 1/1 = 100% done, clamps to 0.99, and — because BOINC reports must be
   nondecreasing — becomes the floor for the whole workunit. The HIP port
@@ -361,10 +425,17 @@ call site cannot do one and forget the other.
   configuration and says **cofcheck.sh skips it on HIP** — this port did not,
   and on Apple silicon the GPU drives the display, so it is a dead session and
   not a failed task. `cofq_init` now REFUSES above `COF_LAUNCH_REFUSE_MS`
-  (10 s/curve), and `cofcheck.sh` asserts that refusal on Metal. **Do not
+  (10 s/curve; **since 2026-12-13, 10 s of estimated work per LAUNCH**, i.e.
+  curves x one curve x (L/3)^2 above 3 limbs, also enforced in `run_cofac`;
+  the 320,000-step / 15.9 s figures are D=30-era), and `cofcheck.sh` asserts
+  that refusal on Metal. **Do not
   remove either.** The threshold is a judgement: 3.6 s and 6.9 s launches run
   fine here, 15.9 s kills the box, and nobody has measured the real line.
 
+  **[DROPPED 2026-12-13, kept as history.** The unified build follows
+  upstream's schedule (`COF_AUTO_CURVES` 8 x 4 rounds) for byte-identity with
+  CUDA, and upstream's per-side default B1 is tiny (c183: 140 / 280), so a
+  default launch is ~0.1 s. Nothing below derives curves any more.**]**
   **CURVES-PER-ROUND IS NOW DERIVED, NOT PINNED (plan 8n).** When
   `--ecm-curves` is not given and both sides are ECM, the build aims at **2
   curves per round** and raises rounds to keep the caller's total curve budget.
@@ -397,6 +468,10 @@ call site cannot do one and forget the other.
   past the point where effort buys anything, at 2.3x the cofactor cost; B1
   32000 is 64x past it at 20x the cost. **That is why every sigma comparison
   came back identical**: ECM was running far beyond its binding constraint.
+  **[Moot since 2026-12-13:** upstream now derives per-side B1 140 / 280 on
+  c183 (B2 = 30*B1), at or below the knee this table measured. Not directly
+  comparable (one B1 for both sides here), and the unified band's 12-relation
+  loss comes from B1, curve count and the abort rule together.**]**
 
   **B1 IS DELIBERATELY NOT CHANGED.** It comes from `cof_auto_b1`, shared by
   every port, so moving it is a CUDA+HIP+Metal decision about the mathematics,
@@ -430,7 +505,12 @@ call site cannot do one and forget the other.
   launch bound needs more rounds of fewer curves as B1 grows: at B1 8000,
   2c x 96r against 8c x 24r is **launch 4155 -> 1594 ms, cofac/q 765 -> 596,
   identical relations**. `--ecm-curves` is now bounded at 994 too — sigma
-  blocks are 1000 wide, so more repeats the next round's sigmas.
+  blocks are 1000 wide, so more repeats the next round's sigmas. **Corrected
+  2026-12-13: the bound is 1000, not 994** (`sigma = c0*1000 + cv + 6` with
+  `cv < curves` overlaps the next block only past 1000; the old arithmetic was
+  off by six), and it applies only when a side uses ECM -- it was refusing rho
+  runs. `make -f Makefile.metal curvescheck` asserts 1001 refused under ECM and
+  ignored under rho.
 
   **The cofactor grid is now sized from the work (plan 8j):**
   `max(multiProcessorCount * 6, ceil(CQ_FLUSH / threads))` = 512 blocks here,
@@ -461,6 +541,8 @@ call site cannot do one and forget the other.
   1,852 records leave even a 60-block grid oversubscribed. **Flatness measured
   on a starved stage says nothing about the stage when fed.**
 
+  **[Pre-unification: on the unified A1 band the cofactor device time is ~32
+  of ~365 ms/q.]**
   **The cofactor stage is ~39% of wall at a production band size, and is
   SMALLER than the sieve (464 vs 537 ms/q).** The 59% figure below came from a
   one-q band and is an artifact: `CQ_FLUSH` is 131,072 records (~67 special-q)
@@ -475,6 +557,8 @@ call site cannot do one and forget the other.
   leaves the launch's cost unchanged (1508 -> 1540 ms). Grid shape cannot
   shorten a dependent chain, so do not spend effort there; the levers are
   `--ecm-curves`/`--ecm-b1`/`--cof-rounds`, which change the mathematics.
+- **[8q/8r describe the pre-unification `k_td`; unification rewrote TD and
+  norms+TD fell 26.5 -> 17.0 ms/q on A1. No CUDA ratio re-measured.]**
 - **TD tuning (plan 8q): the cause is found, and no knob helps.** TD is the
   port's worst stage at 7.03x CUDA. Three theories measured and REFUTED:
   `BN_LIMBS` 12/8/7 (128.1/130.0/129.0 ms — no effect), `TD_TILE`
@@ -930,7 +1014,12 @@ any other source; edit the source, and update the generator only if you intend
 to regenerate.
 
 **Two conventions the rest of the port depends on** (plan Phase 3):
-- CUDA kernel parameter *i* becomes MSL `[[buffer(i)]]`, same order.
+- CUDA kernel parameter *i* becomes MSL `[[buffer(i)]]`, same order --
+  **except from `MTL_TAIL_INDEX` (30) on**, since 2026-12-13: those arguments
+  are fields of one struct at `buffer(30)` (`portlib.tail_struct`; `k_apply`
+  is the case), pointers travel as `mtlDeviceAddress` values made resident
+  with `mtlUseResource`, and neither the nil-mask nor the null refusal covers
+  them (a null field is address 0, as on CUDA).
 - A templated kernel is reached through `[[host_name]]` named *base, then each
   template argument, joined by `_`, bools as 0/1*: `k_td<1,0,0,false>` is
   `"k_td_1_0_0_0"`.
@@ -1041,7 +1130,8 @@ really do cover every autorelease); `NSZombieEnabled=YES` → **0** messages to 
 deallocated object (nothing over-released). Plus a static audit of all 17
 ownership sites.
 
-**Reviewed, no findings:** `metal/slab_calib.inc` — `g_runlog_quiet` and the
+**Reviewed, no findings:** `metal/slab_calib.inc` (deleted 2026-12-13 for
+upstream's calibrator) — `g_runlog_quiet` (removed with it) and the
 BOINC suspend are both reset unconditionally, the dispatch matches
 `run_pipeline`'s own `cplan.enabled` branch, and post-clamp `cplan.jmax` is what
 is reported and reused. Carried minor: `mtlEventSynchronize` uses `e->cb` after
@@ -1110,6 +1200,11 @@ nine files found **nine** CUDA-named messages: 1 in `boinc_support.cpp`, 6 in
 **4 in `fbgen_gpu_metal.cpp` — which runs on every production task** that
 supplies no `--fb1`. All now say Metal; the scan reports **0 remaining**, the
 sole exception being the env-var name `CUDA_SIEVE_METAL_DEVICE`.
+**That exception was itself a defect, removed 2026-12-13:**
+`CUDA_SIEVE_METAL_DEVICE` was a rename of `CUDA_VISIBLE_DEVICES` inside an
+out-of-range message, and nothing reads it, so the message pointed an operator
+at a setting with no effect. Metal has one device and no visibility mask; the
+clause is gone (`gen_bench_main.py`, "names with no Metal analogue").
 
 **Measuring-rig note:** the first post-sweep 288-q run took **17m48s** against
 the usual ~3m35s; re-run immediately, **3m39s with identical relations**. It
@@ -2161,6 +2256,14 @@ a real untried optimisation here and was **deliberately not adopted silently**:
 it is a performance change and wants measuring on this box. The clamp does not
 bind at this build's default `--threads 256`.
 
+**[REVERSED 2026-12-13: `__launch_bounds__(N, M)` is now TRANSLATED**, N to
+`[[max_total_threads_per_threadgroup(N)]]` on all 9 `k_cofac`/`k_cofac_ecm`
+instances, for a CORRECTNESS reason this note could not have seen: stage 2's
+`s_bx` baby table is striped by `COFAC_THREADS_MAX`, so a threadgroup over 256
+would read another thread's X-coordinates and miss splits with no fault. CUDA
+refuses that launch; now the PSO's max is 256 and `metal_rt` fails closed
+above it. The register-allocation side of the hint is still unmeasured.**]**
+
 **THE NEAR-MISS: a kernel count went 9 -> 8 and nothing failed.**
 `gen_cofac_host.py` strips `__global__` definitions out of the host file with
 `(?:template<...>)?__global__\s+void\s+\w+\s*\(`. Upstream's new shape puts
@@ -2286,6 +2389,14 @@ bound, which cannot climb from the floor (the opening launch measures ~125 ms
 against a 100 ms threshold), so the gate is 0.6x now -- and every growth step
 is computed to land at 0.8x the bound, so no step can be PREDICTED over it.
 
+**Changed 2026-12-13: growth now aims at HALF the bound
+(`COF_CHUNK_GROW_AIM_MS`); descent still aims at 0.8.** At `--ecm-b1 2000`
+the launch is superlinear near full lane occupancy -- 3,584 -> 4,981 records
+took it from ~230 to 439 ms -- so a 0.8x aim overshot, descended, and would
+have grown back: a two-flush oscillation. The 0.6x growth gate is gone too
+(the aim is the gate), and any in-bound launch now lifts a park, which used
+to outlive the contention that caused it.
+
 ### Verified
 
 `cofcheck.sh` **62 PASS / 0 FAIL** (54 before the rebase, 55/4 mid-fix).
@@ -2370,6 +2481,10 @@ GPU wait, and there is no overlap to be had. Releasing the lock across the
 wait is a real optimisation and a lifetime-sensitive change to the file 9z-b
 was written about; it should be measured, not assumed.
 
+**[SUPERSEDED 2026-12-13: `--bucket-resieve`, `--no-bucket-resieve` and
+`--dual-bucket` no longer exist; upstream replaced the bucket resieve with
+`--resieve-scan` (on). `--fill-rows` 0 is still this build's default,
+re-measured at +5.4% for 4.]**
 **THESE ARE THE METAL DEFAULTS NOW** (changed on request, 2026-10-16, after
 first shipping them as job settings). `cfg.bucket_resieve` is 0 and
 `cfg.fill_rows` resolves to 0 at EVERY geometry in this build, against
@@ -2524,6 +2639,17 @@ Monitor tool, never on a duration.
 
 ## Rebase, 2026-10-16: D=210, and a cost model that kept its units' NAMES
 
+**[SUPERSEDED IN PART 2026-12-13.** Unified `main` reverted stage 2 to
+**D=60, NBABY 8, defined in `cofac.cuh`** (not `bench.h`); there is no
+`ECM_GEOM` block any more; the constants reach `cofac.metal` verbatim inside
+the helper region `gen_cofac_metal.py` extracts from `cofac.cuh`. The "no hand-copied `CF_ECM_*`" assert below still holds. The NBABY/4
+weighting still holds in principle: pairs scanned ~ B2*NBABY/D gives 0.133
+per unit of B2 at D=60, the same as D=30. The refusal now multiplies by the
+round's curves and by (L/3)^2, so B1 200000 at the default 8 curves is
+refused rather than run. `COF_S2NV_WATCHDOG_WARN` was replaced upstream by a
+B2-based `COF_S2_B2_WATCHDOG_WARN` (600,000), which closes the upstream
+observation at the end of this section.**]**
+
 Four upstream commits (`00e2c8a` `--instances auto`, `0e98c00` **ECM stage 2 at
 D=210**, `9479e2d` PRAC parked in the attic, `924e62b` review fixes). Only the
 stage-2 geometry reaches deep into this port, and it did so twice -- once
@@ -2540,7 +2666,8 @@ replaced by a comment forbidding their return. Verified by the device reporting
 at the parity q. **"Lift by name, never retype" is in this file twice already;
 it is cheap to say and apparently easy to walk past.**
 
-**`--instances auto` is forced to 1 on Metal**, with a warning. Nothing in the
+**`--instances auto` resolves to 1 on Metal; an explicit `--instances N` runs
+and warns** (still true after unification). Nothing in the
 port has ever been exercised with concurrent host threads driving `metal_rt`
 (see below), so adopting upstream's default here would ship an untested
 concurrency surface.
@@ -2928,6 +3055,12 @@ has "BOINC suspend" in its own commit title.
 
 ## Fixing the handover barrier's error path (2026-10-17)
 
+**THE CODE THIS SECTION DESCRIBES NO LONGER EXISTS HERE (2026-12-13).**
+Upstream `e8480db` carries its own handover barrier, so the Metal insertion,
+`bar_rc` and `PIPE_BARRIER_FORCE_FAIL` are gone and `gen_pipeline_host.py`
+asserts upstream's barrier is present. The section is kept for the finding
+(a sticky `thread_local` error does not cross threads), which still holds.
+
 The sixth review left this open because the toolchain was unbuildable. With a
 working toolchain the path was forced, and **the measurement moved the
 severity in both directions at once.**
@@ -3053,6 +3186,12 @@ Two changes, and the second matters as much as the first.
   AUTO on purpose: `--slab-j 2048` SUPPRESSES `k_resieve_rows` on this job, so
   pinning it -- which this file elsewhere tells you to do -- would have made
   the arm vacuous. Two q, because one q does not reach the row tier either.
+  **[2026-12-14: no longer true on the unified tree** -- pinned, the arm
+  still dispatches `k_resieve_rows` 16 times. The arm now ASSERTS, under
+  `CUDA_SIEVE_METAL_CBTIME=1`, that `k_fill_rows_*` and `k_resieve_rows_*`
+  dispatched, with slab calibration declined so every dispatch in the log is
+  the real band's (`--no-slab-calib` keeps the same 2048-row plan). Control:
+  the same command with CBTIME on and no `--fill-rows` has neither name.**]**
 - **The PASS condition is no longer the relation count alone.** It was
   `total relations == 37`, and this very bug produced the right relations
   anyway. A gate that only counts relations passes the bug it is named for.
@@ -3116,6 +3255,10 @@ where the data is present. Drift-ledger row added.
 difference between an assertion that runs and one that does not, and it was
 invisible from the gate's own output, which said `ok`.
 
+**[2026-12-14: on the unified tree `--slab-j 2048` no longer suppresses
+`k_resieve_rows` -- 16 dispatches pinned -- so the reason below is history;
+leaving the plan on auto is still right, since fillcheck is an identity gate,
+not a throughput one.]**
 **The target does NOT pass `--slab-j`**, and the comment there says why: it
 would suppress `k_resieve_rows` on the c183 job and make exactly the arms that
 caught the seventh review's bug vacuous. This file's standing advice to pin
@@ -3126,17 +3269,374 @@ here.
 rather than failing -- a gate that fails for missing DATA gets ignored, and
 then it is not a gate. It is reported, so it cannot pass quietly either.
 
+## Rebase onto the unified `main`, 2026-12-13/14: the largest yet
+
+Upstream rebuilt `main` around Kyle's record format and replayed the user's
+work on top. The port followed in two steps: the 101 Metal-port commits onto
+`42d7a52` ("--sym", 2026-12-10), then onto `101cbfc` (slab calibration, the
+one commit that landed meanwhile). About 12,000 inserted lines across every
+generator input: records carry `offset | logp << 16` (so `k_apply` has no
+LUT), row-class bucket addressing (`bklay_t`), per-side ECM configuration, a
+new `cofac_arith.cuh` with CUDA-only PTX specialisations, `tuned.c`,
+`vram_model.h`, `sym.c`, and 63 kernels, 25 of them templated. Branch
+`metal-unify`; `metal-port` was left untouched as the baseline.
+
+### What failed loudly
+
+The cofactor generator and all four host generators failed on their anchors,
+which is the system working (the fbgen generators ran clean). `td.metal`
+generated, then came out with 18 compile errors, all diagnosed before any was
+fixed. Apple's shader
+compiler service **crashed** (`XPC_ERROR_CONNECTION_INTERRUPTED`) specialising
+four pipeline variants of three kernels (`k_record_scan` without `npair`,
+`k_record_scan_u2` likewise, two `k_fill_atomic<4,*,1,0>` without `index`)
+with a buffer declared absent that the body writes through unconditionally;
+the new `psocheck` found that, and nothing short of building every pipeline
+state would have.
+
+### What would have failed silently
+
+Each of these compiled, and most produced plausible output.
+
+1. **The optional-buffer tables were stale on the DEFAULT path.**
+   `k_gather_ab`, `k_scatter_sel`, `k_resieve_scatter_coarse` and
+   `k_cand_stats` are passed null in every band, and the hand tables did not
+   list them: an undefined read before this work, a refusal at q 1 after it.
+   Each kernel generator's hand `OPTIONAL_BUFFERS` table is now CHECKED BOTH
+   WAYS against a derivation (`derive_optional_buffers`: a parameter the body
+   null-tests, or that any launch in `bench/*.cu|cuh` may pass null, following
+   literals, casts, ternaries, locals, defaults and callers to depth 4). Of
+   the 27 parameters the derivation flagged, 4 really are optional; 22 more
+   (16 GUARDED by a launch-site condition that implies allocation, 6 UNREAD
+   by the template instances that receive null) sit in a `NOT_OPTIONAL` table
+   with their reason, asserted still derived. The 27th, fbgen's
+   `k_mark_composites` `base`, is GUARDED but outside the check, because
+   fbgen is not generated through it. Every verdict adversarially
+   re-verified.
+2. **`prp_msl.h` had a dead branch.** `m_sprp2_mz` sat under `__CUDACC__`,
+   never true in MSL, while the kept device branch called it.
+3. **`__ballot_sync` dropped its mask.** True of every call site once; td's
+   new width-G group ballot would have let one group's overflow mark another's
+   hits. The compat ballot ANDs with the mask now, and `__all_sync` /
+   `__any_sync` are built on it.
+4. **An occupancy model changed the cofactor schedule.** Counting static
+   threadgroup memory made `k_cofac_ecm<3,1>`/`<4,1>` report one block per
+   core, which quietly switched c183's stage-2 sides from mixed width to
+   UNIFORM4. Reverted: a model whose premise a probe contradicted does not get
+   to pick the schedule.
+5. **41 launches named a kernel `"\"k_x\""`**, failing closed only when first
+   run. `namecheck` now asserts every name the host can request exists in the
+   metallib, including token-pasted ones.
+6. **The 9z-c width class**: a `bool` bound at an `int` parameter
+   (`k_cof_selflags`). Now refused twice over: textually in portlib (which
+   has false negatives) and by `static_assert` in `metal_rt.h` for any
+   argument under 4 bytes. **Still NOT caught: a 4-byte argument at an 8-byte
+   parameter** (int -> int64_t, the original 9z-c case), which needs the
+   parameter's type at the launch site; the sites cast explicitly, and only
+   the validation layer would see a miss.
+7. **The per-launch `mtlStreamFlush` named the wrong stream** once cofactor
+   launches took a `stream` argument: the same class as the one-word bug that
+   crashed WindowServer on 2026-10-15, caught in review this time, before any
+   band ran. It flushes the launch's own stream, asserted.
+8. **The refusal bounded ONE curve** while a record now runs a round's whole
+   budget (8 curves) in one launch, so `--ecm-b1 100000` would have passed at
+   ~35 s. It bounds curves x one curve now. Estimates (from a 1 ms-threshold
+   test build): the default ~0.1 s; cofcheck's `--ecm-b1 2000 --ecm-curves
+   48` 4.4 s (runs, as cofcheck requires); **`--ecm-b1 32000` ~11.4 s,
+   REFUSED** -- 8n used to derive 1 x 48 for it, so pass `--ecm-curves 1
+   --cof-rounds 48` explicitly; `--ecm-b1 100000` ~35 s, refused. The
+   estimate errs high by up to G (8x) at small slices, which is the direction
+   a guard should err.
+9. **`--no-smallsieve` was refused at launch**, and `k_td_record_warp`'s
+   `sm`/`sm_fast` are null for a side with an empty line-sieved FB. Both
+   optional now; the second is compiled and `psocheck`ed but no gate reaches it.
+10. **`fbcheck` compared against whatever `./fbgen` lay in the tree** (one
+    from 2026-09-16). It now builds its own CPU reference from current sources.
+
+The kernel transforms (`inline_lambdas`, return-to-break, the shadow and
+capture scans) went through three adversarial rounds. None found wrong output
+in the tree, all found holes in the guard rails, and the second showed the
+shadow scan cannot be made sound by more regex. **`shadowcheck` is the sound
+check** (`-Wshadow -Wuninitialized` on each TU, classified against the inlined
+regions); the scanner is an early warning.
+
+### What it took, briefly
+
+- **One kernel emitter** in portlib for all three kernel generators; td's
+  private copy had drifted.
+- **`mtlKernelName`** for every templated launch, instances derived from what
+  the host can request.
+- **A tail struct** at `buffer(30)`: `k_apply` has 32 arguments against
+  Metal's 31 bindings.
+- **Address spaces inferred** from call sites to a fixpoint, for pointers
+  and references; the remaining `HELPER_SPACES` entries (bench_kernels, td)
+  are cross-checks that fail on disagreement.
+- **`metal_rt` refuses a null passed for a buffer the kernel uses**, by
+  binding reflection, for bindings 0..29 of every launch. Tail-struct fields
+  are excluded by construction (a null is address 0, as on CUDA), and tail
+  POINTERS must be made resident with `mtlUseResource` -- see "Residency".
+  A nil read measured 0 on this M3 but is undefined.
+- `cofq_t` is bound **by value** (`mtl_argbytes_t`), closing the two-thread
+  race on the shared argument buffer.
+- **Metal-only `cofq_t` fields (`portlib.COFQ_METAL_FIELDS`) and `mix_seen`
+  are copied back in `cofa_wait`.** Under `--cof-async`, the default, the
+  controller's state used to reset every flush. `mix_seen` is guarded
+  `#if CF_LMAX >= 4`, asserted against `cofac.cuh`'s own guard. Steering is
+  upstream's corrected shape at Metal's 400 ms bound (scale from the slice
+  that ran, park on the affine proof, park in place) with growth capped at
+  2x the measured slice per flush; the valve keeps only its ceiling.
+- **`__launch_bounds__` is translated, not stripped** (reversing the
+  2026-09-16 note): see the correction there. Stage 2 uses CUDA's `s_bx`
+  threadgroup branch, 16/24/32 KB at L = 2/3/4 -- **exactly Apple's 32 KB
+  ceiling at L = 4**, one threadgroup per core, the region-14 cliff again.
+  Its two value-returning lambdas are hoisted to file-scope templates (the
+  general `inline_lambdas` handles void lambdas only). The thread-local
+  `#else` branch is the untried alternative; `psocheck` fails if a geometry
+  change pushes the table past the ceiling.
+- **Per-card defaults resolve to the generic path.** `metal_rt` reports
+  `prop.major = minor = 0` and `l2 = 0`, so `tuned_card_defaults` turns on
+  none of the NVIDIA-specific paths. `MaxThreadsPerMultiProcessor` answers
+  the per-threadgroup 1024, and `mtlOccupancyMaxActiveBlocksPerMultiprocessor`
+  is a MODEL (thread term from the device ceiling, static threadgroup memory
+  not counted -- see item 4), not a measurement.
+- **Metal's `simd_shuffle*` reject 64-bit lanes.** `__shfl_xor_sync` (the
+  only 64-bit use, `k_cofac_ecm`'s group sum) goes through `cu_shfl_xor`'s
+  ulong/long overloads, which shuffle `as_type<uint2>`: 2,240 device checks,
+  0 mismatches, and a control that fails 1,024. The other shuffle macros have
+  no 64-bit form; a 64-bit argument there fails to compile. The compat shuffles and votes as a whole were checked against
+  a C++ port of PTX's `shfl.sync` pseudocode (28,064 checks, 0 mismatches;
+  the pre-fix header gave 2,920). That probe is NOT a Makefile gate.
+  `__shfl_xor_sync` drops CUDA's width argument, exact for every call in the
+  tree because every lane mask is below the width; width-G shuffles assume
+  whole groups are converged at the call.
+- Upstream absorbed three things this port had done alone: **slab
+  calibration** (`slabcal.cuh`; `slab_calib.inc` deleted), the **handover
+  barrier** (`e8480db`; `bar_rc` gone) and `bench_boinc_progress_suspend`.
+  **8n is dropped**: the port follows upstream's curve schedule for
+  byte-identity.
+
+### Gates
+
+**21 Makefile gates green, `cofcheckgate` 120 PASS / 0 FAIL, zero generator
+drift.** New:
+- `psocheck` builds every pipeline state with all optional buffers bound and
+  with none, failing on a pipeline failure, SIMD width != 32, static
+  threadgroup memory over the limit (control: 32,768 B passes, 32,772 fails)
+  or max threads below 256; `--only SUBSTR` bisects.
+- `namecheck`: every kernel name the host can request exists in the metallib
+  -- 163 names, including fbgen's token-pasted `LAUNCH_FIXED`/
+  `LAUNCH_GENERIC` and `metal_scan.cpp` -- and it fails on any
+  `mtlKernelName` call portlib cannot parse.
+- `shadowcheck` (above).
+- `curvescheck`: `--ecm-curves 1001` refused under ECM and ignored under rho.
+  It deliberately does NOT run the accepted edge, 1000: at G = 1 that is ~7 s
+  in one launch, which the 10 s refusal admits.
+- `classifycheck` gained an arm that reaches `mz<4>` and the m128 fallback.
+  Its coverage floors prove the INPUTS reach each width, not which width the
+  device took.
+- `validationcheck` runs five arms, and its row arm now asserts from
+  `CUDA_SIEVE_METAL_CBTIME` dispatch names that `k_fill_rows`/`k_resieve_rows`
+  actually ran (added 2026-12-14, with slab calibration declined in the two
+  row arms so the log holds only the real band; control fails).
+- `msgcheck` now maps each `BENCH_CPUOBJ` object to its source; it had
+  missed `tuned.c` and `sym.c`. `fillcheck` and `cofcheckgate` first failed
+on gate assumptions, never on a product defect: they relied on upstream's
+defaults (region 14, `--apply-threads 512`, `--fill-rows 4`), and on GNU
+`wc`. The two shared scripts now name upstream's setting where an arm needs it.
+**The setting-naming edits are empty on CUDA by construction; the `tr -d ' '`
+on four `wc -l` results runs on CUDA too and is inert on GNU `wc`. None of it
+has been run on a CUDA build** (drift ledger, plan §9).
+
+### The band: byte-identical to a Tesla T4
+
+**The handoff's band command was not upstream's A1 band, and the first run
+"mismatched" for that reason alone.** A1 is `--pipeline --cofactor --poly
+../oracle/input.job --fb1 ../oracle/c183.fb1 --logI 15 --qrange 120000000:
+--nq 288` (`calibcheck.sh`'s `JOB`), whose job
+file derives allowances 93.57 / 61.50. The port's historical band passes
+`--allowance 101.6 --allowance0 68.1`, a looser sieve with different
+survivors.
+
+| band | relations | sha256 | enqueued |
+|---|---|---|---|
+| A1 | **13,438** | `51d61b757026636766e789985c042f177b7c3ae522ad14d3051e214881f8bcf4` | 562,480 |
+| historical (c183.poly, 101.6/68.1) | **13,473** | `72c34e5faec34442115a3b1ba3df309e49877eddb33de92d9e8473da4f419a66` | 564,696 |
+
+A1 matches upstream on both records it keeps: `MERGE_PLAN.md`'s A1 row
+(13,438, prefix `51d61b7570266367`) and `101cbfc`'s Tesla T4 run of current
+`main` (13,438, `51d61b757026`). Upstream keeps only prefixes, so the full
+hash above is the first on file. The historical band's 564,696 enqueued is Phase 7's number, so the sieve
+and TD did not move on it; 13,485 -> 13,473 is upstream's cofactor science.
+Both: zero command buffers over 400 ms.
+
+`validationcheck` regenerated `oracle/c183.fb1` through its make rule along
+the way; it hashed `b4534cb6…`, the manifest hash.
+
+### Benchmark against `metal-port` (10-core M3, fanless, Xcode 27.2)
+
+A1, `--slab-j 2048` pinned on both, alternated B U B U B U:
+
+| ms/q | `metal-port` e44b2cc | unified |
+|---|---|---|
+| wall/q | 512.09 [510.7-513.8] | **365.40** [363.5-367.3], **-28.6%** |
+| fill | 95.0 | 112.0 (+18%) |
+| apply | 212.5 | 154.0 |
+| resieve + scatter | 46.1 | 26.6 |
+| norms + TD | 26.5 | 17.0 |
+| cofactor device | 76.8 | 32.2 |
+| relations | 13,450, `e5f0a94b…` | 13,438, `51d61b75…` |
+
+The baseline was built fresh in a worktree with `HAVE_BOINC=0`, NOT the
+staged interim release (`~/code/dist/20261213-e44b2cc/`, `HAVE_BOINC=1`,
+unsigned). **Relations per second +40%.** Three caveats travel with that number:
+- **About 30% of the gain is upstream's cheaper cofactor science** (B1
+  140/280, 8 curves, the abort rule) and belongs to unification, not to Metal
+  tuning. It costs 12 relations: the unified set is a **strict subset** of the
+  baseline's (13,438 shared, 12 baseline-only, 0 unified-only), matching side
+  1's split count 14,256 -> 14,244. Sieve and TD alone are ~20-22% faster,
+  from an additivity model.
+- Stage rows are not comparable across the builds where accounting changed;
+  the device rows above are.
+- One fanless M3, one job, logI 15. Same-binary drift later reached ~8%;
+  even the worst unified run beat the best baseline run by 22.5%. The first
+  run of each build was on battery (`pmset -g log`); balanced, under 1%.
+
+**How "clean" was decided, which is the reusable part.** On this box a
+run's own stage times are the best contamination index: transform + plattice
+(~10.6 ms/q) and cofactor device (~32.3) are stages no arm in the sweep
+touches, so a run where they rose (to 12.4 and 34-38) was disturbed,
+whatever its wall says. One episode rose 5-12% and ended abruptly under
+unchanged load, which is interference rather than throttling. Read only clean
+runs, pair each arm with neighbouring defaults, and check AC power with
+`pmset -g log`.
+
+**Defaults re-measured** against a clean default of 363.9 ms/q (sd 0.6):
+region 14 (`--no-tiny-table`, the only way it fits) **+7.2%**; `--apply-threads
+512` **+17.7%**; `--fill-rows 4` **+5.4%**; sparse apply at 512 +3.7%;
+`--no-resieve-scan` +4.2%; `--no-norm-gate` +3.0%; `--no-fill-gate` ~+7.6%
+(no clean run, and a composite: it also disables s0-dyn, the norm gate, the
+resieve scan and u2, so the direction is firm and the size is not);
+`--no-tiny-table`, `--no-fill-u2`, `--no-fill-skip57` neutral. Every arm of
+47 runs gave `51d61b75`. `--bucket-resieve` no longer exists (`--resieve-scan`
+replaced it).
+
+### `--fill-s0-dyn` defaults OFF here (user decision, 2026-12-14)
+
+The one default that lost: off is **-3.1% wall, fill -11%**. The likely
+reason is read, not measured: upstream sizes `k_fill_s0_dyn` as `nsm * (maxthr
+>= 1536 ? 8 : 4)`, and `metal_rt` answers MaxThreadsPerMultiProcessor with the
+per-threadgroup 1024, so side 0's fill gets 5,120 threads against
+`k_fill_atomic`'s 147,456. The confinement exists so TD can co-reside, which
+nothing has shown to pay on Metal. Changed in `gen_bench_main.py` (asserted
+replace; `--fill-s0-dyn` still turns it on), so no CUDA file moved.
+
+**The flip removed `k_fill_s0_dyn` from every gate's default path**, and its
+`_1_0` form from all coverage. `validationcheck` gained two arms that reach
+`_1_1` and `_1_0`, assert from the banner that each variant actually RAN, and
+`cmp` each against its `k_fill_atomic` twin. The default arm must now show
+uint2 `k_fill_atomic` (`4_1_1_1`, the production side-0 kernel), so memory
+pressure refusing uint2 is a visible failure rather than narrower coverage.
+After the flip: two A1 bands at `51d61b75`, **353.8 ms/q** (-2.8% on the
+363.9 clean default), gates green.
+
+Upstream's `s0_grid_timed` guard is dropped on purpose, so `--fill-blocks` /
+`--fill-threads` and any saved tuned entry now move side 0 too (speed only).
+Upstream's comment just above the replaced block still describes its
+per-card rule; the inserted comment corrects it.
+
+### Open
+
+- **`SLAB_PERF_REGIONS` 8192 is still overridden** here. Upstream's
+  calibrator walks DOWN from the default plan, so the upstream default might
+  find the same plan from the top and retire the `slab.h` ledger row. Not
+  measured; mind memory on an 8 GB M1.
+- **The refusal's 0.0413 ms constant predates PRAC and D=60**; it should err
+  high, and it still refuses B1 400000, but it was not re-measured. It also
+  admits `--ecm-curves 1000` at G = 1, ~7 s in one launch, 17x the 400 ms
+  policy: a decision, not an oversight to fix silently.
+- **No Metal gate exercises the chunk steering.** `gen_chunksim.py` lifts
+  upstream's controller, not this one.
+- **Upstream defects to report**, not fixed in shared code: `cofa_wait` copies
+  back neither `width_prev_valve` nor `mix_seen` (log noise, weaker valve
+  test); `pay_e14`'s inline flush did not join an in-flight `--cof-async`
+  flush (joined Metal-side, verified by reading only); a `PIPE_CK` failure
+  jumps to `done:` without joining one either (error path only).
+- `--tiny-table`'s 208 B take apply from two threadgroups per core to one,
+  yet removing them is neutral. A table that fit under 16,384 B might pay.
+- **The s0-dyn explanation is unmeasured.** The discriminating run is
+  `--fill-blocks 40 --fill-threads 128` (`k_fill_atomic` at
+  `k_fill_s0_dyn`'s thread count). Those flags now move side 1's fill grid
+  too, so read side 0's fill alone or account for side 1.
+- **The occupancy model is unmeasured**, and whether to count static
+  threadgroup memory in it is owed a measurement, not a correctness fix.
+- **Stage 2's thread-local baby table** (the `#else` branch) is unmeasured
+  against the 32 KB `s_bx` table.
+- **portlib still has two launch parsers** (`rewrite_launches` does not use
+  `_launch_at`), against this file's one-copy rule; and `_scope_over` is not
+  exact for a brace duplicated across `#if`/`#else` arms (`shadowcheck` is
+  the backstop).
+- The compat shuffle/vote probe (28,064 checks) is not a gate.
+- The 2026-12-13 grow-aim data, for whoever revisits steering: launch time
+  rises monotonically with the chunk (no plateau), with a ~1.3x step at each
+  G boundary
+  (`k_cofac_ecm_3_1`: 1024 16.9 ms, 2560 32.2, 2688 39.9, 5120 61.0, 5248
+  80.1, 15360 146.3). **The round-0/slice-0 bracket read 230 ms in a flush
+  whose worst launch was 274**, so the steering signal under-reads. After
+  the fix: 1792 -> 3004, settled, worst 261 ms, none over 400.
+- Still true from before: no gate or probe has ever run on Apple7/8 (only
+  pre-unification field workunits on M1/M2), the unified build has not run
+  there at all, and `--instances` above 1 is untested.
+
+### Rig notes from this port
+
+- **Run `cbtimecheck` before any long band on a newly regenerated build.**
+  It is the instrument that caught the 2,561 ms buffer on 2026-10-15.
+- **`make` here has 1-second mtime resolution.** For a control, `rm
+  .metal-build/bench.metallib` first, or it may silently not rebuild: that
+  cost one vacuous "PASS". Every generated MSL header must be listed in
+  `MSL_HEADERS` for the same reason (`cofac_arith_msl.h` was missing, and a
+  control silently did not rebuild).
+- **Read the whole gate log, not its tail.** `cofcheck.sh` had 14 failing
+  cases, not the 4 first reported from the last lines.
+- Generators run from the **repo root** (`python3 bench/metal/gen_td_metal.py`).
+  There is no standalone `.air` rule; to compile one TU with the Makefile's
+  own flags, take the `-c metal/<tu>.metal` line from `make -f Makefile.metal
+  -n .metal-build/bench.metallib`, swap its `-o`, and run it.
+- **Never `make -f Makefile fbgen` in `bench/`**; see the `fbgen_cpu` rule's
+  comment in `Makefile.metal`. `fbcheck` builds its own CPU reference from
+  the object list lifted from `Makefile`'s `fbgen:` rule (so `sym.o` is in
+  it), and that reference matches the 2026-09-16 one at lim 1e4 and 2e6, so
+  past `fbcheck` results stand.
+- After slab calibration moved upstream, `cofcheck.sh` and `fillcheck.sh`
+  decline it with `--no-slab-calib`. The sixth review's finding that
+  calibration absorbs `CUDA_SIEVE_METAL_FAULT_SYNC` has **not** been
+  re-verified against `slabcal.cuh`, which runs at every geometry: pin
+  `--slab-j` or pass `--no-slab-calib` before injecting faults into the
+  pipeline. The Metal-only BOINC stderr fleet line is kept, re-anchored on
+  `calib_rows`.
+
+### Branches and refs
+
+- `main`'s history was **rewritten** upstream; the old base `dae6cca` is not
+  an ancestor of `origin/main`, and the replay was `git rebase --onto
+  origin/main dae6cca`. `693f3eb` (degenerate-q pass-over) was skipped as
+  already on `main` (`b122f15`).
+- `metal-port` (`e44b2cc`) is 2 commits ahead of `origin/metal-port`
+  (`a061bb1`), unpushed: `693f3eb` and `e44b2cc`.
+- Backups: `metal-port-pre-20261210` (= `e44b2cc`), `metal-unify-pre-101cbfc`
+  (the pre-rebase WIP).
+- An untracked `MERGE_PLAN.md` and `merge-plan-tools/` were moved, not
+  deleted, to `~/code/cuda-sieve-untracked-20261210/`; `main` has its own
+  `MERGE_PLAN.md`.
+
 ## Drift ledger — CUDA-side changes made for this port
 
 **The ledger lives in `bench/METAL_PORT_PLAN.md` section 9, and only there.**
 A copy of it used to sit here and had already drifted to "none yet" while the
 plan carried two rows — precisely the failure the ledger rule exists to catch,
-committed by the ledger itself. Seven rows as of 2026-09-15: `cofcheck.sh`
-(`head -c -1`), `fbgpucheck.sh` (`sha256sum`), `slab.h` (`SLAB_PERF_REGIONS`
-made overridable, default unchanged), `runlog.c`/`.h` (`g_runlog_quiet`),
-`boinc_support.cpp`/`bench.h` (`bench_boinc_progress_suspend`), and
-`cofcheck.sh` again (build detection; the `--ecm-b1 400000` case asserts a
-refusal on Metal), and `td.cuh`
-(`TD_TILE` made overridable, default unchanged). Two of those
-are ports from `hip-port` and are inert unless called, which only the Metal
-build does. Add new rows there.
+committed by the ledger itself. **So this file no longer lists the rows**
+(its list had drifted again, to "seven rows as of 2026-09-15"). As of
+2026-12-14 the shared files that differ from `main` are `bench.h`,
+`boinc_support.cpp`, `cofcheck.sh`, `fbgpucheck.sh`, `fillcheck.sh`, `slab.h`
+and `td.cuh`; `git diff origin/main -- bench/` over those is the check, and
+every hunk must have a row there. Add new rows there.

@@ -143,9 +143,15 @@ fi
 # deriving a B2 past the B2 ceiling. --ecm-b1 accepts up to 1000000.
 #
 # ON METAL THIS IS INVERTED, and it is not a portability nicety. B1=400000
-# derives B2 to 10^7: 320,000 giant steps and 33,860 prime powers, about 15.9 s
-# of work in ONE ECM curve, which at this case's 12 curves/round is a single
-# kernel launch of roughly 190 s. --cof-chunk splits RECORDS and can never make
+# derives B2 to 10^7 and 33,860 prime powers. The giant-step count depends on
+# the stage-2 geometry (320,000 at D=30, 160,001 at today's D=60); the work
+# barely does, because each step scans NBABY residues. Measured on a 10-core
+# M3 at D=210: ~10.4 s for ONE ECM curve. A record runs a round's curve
+# budget (8 by default) inside one launch: back to back at G = 1, spread over
+# up to 8 lanes when few records are live. The Metal refusal assumes G = 1,
+# ~14.6 s/curve and ~117 s/launch, conservative by up to 8x; even one curve
+# is over its 10 s line.
+# --cof-chunk splits RECORDS and can never make
 # a launch shorter than one curve, so nothing in the port can bound it. On a
 # Mac the GPU also drives the display: this took WindowServer down TWICE, both
 # times ~1m47s into this script, on an otherwise idle machine. The HIP port
@@ -450,8 +456,8 @@ else
 fi
 # Guarded: under set -e a sort of a file a refused run never wrote would end
 # the suite here with no FAIL line.
-n0=$(wc -l < $TMP/ab0.txt 2>/dev/null | tr -d ' ' || echo 0)   # BSD wc pads
-n1=$(wc -l < $TMP/ab1.txt 2>/dev/null | tr -d ' ' || echo 0)
+n0=$({ wc -l < $TMP/ab0.txt || echo 0; } 2>/dev/null | tr -d ' ')   # BSD wc pads
+n1=$({ wc -l < $TMP/ab1.txt || echo 0; } 2>/dev/null | tr -d ' ')
 extra=missing
 if [ -s $TMP/ab0.txt ] && [ -s $TMP/ab1.txt ]; then
     sort $TMP/ab0.txt > $TMP/ab0.s; sort $TMP/ab1.txt > $TMP/ab1.s

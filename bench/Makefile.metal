@@ -633,18 +633,35 @@ validationcheck: $(BUILD)/bench ../oracle/c183.fb1
 # executed it. A nil-binding gate that skips the kernels most likely to have
 # one is not a gate.
 #
-# The slab plan is left on AUTO deliberately: --slab-j 2048 suppresses
-# k_resieve_rows entirely on this job, so pinning it would make the arm
-# vacuous. Two q, because one does not reach the row tier either.
+# Slab calibration is declined (--no-slab-calib) so that every dispatch in
+# the log belongs to the real band: calibration's probes also run the row
+# tier, and its "slab-calib:" line is buffered stdout that lands after the
+# first real q's dispatches, so it cannot separate the two. Declining it
+# changes nothing else here: the calibrator keeps the default plan, 2048
+# rows/slab, on this job. (Before unification --slab-j 2048 suppressed
+# k_resieve_rows; on the unified tree it does not -- 8 dispatches per q.)
+#
+# A relation count does not prove the row kernels RAN, so the arm runs with
+# CUDA_SIEVE_METAL_CBTIME=1 and asserts both kernel names appear. CBTIME
+# names a command buffer by its first and last kernel only, so a row kernel
+# mid-buffer is invisible: that can only fail the gate, never pass it.
+# Control (2026-12-14): the same command with CBTIME=1 and no --fill-rows
+# has neither name and fails.
 	@echo "== the row tier under MTL_DEBUG_LAYER=1 =="
-	@MTL_DEBUG_LAYER=1 CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib \
+	@MTL_DEBUG_LAYER=1 CUDA_SIEVE_METAL_CBTIME=1 CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib \
 	    $(BUILD)/bench --pipeline --cadofb ../oracle/c183.fb1 \
 	    --poly ../oracle/c183.poly --qrange 120000053:120000500 --nq 2 \
 	    --allowance 101.6 --allowance0 68.1 --cofactor \
-	    --fill-rows 4 --resieve-rows --relations $(BUILD)/validation_rows.rel 2>&1 \
+	    --fill-rows 4 --resieve-rows --no-slab-calib --relations $(BUILD)/validation_rows.rel 2>&1 \
 	  | tee $(BUILD)/validation_rows.log | grep -E "total relations" | tail -1
 	@grep "total relations" $(BUILD)/validation_rows.log | tail -1 | grep -q "total relations *83$$" \
 	  || { echo "METAL VALIDATION GATE: FAIL (row arm relations)"; exit 1; }
+	@! grep -q "slab calibration:" $(BUILD)/validation_rows.log \
+	  || { echo "METAL VALIDATION GATE: FAIL (row arm ran slab calibration; dispatches would be mixed)"; exit 1; }
+	@for k in k_fill_rows_ k_resieve_rows_; do \
+	  grep -q "$$k" $(BUILD)/validation_rows.log \
+	    || { echo "METAL VALIDATION GATE: FAIL (row arm: no $$k dispatch)"; exit 1; }; \
+	done
 # k_fill_s0_dyn is OFF by default in this build (gen_bench_main.py, plan 6.5:
 # k_fill_atomic's wider grid was 3.1% faster on a 10-core M3), so neither arm
 # above reaches it -- and before the flip the default paths of fillcheck,
@@ -675,7 +692,7 @@ validationcheck: $(BUILD)/bench ../oracle/c183.fb1
 	    $(BUILD)/bench --pipeline --cadofb ../oracle/c183.fb1 \
 	    --poly ../oracle/c183.poly --qrange 120000053:120000500 --nq 2 \
 	    --allowance 101.6 --allowance0 68.1 --cofactor \
-	    --fill-rows 4 --resieve-rows --fill-s0-dyn \
+	    --fill-rows 4 --resieve-rows --fill-s0-dyn --no-slab-calib \
 	    --relations $(BUILD)/validation_rows_s0dyn.rel 2>&1 \
 	  | tee $(BUILD)/validation_rows_s0dyn.log | grep -E "total relations" | tail -1
 	@grep "fill-s0-dyn: slabbed gated side-0 fill runs k_fill_s0_dyn" $(BUILD)/validation_rows_s0dyn.log \
