@@ -17,9 +17,12 @@
 #    with every --pipeline run forced to --fill-s0-dyn by a wrapper `bench`
 #    in a scratch directory beside bench/ (so fillcheck's ../oracle paths
 #    still resolve). fillcheck's own byte-identity checks then apply to it.
-# 2. --instances auto's short-band rule. The HIP default is --instances 1, so
-#    instcheck's "default on a short band" case passes without auto running.
-#    Here auto is asked for by name on a one-q band and must say it ran one.
+# 2. --instances auto's short-band rule, asked for by name on a one-q band:
+#    it must say it ran one. Written when the HIP default was --instances 1,
+#    which made instcheck's "default on a short band" case pass without auto
+#    running; the default is auto again (per-thread default stream,
+#    2026-12-14), so this now repeats that case by name and stays as a guard
+#    against the default changing back.
 # 3. --sym in THIS binary. sym.c uses __int128, so the HIP build compiles it
 #    with ROCm's clang-cl, not the compiler symcheck.sh's own build used.
 #    --sym is on by default for symmetric polynomials, and its relations are

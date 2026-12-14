@@ -188,8 +188,12 @@ static void usage(void)
 "                   in q order at the end -- the same file. auto: two when two\n"
 "                   fit in VRAM at the slab one would get alone and the band\n"
 "                   holds >= " BENCH_STR(PIPE_INST_AUTO_MIN_Q) " special-q, else one. A band under way\n"
-"                   keeps its N (NAME.instances)  [1 on HIP: this build has\n"
-"                   no per-thread default stream, and two measured slower]\n"
+#ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
+"                   keeps its N (NAME.instances)                     [auto]\n"
+#else
+"                   keeps its N (NAME.instances)  [1: this build uses the\n"
+"                   legacy null stream, where two measured slower]\n"
+#endif
 "  --qspan          pipeline: report each q's GPU-timeline span, which\n"
 "                   splits `unaccounted` into host-with-no-GPU-work-in-\n"
 "                   flight and idle between stages (STATUS item 19)\n"
@@ -1863,10 +1867,10 @@ static int inst_any_artifact(const char *rel, char *which, size_t n)
  * whatever --instances says, and a NAME.part means one pipeline. A fresh band
  * leaves plan->n at 0 for run_pipeline, which picks N against the VRAM model
  * (--instances auto) or takes the number given, and writes the manifest. */
-/* --instances was given on the command line. On main the default is auto (0)
- * too; on HIP it is 1 (see cfg's defaults), so a default HIP run takes
- * inst_prepare's --instances 1 early return. A band that cannot be split
- * says so only to someone who asked for one. */
+/* --instances was given on the command line. The default is auto (0) too, but
+ * a band that cannot be split says so only to someone who asked for one.
+ * (HIP: auto in the per-thread-default-stream build, 1 in a legacy-stream
+ * one; see cfg's defaults.) */
 static int g_instances_set = 0;
 
 static int inst_prepare(bench_cfg_t *cfg, const poly_t *POLY, int qrange_set,
@@ -2073,12 +2077,17 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * (finding 8); leaving those as defaults meant the commands in RESULTS
      * reproduced a path nobody would ship. */
     cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.slab_vram = 0;
-    /* HIP: one, not auto. This build has no per-thread default stream, so
-     * two instances share the legacy null stream and cannot overlap: on
-     * gfx1103, a 300-q c183 band took 128.5 s with two (what auto picks)
-     * against 121.4 s with one, relations identical. --instances auto and
-     * --instances N still work as on main. */
+    /* HIP: auto, as on main, when the build uses a per-thread default stream
+     * (HIP_STREAM in build_windows_hip*.bat; clang then defines
+     * HIP_API_PER_THREAD_DEFAULT_STREAM). On gfx1103, 300-q c183: with it,
+     * two instances 99.0 s against 103.1 s for one; without it, 108.0 s
+     * against 103.0 s, because every instance's stream-0 work shares the
+     * legacy null stream. So a legacy-stream build defaults to one. */
+#ifdef HIP_API_PER_THREAD_DEFAULT_STREAM
+    cfg.instances = 0;      /* auto: two when they fit, see run_pipeline */
+#else
     cfg.instances = 1;
+#endif
     cfg.inst = NULL;
     cfg.log_region = 14;
     cfg.record_bytes = 4; cfg.fill_mode = FILL_ATOMIC; cfg.fill_streams = 0;
@@ -3554,9 +3563,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * 40 q, 3 interleaved rounds, relations byte-identical in every arm.
          * --sparse-apply -7.9%, --norm interp -2.7%, both -10.2%. Both are
          * algorithm choices main also turns on for sm_86/89/120; neither is
-         * timed on a discrete RDNA card yet. --fill-s0-dyn and --instances
-         * get their HIP defaults where they are resolved, below and in
-         * cfg's defaults. */
+         * timed on a discrete RDNA card yet. --fill-s0-dyn gets its HIP
+         * default where it is resolved, below. */
         card_def.sparse_apply = 1;
         card_def.norm_interp = 1;
         if (cfg.pipeline) {

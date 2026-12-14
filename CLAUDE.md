@@ -24,7 +24,9 @@ distribution to BOINC volunteers on Windows and Linux.
   **Second acknowledged exception, 2026-12-13, at the user's request**: the
   post-101cbfc retune ships four defaults measured only here to every
   GFX_ARCH=all target -- `--sparse-apply` and `--norm interp` on,
-  `--fill-s0-dyn` off at the default fill grid, `--instances 1`. Same caveat
+  `--fill-s0-dyn` off at the default fill grid, `--instances 1` (that last
+  one reverted to main's auto on 2026-12-14, when the build gained a
+  per-thread default stream -- also timed only here). Same caveat
   as above: directionally suggestive, not a substitute for a discrete RDNA
   card. See "HIP default retune after the 101cbfc sync" for the numbers.
 
@@ -1498,7 +1500,10 @@ Confirmed and fixed:
   `degradecheck.sh`'s exec bit is restored (100755, as main has it).
 - boinc_support.cpp drift that predates this sync: recorded in the
   ground-rules table, and the CUDA wording is restored to main's.
-- **Open, not fixed: no per-thread default stream on HIP.** Main's Makefile
+- **Resolved 2026-12-14** (see "Per-thread default stream" at the end):
+  both HIP .bat files now pass `-fgpu-default-stream=per-thread`, and the HIP
+  default is `--instances auto` again. The original item:
+  **Open, not fixed: no per-thread default stream on HIP.** Main's Makefile
   passes `--default-stream per-thread` for `--instances`; the HIP .bat files
   pass no `-fgpu-default-stream=per-thread`. So instances share the legacy
   null stream, and kernel-level overlap between them is lost. Relations are
@@ -1566,6 +1571,8 @@ band: auto picked 2, 128.5 s, against 121.4 s for `--instances 1`.
   main uses for sm_86. (First draft forced it off unconditionally; review
   caught that it moved side 0 onto untimed grids.)
 - `cfg.instances = 1` instead of auto. `--instances auto` and `N` still work.
+  **Superseded 2026-12-14**: auto again, with a per-thread default stream
+  (last section).
 
 **After the retune**, same binary, 3 rounds:
 
@@ -1583,7 +1590,8 @@ Against the release that is about 1.5x throughput per q at logI 15.
 **Not measured:** any discrete RDNA card. sparse-apply and norm interp are
 algorithm choices main turns on for sm_86/89/120 too, so they should carry;
 s0-dyn's -1.1% and the instances result depend on occupancy and on the
-missing per-thread default stream, and could differ on a discrete card.
+missing per-thread default stream (added since, last section), and could
+differ on a discrete card.
 
 **Gate coverage this changes -- run `sh hipcheck.sh` after the usual gates.**
 The HIP defaults now differ from main's, which opens three holes in main's
@@ -1595,7 +1603,9 @@ modifying those scripts:
   directory beside bench/, after showing the flag reaches the kernel.
 - instcheck's "default on a short band" case is vacuous on HIP (the default
   is 1, so auto never runs). hipcheck asks for `--instances auto` on a one-q
-  band and requires "auto: 1 ... too short for two".
+  band and requires "auto: 1 ... too short for two". (Not vacuous since
+  2026-12-14, when the default became auto again; hipcheck keeps the check
+  by name as a guard against the default changing back.)
 - sym.c is compiled with ROCm's clang-cl in the HIP build (`__int128`), not
   the compiler symcheck.sh's own build uses, and nothing ran `--sym` in
   bench_hip.exe. hipcheck runs sym4e and sym4r with and without `--sym` and
@@ -1619,3 +1629,116 @@ baseline in the sync section above:
 The driver-version logger's rewrite (RegGetValueA) was exercised by forcing
 `HIP_VISIBLE_DEVICES=7`: it printed this box's driver
 (32.0.32029.2010, 11-18-2026) after "no ROCm-capable device".
+
+## Per-thread default stream, and `--instances auto` again (2026-12-14)
+
+Asked to test the open item above before closing out the retune. Main's CUDA
+build passes `--default-stream per-thread` (Makefile `NVCC_STREAM`) so that
+`--instances` pipelines, each on its own host thread, overlap on the device.
+The HIP build had no equivalent, so every instance's stream-0 work shared the
+legacy null stream, and two instances lost to one.
+
+**Change.** `HIP_STREAM=-fgpu-default-stream=per-thread` in HIPFLAGS of both
+`build_windows_hip.bat` and `build_windows_hip_boinc.bat`. clang lowers
+`<<<>>>` to `hipLaunchKernel_spt` and the headers remap every stream-0 API
+call to its `_spt` form. Checked in the objects: bench_kernels_hip.obj and
+fbgen_gpu_hip_lib.obj import only `_spt` stream calls, and no legacy
+stream-ordered call is left (bench_main_hip.obj makes none). For the legacy
+stream, set `HIP_STREAM=-fgpu-default-stream=legacy`. An empty value does not
+work, because cmd treats it as unset and the default comes back. The HIP
+default is `--instances auto` again (`cfg.instances = 0`, main's text), but
+only in the per-thread build: bench_main_hip.cpp keys it on clang's
+`HIP_API_PER_THREAD_DEFAULT_STREAM`, so a legacy-stream build defaults to 1
+and says so in `--help` (two measured slower there). Two fixes came with it:
+- `fbgen_gpu.hip`: `hipMemcpyToSymbol(HIP_SYMBOL(x), ...)` does not compile
+  under the flag. The `_spt` remap is an extern "C" function taking
+  `const void *`, with none of the `const T &` template overloads (those are
+  declared before the remap and are not renamed), so a scalar or struct
+  `__constant__` fails. Now `HIP_SYM_ADDR(x)` = `((const void *)&(x))`,
+  correct in both modes; in a legacy build the non-template wins the tie.
+- `bench_kernels.hip`'s `--fill-streams` harness: `hipDeviceSynchronize()`
+  after its setup copies and memset. The fence was implicit under the legacy
+  stream and is not under a per-thread one. It is timing harness only
+  (`--pipeline` refuses the flag), and main's copy has the same gap.
+
+**Audit before the change**: 6 readers plus a HIP-semantics reader, each
+batch checked by a skeptic. Every stream in the pipeline except
+`st_side[0/1]` is created non-blocking, so those dependencies were already
+written out. The two blocking side streams (`--fill-concurrent` only) have
+theirs stated with events (`hipStreamWaitEvent(st, S->ev[4])`). The band to
+cof-async handover uses `hipStreamSynchronize(0)`, which under the flag
+drains the band thread's own stream, where `k_cof_enqueue` ran. The only
+process-global device state is fbgen's `__constant__` tables, written once
+on the main thread before any instance starts. The HIP-only residual adds no
+stream code. One timing-only effect remains: the `--fill-concurrent` band
+summary can over-count "sieve, both sides" on slab 0, because side 0's
+transform now overlaps side 1's fill.
+
+**Timing**, gfx1103, c183 300-q bounded band (`--qrange
+120000053:120006000`), whole process, 3 interleaved rounds, 15 s pauses,
+every arm 15,759 relations with the same md5:
+
+| build | instances | wall, median (range) |
+|---|---|---|
+| legacy stream | 1 | 103.0 s (102.9-103.1) |
+| legacy stream | 2 | 108.0 s (107.8-108.0), +4.8% |
+| per-thread | 1 | 103.1 s (103.0-103.2), +0.1% |
+| per-thread | 2 | **99.0 s** (98.7-99.1), **-4.0%** |
+| per-thread | 3 | 147.4 s (147.0-148.7), +43% |
+
+Three instances contend badly on this iGPU, and the slowest instance sets
+the finish (about 1040 ms/q against 790-830 ms/q for the other two). auto
+never picks more than two. main's RTX 4090 figure for two instances was
+-8.7%; a discrete RDNA card is unmeasured. (The 300-q band now takes
+~103 s where the retune section has 110.8 s; that figure was a different
+day's run with slab calibration in it. Only interleaved arms are compared
+here.)
+
+**What auto does for BOINC.** A workunit's bounded `--qrange` holding at
+least `PIPE_INST_AUTO_MIN_Q` special-q now runs two instances, each with
+its own `NAME.inst<k>` .part and checkpoint, plus a `NAME.instances`
+manifest, merged into `NAME` in q order. instcheck covers resume after
+SIGTERM and after kill -9, a refused different band, `--restart`, and
+orphan files. instcheck does not cover the BOINC-only branches, which are
+shared with main's CUDA BOINC build (already running auto) and unchanged
+here: the averaged progress fraction across instances, each instance pausing
+itself while the client has the task suspended, and the discard of an orphan
+`NAME.inst<k>` under a client. On Windows the SIGTERM drain case is the
+known FAIL, so for a two-instance band here only the kill -9 resume is
+verified end to end.
+
+A pre-existing quirk found on the way, not caused by this change: abcheck's
+`c143.target` stop case varies run to run on this box, stopping at 1122,
+1124 and 1124 q with the same binary. The shorter relation file is an exact
+byte prefix of the longer. The `--target-rels` stop lands on whichever flush
+returns first, so it depends on timing here.
+
+**Gates** (gfx1103, bench_hip.exe as bench.exe). The full set ran on the
+first per-thread build (md5 baccd803...), built before the review fixes.
+Those fixes change comments only, plus the `--instances` default under an
+`#ifdef` that compiles the same way in this build. All results match the
+retune baseline:
+
+| gate | result |
+|---|---|
+| `abcheck.sh` against the 00e84e9 legacy-stream binary | 36 cases: 29 identical, 3 failed, 4 skipped. The failures are c194 cand and cof (`oracle/c194` input missing) and s1.region6 (exit 127). Base and new fail all three in the same way. c143.target was identical this run. |
+| `instcheck.sh` | 11 PASS / 1 FAIL / 1 SKIP: Win32 SIGTERM, `--device 1`. Two instances and auto are now the default path. |
+| `cofcheck.sh` | 114 PASS / 5 FAIL / 1 SKIP: the five one-slab geometry FAILs |
+| `calibcheck.sh` | 18 / 18 |
+| `chunksimcheck.sh` | PASS (control fails as it must) |
+| `chunkcheck.sh ./bench_hip.exe ../oracle/c183.poly 200 384` | PASS: the valve fired at 1491 ms (9216 -> 4946 records/launch), then the controller was silent |
+| `fillcheck.sh` | 100 ok, 1 FAIL (`c194-i16`, input missing) |
+| `hipcheck.sh` | all PASS |
+
+**Final binary** with the review fixes, md5 ff702841...:
+- the same 8 `_spt` imports in bench_kernels_hip.obj and 7 in fbgen_gpu_hip_lib.obj, and no legacy stream-ordered import;
+- `--help` shows `[auto]`;
+- cofcheck 114 / 5 / 1 and instcheck 11 / 1 / 1, the same as above;
+- `build_windows_hip_boinc.bat` (gfx1103) compiles and links.
+
+The default against `--instances 1` on the 300-q band, 2 interleaved rounds:
+- the default logged `instances auto: 2` and took 98.9 and 98.5 s;
+- `--instances 1` took 103.3 and 103.2 s;
+- that is -4.6%, with 15,759 relations and md5 FED91A93 in every run.
+
+Not done: the GFX_ARCH=all fat build, signing and staging.

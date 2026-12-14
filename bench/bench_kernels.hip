@@ -4858,6 +4858,16 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                  * and leave D.overflow untouched. */
                 CK(hipMalloc(&xovf, 4));
                 CK(hipMemset(xovf, 0, 4));
+                /* HIP fork: fence the setup above before the first CONCURRENT
+                 * arm. The copies and the memset run on the default stream and
+                 * st[k] are blocking streams, so under the legacy null stream
+                 * that fence was implicit; under the per-thread default stream
+                 * this build uses (HIP_STREAM, build_windows_hip*.bat) it is
+                 * not, and pass 0's first arm could fill from a partly copied
+                 * wplat[k] or count into an unzeroed xovf. Timing harness only
+                 * (--pipeline refuses --fill-streams); main's CUDA copy has the
+                 * same gap. */
+                CK(hipDeviceSynchronize());
 
                 float t_arm[3] = { 1e30f, 1e30f, 1e30f };
                 const int outer = 3;

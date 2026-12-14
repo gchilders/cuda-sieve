@@ -184,7 +184,24 @@ rem back to stock lowering -- which reintroduces the bug on gfx10. See
 rem CLAUDE.md.
 if not defined HIP_SCRATCH set "HIP_SCRATCH=-Xclang -target-feature -Xclang +enable-flat-scratch"
 
-set "HIPFLAGS=-O2 -std=c++17 %HIP_ARCH% %HIP_DEVLIB% %HIP_SCRATCH% -D_CRT_SECURE_NO_WARNINGS %BOINC_DEF% %CF_LMAX_DEF% %BN_LIMBS_DEF% %PIPE_K_DEF% %DEFS%"
+rem Per-thread default stream, hipcc's equivalent of the CUDA Makefile's
+rem NVCC_STREAM (--default-stream per-thread). --instances runs several
+rem pipelines on host threads; under the legacy null stream every stream-0
+rem launch from every thread serialises, and two instances measured 4.8%
+rem SLOWER than one on gfx1103 (300-q c183). With this flag each thread's
+rem stream-0 work is its own and two measured 4.0% FASTER; one instance is
+rem unchanged (103.1 vs 103.0 s) and relations are byte-identical. Every
+rem stream dependency in the pipeline is stated with an event or a sync, not
+rem inherited from legacy semantics (audited 2026-12-14; CLAUDE.md). Must be
+rem on EVERY hipcc TU of a binary, or the unflagged TU's stream-0 work lands
+rem on the legacy stream. Kept identical in build_windows_hip.bat and
+rem build_windows_hip_boinc.bat. For the legacy stream set
+rem HIP_STREAM=-fgpu-default-stream=legacy (an empty value means "unset" to
+rem cmd, which would put this default back); bench_main_hip.cpp then
+rem defaults --instances to 1 instead of auto, keyed on clang's
+rem HIP_API_PER_THREAD_DEFAULT_STREAM.
+if not defined HIP_STREAM set "HIP_STREAM=-fgpu-default-stream=per-thread"
+set "HIPFLAGS=-O2 -std=c++17 %HIP_ARCH% %HIP_DEVLIB% %HIP_SCRATCH% %HIP_STREAM% -D_CRT_SECURE_NO_WARNINGS %BOINC_DEF% %CF_LMAX_DEF% %BN_LIMBS_DEF% %PIPE_K_DEF% %DEFS%"
 
 echo Building host C objects with cl.exe... (GFX_ARCH=%GFX_ARCH% CF_LMAX=%CF_LMAX% HAVE_BOINC=1 build=%GIT_DESC%)
 for %%F in (fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c watchdog.c tuned.c) do (

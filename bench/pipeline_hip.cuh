@@ -8610,16 +8610,19 @@ static int pipe_impl_any(const slab_plan_t *P, const fb_t *fb1,
  * on the device (2,1147+, RTX 4090: two instances 73.5 s of band against
  * 80.5 s for one, byte-identical relations).
  *
- * HIP fork: NOT TRUE OF THIS BUILD. The CUDA Makefile passes --default-stream
- * per-thread; build_windows_hip*.bat do not pass hipcc's equivalent
- * (-fgpu-default-stream=per-thread), so here every instance's stream-0 work
- * shares the one legacy null stream and kernel-level overlap between
- * instances is lost. Relations are unaffected (instcheck is byte-identity).
- * Adding the flag changes stream semantics for the whole build, so it needs
- * its own instcheck and serial-vs-concurrent identity run. Without it, two
- * instances measured slower than one on gfx1103 (300-q c183: 128.5 s
- * against 121.4 s), so the HIP default is --instances 1, not auto
- * (bench_main_hip.cpp). Open item, CLAUDE.md sync 101cbfc.
+ * HIP fork: the same holds here. build_windows_hip*.bat pass hipcc's
+ * equivalent, -fgpu-default-stream=per-thread (HIP_STREAM), so <<<>>>
+ * launches and every stream-0 API call go to the calling thread's own stream
+ * (hipLaunchKernel_spt, hipMemcpy_spt, ...). gfx1103, 300-q c183: two
+ * instances 99.0 s against 103.1 s for one, relations byte-identical; built
+ * WITHOUT the flag, two took 108.0 s against 103.0 s, which is why a
+ * legacy-stream build defaults to --instances 1 (bench_main_hip.cpp). Three
+ * took 147 s on that iGPU (auto never picks more than two).
+ * Instances share no device state: fbgen's __constant__ tables are written
+ * once, on the main thread, before any instance starts. Note that hipFree
+ * and hipHostFree imply hipDeviceSynchronize(), so an instance that frees
+ * (regrowth, teardown) waits for its siblings' in-flight work to drain
+ * before it continues; that costs time, never correctness.
  *
  * Each instance is an ordinary band over its share, with its own relation
  * file NAME.inst<k>: its own .part, checkpoint, BOINC recovery counter,
