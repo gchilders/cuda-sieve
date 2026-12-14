@@ -376,8 +376,30 @@ def apply_renames(text):
 # each default -- the kernel's -- rather than retyping it per call site, and
 # fails loudly if a parameter gains a default this cannot supply.
 def _strip_comments(t):
-    t = re.sub(r'/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), t, flags=re.S)
-    return re.sub(r'//[^\n]*', '', t)
+    """T with every comment removed and every string/character literal kept,
+    newlines preserved (a block comment leaves its line breaks, so line-anchored
+    patterns still see one directive per line). One left-to-right scan, the same
+    lexing as _code_mask: two regex passes -- block comments first, then line
+    comments, neither aware of literals -- let a `/*` inside a `//` comment or a
+    string open a "comment" running to the next `*/`, and every #define in
+    between vanished from lift_used_defines (third review, 2026-12-13)."""
+    out, i, n = [], 0, len(t)
+    while i < n:
+        if t.startswith('/*', i):
+            j = t.find('*/', i + 2); j = n if j < 0 else j + 2
+            out.append('\n' * t.count('\n', i, j)); i = j; continue
+        if t.startswith('//', i):
+            j = t.find('\n', i); i = n if j < 0 else j; continue
+        c = t[i]
+        if c == "'" and i and (t[i - 1].isalnum() or t[i - 1] == '_'):
+            out.append(c); i += 1; continue     # C++14 digit separator: 1'000
+        if c in '"\'':
+            j = i + 1
+            while j < n and t[j] != c and t[j] != '\n':
+                j += 2 if t[j] == '\\' else 1
+            out.append(t[i:j + 1]); i = j + 1; continue
+        out.append(c); i += 1
+    return ''.join(out)
 
 
 def _split_args(s, opens='(<[', closes=')>]'):
@@ -508,13 +530,19 @@ def strip_host_functions(text):
 def param_name(p):
     p = re.sub(r'\[\[.*?\]\]', '', p)            # MSL attributes: [[buffer(3)]]
     p = p.split('=', 1)[0]                       # `T *x = nullptr` -> x
+    fp = re.search(r'\(\s*\*\s*(\w+)\s*\)\s*\(', p)   # `void (*kern)(..)` -> kern
+    if fp:
+        return fp.group(1)
     return re.sub(r'.*?(\w+)\s*(\[[^\]]*\])?\s*$', r'\1', p.replace('*', ' ').strip())
 
 
 def call_args(s):
     """Call arguments, split on PARENTHESES only: in an argument a `>>` is a
     shift, and a splitter that counts <> as brackets lets one swallow every
-    comma after it (fill_rows_warp's first argument did)."""
+    comma after it (fill_rows_warp's first argument did). A call with no
+    arguments has none -- not one empty one, which made inline_lambdas refuse a
+    nullary lambda with a misleading arity message (third review)."""
+    if not _strip_comments(s).strip(): return []   # NOT _blank: f('a') has one
     return _split_args(s, '([{', ')]}')
 
 
@@ -566,11 +594,37 @@ def _base_space(expr, tab, caller, inferred):
                              _base_space(expr[col + 1:], tab, caller, inferred)) if sp}
         assert len(sps) <= 1, 'the branches of %r point into different address spaces' % expr
         return sps.pop() if sps else None
-    x = re.sub(r'\(\s*(?:const\s+)?[\w:]+\s*\*\s*(?:const\s*)?\)', '', expr).strip()
+    # A C-style pointer cast says nothing about the space; strip it -- including
+    # one qualify_locals has ALREADY given a space (`(device const uint8_t *)in`),
+    # which the reinterpret_cast pass below then sees as its operand.
+    x = re.sub(r'\(\s*(?:(?:const|volatile|device|thread|threadgroup|constant)\s+)*'
+               r'[\w:]+\s*\*\s*(?:const\s*)?\)', '', expr).strip()
     x = x.lstrip('&( ').strip()
+    # reinterpret_cast<T *>(OPERAND) + k points where OPERAND points (nested
+    # casts recurse; the outer one is resolved before the inner is rewritten).
+    cm = re.match(r'(?:reinterpret_cast|static_cast|const_cast)\s*<([^<>]*)>\s*\(', x)
+    if cm:
+        # a cast to a NON-pointer type (`static_cast<int>(k) + buf`) has no
+        # space; recursing into it read the SCALAR's default `thread` and
+        # emitted a wrong-space pointer that failed far from here (second
+        # review). Unknown, so the caller asserts.
+        if '*' not in cm.group(1): return None
+        a, d = cm.end() - 1, 0
+        for z in range(a, len(x)):
+            if x[z] == '(': d += 1
+            elif x[z] == ')':
+                d -= 1
+                if d == 0: break
+        return _base_space(x[a + 1:z], tab, caller, inferred)
     if x in ('nullptr', 'NULL', '0') or not x: return None
     m = re.match(r'\w+', x)
     if not m: return None
+    # `s.m` / `q->m` is taken to live where the base points. Right for an
+    # ARRAY member, which decays to a pointer into the base's storage
+    # (`s_buf.sum`, sparse_add's real call); wrong for a POINTER member, which
+    # points wherever it was declared to. Telling them apart needs the struct
+    # definition, and the wrong case is loud -- MSL rejects the wrong-space
+    # initialisation (second review, 2026-12-13) -- so it is left at that.
     sp = tab.get(m.group(0))
     if sp == '?ptr': sp = inferred.get((caller, m.group(0)))
     return None if sp == '?ptr' else sp
@@ -590,6 +644,24 @@ def _symtab(params, text, caller, inferred):
     for m in re.finditer(r'(?:^\s*|[;{(]\s*)(?:const\s+)?[\w:<>]+\s+(\w+)\s*(\[[^\]]*\])?\s*[;=,)]',
                          text, re.M):
         t.setdefault(m.group(1), 'thread')
+    # ...and EVERY declarator of a list, not only the first: cofac.cuh declares
+    # `mz<L> one, sig, u, v, t, w, an, ad, a24, g;`, and `&g` passed to a helper
+    # was an unknown base, so the helper's parameter had no space at all. A
+    # pointer declarator (`*p`) is skipped -- its space is its initialiser's,
+    # found below -- and a keyword is not a type (`return a, b;`).
+    for m in re.finditer(r'(?:^\s*|[;{]\s*)(?:const\s+)?([\w:<>]+)\s+\w+\s*(?:\[[^\]]*\])?\s*'
+                         r'(?:=[^;,]*)?,', text, re.M):
+        if m.group(1) in _CXX_NOT_A_TYPE: continue
+        semi = text.find(';', m.end())
+        if semi < 0: continue
+        for item in _split_args(text[m.end():semi], '([{', ')]}'):
+            dm = re.match(r'\s*(\w+)\s*(?:\[[^\]]*\])?\s*(?:=|$)', item)
+            if dm: t.setdefault(dm.group(1), 'thread')
+    # a local pointer that NAMES its space (`device const T *x = nullptr;`, the
+    # forwarding local emit_kernels writes for an optional buffer) has it
+    for m in re.finditer(r'(?:^\s*|[;{]\s*)(device|constant|threadgroup|thread)\s+(?:const\s+)?'
+                         r'[\w:<>]+\s*\*\s*(?:const\s+)?(\w+)\s*=', text, re.M):
+        t[m.group(2)] = m.group(1)
     # local POINTERS take the space of their initialiser, in declaration order
     for m in re.finditer(r'(?:^\s*|[;{]\s*)(?:const\s+)?[\w:<>]+\s*\*\s*(?:const\s+)?(\w+)\s*=\s*([^;]+);',
                          text, re.M):
@@ -683,7 +755,9 @@ def qualify_locals(body):
     def one(text, params):
         tab = _symtab(params, text, None, {})
         out, i = [], 0
-        pat = re.compile(r'((?:^\s*|[;{]\s*))((?:const\s+)?)([\w:]+)(\s*\*\s*(?:const\s+)?)(\w+)(\s*=\s*)([^;]+;)', re.M)
+        # the type may be a template-id: cofac's `const mpt<L> *G = vi ? &cur : &prev;`
+        pat = re.compile(r'((?:^\s*|[;{]\s*))((?:const\s+)?)([\w:]+(?:\s*<[^<>;(){}]*>)?)'
+                         r'(\s*\*\s*(?:const\s+)?)(\w+)(\s*=\s*)([^;]+;)', re.M)
         for m in pat.finditer(text):
             if re.search(_SPACE, m.group(2) + m.group(3)): continue
             if m.group(3) in ('return', 'else', 'case'): continue
@@ -702,6 +776,24 @@ def qualify_locals(body):
             sp = _base_space(text[m.end():m.end() + 200].split(';')[0].split(',')[0], tab, None, {})
             if not sp: continue
             out.append(text[i:m.start()]); out.append('(%s %s%s *)' % (sp, m.group(1), m.group(2)))
+            i = m.end()
+        out.append(text[i:]); text = ''.join(out)
+        # reinterpret_cast<T *>(x): the operand is right there, so the space is
+        # the operand's. One it cannot tell is an error, not a guess.
+        out, i = [], 0
+        for m in re.finditer(r'\breinterpret_cast\s*<\s*((?:const\s+)?)([\w:]+)\s*\*\s*>\s*\(', text):
+            if re.search(_SPACE, m.group(1) + m.group(2)): continue
+            a = m.end() - 1; d, z = 0, a
+            while True:
+                if text[z] == '(': d += 1
+                elif text[z] == ')':
+                    d -= 1
+                    if d == 0: break
+                z += 1
+            sp = _base_space(text[a + 1:z], tab, None, {})
+            assert sp, 'cannot tell what %s points at' % text[m.start():z + 1]
+            out.append(text[i:m.start()])
+            out.append('reinterpret_cast<%s %s%s *>(' % (sp, m.group(1), m.group(2)))
             i = m.end()
         out.append(text[i:])
         return ''.join(out)
@@ -799,12 +891,19 @@ def lift_used_defines(body, paths, already=''):
     and not found is left to the compiler to name."""
     defs = {}
     for path in paths:
-        for m in re.finditer(r'^[ \t]*#[ \t]*define[ \t]+([A-Z_][A-Z0-9_]*)[ \t]+([^\n]*?)[ \t]*(?:/\*.*?\*/)?[ \t]*$',
-                             open(path).read(), re.M):
+        # Comments are stripped FIRST, line-preserving. The pattern used to drop
+        # only a comment that CLOSES on the define's own line, so
+        # `#define CF_MAXFAC 4   /* ceil(mfb/lpb) ...` -- whose comment runs on
+        # for twenty lines -- was taken with an unclosed `/*` in its value, and
+        # the lifted copy would have commented out everything after it.
+        for m in re.finditer(r'^[ \t]*#[ \t]*define[ \t]+([A-Z_][A-Z0-9_]*)[ \t]+([^\n]*?)[ \t]*$',
+                             _strip_comments(open(path).read()), re.M):
             val = re.sub(r'//.*$', '', m.group(2)).strip()
             if val and '\\' not in val and '"' not in val and m.group(1) not in defs:
                 defs[m.group(1)] = val
-    have = set(re.findall(r'#\s*define\s+([A-Za-z_]\w*)', already))
+    # a commented-out define in ALREADY is not a definition (third review: cofac.metal's
+    # own header comment named CF_ECM_D, which would have suppressed its lift)
+    have = set(re.findall(r'#\s*define\s+([A-Za-z_]\w*)', _strip_comments(already)))
     code = ''.join(c if keep else ' ' for c, keep in zip(body, _code_mask(body)))
     want, order = set(), []
     todo = [w for w in dict.fromkeys(re.findall(r'\b[A-Z_][A-Z0-9_]{2,}\b', code))]
@@ -836,8 +935,8 @@ def inline_degree_lambdas(body):
     spelled as a literal -- exactly the per-degree code CUDA's compiler
     instantiates, so the specialisation (5-11% of k_apply there) is kept.
     The copy is wrapped in do { } while (0) and a `return;` -- which left the
-    LAMBDA -- becomes `break;`. That is only the same thing when the return is
-    not inside a loop or switch of the lambda's own, so that is asserted.
+    LAMBDA -- becomes `break;` (_rewrite_returns, which asserts it is not
+    inside a loop or switch of the lambda's own).
     Returns (body, {lambda: copies})."""
     done = {}
     pat = re.compile(r'auto\s+(\w+)\s*=\s*\[&\]\s*\(\s*auto\s+(\w+)\s*\)\s*\{')
@@ -848,23 +947,7 @@ def inline_degree_lambdas(body):
         name, par = m.group(1), m.group(2)
         a = m.end() - 1; z = _close_brace(body, a)
         assert body[z + 1] == ';', name
-        inner = body[a + 1:z]
-        # every return must be outside any loop/switch of the lambda's own
-        for r in re.finditer(r'\breturn\b', inner):
-            assert inner[r.end():].lstrip().startswith(';'), (
-                '%s: a value-returning lambda cannot be inlined' % name)
-            depth_heads, st = [], []
-            for k in range(r.start()):
-                c = inner[k]
-                if c == '{':
-                    h = inner[max(inner.rfind(';', 0, k), inner.rfind('}', 0, k),
-                                  inner.rfind('{', 0, k)) + 1:k]
-                    st.append(h)
-                elif c == '}': st.pop()
-            bad = [h for h in st if re.search(r'\b(for|while|switch|do)\b', h)]
-            assert not bad, ('%s: a `return` inside a loop/switch of the lambda'
-                             ' cannot become `break`' % name)
-        inner = re.sub(r'\breturn\s*;', 'break;', inner)
+        inner = _rewrite_returns(body[a + 1:z], name)
         calls = list(re.finditer(r'\b' + name + r'\s*\(\s*deg_c<\s*(\d+)\s*>\s*\{\s*\}\s*\)\s*;', body))
         calls = [c for c in calls if c.start() > z and mask[c.start()]]
         assert calls, name
@@ -887,6 +970,504 @@ def inline_degree_lambdas(body):
         if dm and len(left) == 1:
             body = body[:dm.start()] + body[dm.end():]
     return body, done
+
+
+_CXX_NOT_A_TYPE = {'return', 'else', 'case', 'goto', 'delete', 'new', 'sizeof',
+                   'throw', 'typedef', 'using', 'do', 'if', 'while', 'for', 'switch'}
+
+def _kw_at(code, j, kw):
+    return (code.startswith(kw, j) and (j == 0 or not (code[j - 1].isalnum() or code[j - 1] == '_'))
+            and not (j + len(kw) < len(code) and (code[j + len(kw)].isalnum() or code[j + len(kw)] == '_')))
+
+
+def _skip_ws(code, j):
+    while j < len(code) and code[j].isspace(): j += 1
+    return j
+
+
+def _close_paren(code, a):
+    assert a < len(code) and code[a] == '(', 'expected ( at %d: %r' % (a, code[a:a + 30])
+    d = 0
+    for j in range(a, len(code)):
+        if code[j] == '(': d += 1
+        elif code[j] == ')':
+            d -= 1
+            if d == 0: return j
+    raise AssertionError('unbalanced parentheses')
+
+
+_STMT_PREFIX = re.compile(r'(?:case\b[^;{}?]*?|default\s*|(?!(?:case|default|public|private|protected)\b)'
+                          r'[A-Za-z_]\w*\s*)(?<!:):(?!:)')
+
+
+def _stmt_end(code, j, raw=None):
+    """Offset just past the C++ statement starting at J (blanked CODE): a
+    braced block, an if/else chain, a for/while/switch with its body, a
+    do/while, or a simple statement up to its `;` at depth 0. A label, a
+    `case`/`default` label or an `[[attribute]]` prefixes the statement it
+    labels and is skipped.
+
+    RAW, when given, is CODE before _blank_pp (same offsets, preprocessor lines
+    intact). A conditional directive (#if/#else/...) where a statement STARTS
+    is refused: CODE has it blanked, so `for (...)` + `#if 0 / x; / #else /
+    y; / #endif` would look like a body of `x;` followed by an unrelated `y;`
+    -- the wrong end, silently (third review, 2026-12-13). #pragma is allowed;
+    it is not a statement. Every caller passes RAW."""
+    j0 = j
+    j = _skip_ws(code, j)
+    if raw is not None:
+        for pl in re.finditer(r'^[ \t]*#[ \t]*(\w+)', raw[j0:j], re.M):
+            assert pl.group(1) == 'pragma', (
+                'a #%s line where a statement starts: its extent cannot be found on'
+                ' preprocessor-blanked text: %r' % (pl.group(1), raw[j0:j0 + 80]))
+    assert j < len(code), 'statement runs off the end'
+    if code[j] == '{': return _close_brace(code, j) + 1
+    if code.startswith('[[', j):
+        z = code.find(']]', j)
+        assert z > 0, 'unterminated attribute'
+        return _stmt_end(code, z + 2, raw)
+    lm = _STMT_PREFIX.match(code, j)
+    assert lm or not (_kw_at(code, j, 'case') or _kw_at(code, j, 'default')), (
+        'a case label this scan does not understand (a `?` in it?): %r' % code[j:j + 60])
+    if lm and not any(_kw_at(code, j, kw) for kw in
+                      ('for', 'while', 'switch', 'if', 'do', 'else', 'return')):
+        return _stmt_end(code, lm.end(), raw)
+    for kw in ('for', 'while', 'switch'):
+        if _kw_at(code, j, kw):
+            k = _close_paren(code, _skip_ws(code, j + len(kw)))
+            return _stmt_end(code, k + 1, raw)
+    if _kw_at(code, j, 'if'):
+        k = _skip_ws(code, j + 2)
+        if _kw_at(code, k, 'constexpr'): k = _skip_ws(code, k + 9)
+        e = _stmt_end(code, _close_paren(code, k) + 1, raw)
+        t = _skip_ws(code, e)
+        if raw is not None:      # an #else between the if's body and an else
+            for pl in re.finditer(r'^[ \t]*#[ \t]*(\w+)', raw[e:t], re.M):
+                assert pl.group(1) == 'pragma', (
+                    'a #%s line after an if body: cannot tell whether an else'
+                    ' follows: %r' % (pl.group(1), raw[e:e + 80]))
+        return _stmt_end(code, t + 4, raw) if _kw_at(code, t, 'else') else e
+    if _kw_at(code, j, 'do'):
+        e = _skip_ws(code, _stmt_end(code, j + 2, raw))
+        assert _kw_at(code, e, 'while'), 'do without while'
+        k = _close_paren(code, _skip_ws(code, e + 5))
+        t = _skip_ws(code, k + 1)
+        assert code[t] == ';', 'do/while not terminated'
+        return t + 1
+    d = 0
+    for t in range(j, len(code)):
+        c = code[t]
+        if c in '([{': d += 1
+        elif c in ')]}':
+            d -= 1
+            assert d >= 0, 'statement at %d leaves its block: %r' % (j, code[j:j + 40])
+        elif c == ';' and d == 0: return t + 1
+    raise AssertionError('statement not terminated: %r' % code[j:j + 40])
+
+
+def _breakable_extents(code, raw=None):
+    """[(start, end)] of every for/while/switch/do BODY in blanked CODE -- the
+    regions where a `break` means that construct, not the enclosing do/while(0).
+    The 'body' of a do-while's trailing `while (c);` is the empty `;`, harmless.
+    RAW: see _stmt_end."""
+    out = []
+    for m in re.finditer(r'\b(for|while|switch|do)\b', code):
+        kw, j = m.group(1), m.end()
+        # NOT skipped here for `do`: _stmt_end skips the whitespace itself, and
+        # only then does RAW see a directive in it (fourth review: a #else
+        # do-body was measured silently while the same for-body was refused)
+        st = j if kw == 'do' else _close_paren(code, _skip_ws(code, j)) + 1
+        out.append((st, _stmt_end(code, st, raw)))
+    return out
+
+
+def _rewrite_returns(inner, name):
+    """`return;` in a void lambda becomes `break;` out of the do { } while (0)
+    that replaces the call -- the same thing only when the return is not inside
+    a for/while/do/switch of the lambda's own, which is ASSERTED by walking the
+    statement structure (_stmt_end): braced and brace-less bodies, if/else
+    chains. A return AFTER a finished loop is allowed (the real init_words has
+    one); a return INSIDE one is refused. Metal has no goto, so there is no
+    exact alternative to this test.
+
+    Located on the comment-blanked text and rewritten at THOSE offsets, from
+    `return` through its `;`. Rewriting the raw text with a regex missed
+    `return /* done */ ;`, which then survived as a KERNEL return (second
+    review, 2026-12-13: the check saw blanked text, the rewrite raw text).
+    The first version of the loop test took each `{`'s header as the text
+    after the last `;`, which for `for (a; b; c) {` is ` c) `: every early
+    return in a classic for loop became a loop break with no assert."""
+    code = _blank_pp(_blank(inner))
+    ext = _breakable_extents(code, _blank(inner))
+    spans = []
+    for r in re.finditer(r'\breturn\b', code):
+        t = _skip_ws(code, r.end())
+        assert t < len(code) and code[t] == ';', (
+            '%s: a value-returning lambda cannot be inlined' % name)
+        inside = [e for e in ext if e[0] <= r.start() < e[1]]
+        assert not inside, ('%s: a `return` inside a loop/switch of the lambda cannot'
+                            ' become `break`: %r' % (name, code[inside[0][0]:inside[0][0] + 50]))
+        spans.append((r.start(), t + 1))
+    for a2, z2 in reversed(spans):
+        inner = inner[:a2] + 'break;' + inner[z2:]
+    assert not re.search(r'\breturn\b', _blank(inner)), name
+    return inner
+
+
+# ---- declarations, by tokens --------------------------------------------
+# What inline_lambdas needs to know about names: which identifiers a body
+# DECLARES (so they are not captures) and which captured names are re-declared
+# between a lambda and a call. Regexes over one declaration shape missed the
+# others -- after `}`, after an #endif line, second declarators
+# (`uint32_t c = 0, mask = 7u;`, house style here), `unsigned int`,
+# address-space qualifiers, brace-init -- and read `(k0 * stride,` as declaring
+# `stride` and `(lane & gm)` as declaring `gm` (review 2026-12-13).
+
+_DECL_QUALS = {'const', 'volatile', 'static', 'register', 'constexpr', 'typename',
+               'struct', 'union', 'thread', 'device', 'threadgroup', 'constant',
+               '__restrict__', '__restrict', 'restrict',
+               'unsigned', 'signed', 'long', 'short'}
+_SIZE_QUALS = {'unsigned', 'signed', 'long', 'short'}
+_DECLARATOR_QUALS = {'const', 'volatile', '__restrict__', '__restrict', 'restrict'}
+_NOT_A_DECL_TYPE = _CXX_NOT_A_TYPE | {'break', 'continue', 'default', 'true', 'false',
+                                      'nullptr', 'NULL', 'this', 'operator', 'template'}
+_TOKEN = re.compile(r'[A-Za-z_]\w*|\d[\w.]*|::|->|&&|\|\||<<=|>>=|<<|>>|[<>=!+\-*/%&|^]=|'
+                    r'\+\+|--|\S')
+
+
+def _blank_pp(code):
+    """CODE (already comment-blanked) with every preprocessor line -- and its
+    backslash continuations -- blanked to spaces, offsets kept."""
+    out, cont = [], False
+    for line in code.split('\n'):
+        pp = cont or line.lstrip().startswith('#')
+        cont = pp and line.rstrip().endswith('\\')
+        out.append(' ' * len(line) if pp else line)
+    return '\n'.join(out)
+
+
+def _declarations(code):
+    """[(name, offset, header_paren_offset_or_None)] for every variable CODE
+    declares. CODE must already be blanked (_blank). A statement may start at
+    the beginning, after `;` `{` `}`, after a label's `:` (not a ternary's),
+    after `else`, at the start of a line (statements after a macro such as
+    CUDA_KERNEL_IDS have no `;` before them), or just inside the `(` of a
+    for/if/while/switch header -- the last reported with that paren's offset,
+    since its scope is the statement, not the block.
+
+    Errs towards finding a declaration that is not one (`x = a +\n b * m;`
+    reads the line start `b * m` as one), which for its one caller -- the
+    shadow pre-check -- is a loud refusal. It is NOT complete (direct-init,
+    decltype, attributes, structured bindings, typedefs and macros all escape
+    it): it is an early warning, and the sound check is the compiler's
+    -Wshadow in metal/shadowcheck.py."""
+    code = _blank_pp(code)
+    toks = [(m.group(0), m.start()) for m in _TOKEN.finditer(code)]
+    n = len(toks)
+    T = lambda j: toks[j][0] if j < n else ''
+    isid = lambda t: bool(re.fullmatch(r'[A-Za-z_]\w*', t))
+
+    def skip_to(j, opens, closes):
+        d = 0
+        while j < n:
+            if T(j) in opens: d += 1
+            elif T(j) in closes:
+                d -= 1
+                if d == 0: return j + 1
+            j += 1
+        return n
+
+    def ternary_colon(i):
+        d = 0
+        for k in range(i - 1, -1, -1):
+            t = T(k)
+            if t in (')', ']'): d += 1
+            elif t in ('(', '['): d -= 1
+            elif t in (';', '{', '}') and d <= 0: return False
+            elif t == '?' and d == 0: return True
+        return False
+
+    out = []
+    for i in range(n):
+        prev = T(i - 1) if i else ''
+        hdr = None
+        if i >= 2 and prev == '(' and (T(i - 2) in ('for', 'if', 'while', 'switch') or (
+                i >= 3 and T(i - 2) == 'constexpr' and T(i - 3) == 'if')):
+            hdr = toks[i - 1][1]     # `if constexpr (` too: S12 of the third review's probes
+        elif not (i == 0 or prev in (';', '{', '}', 'else')
+                  or (prev == ':' and not ternary_colon(i - 1))
+                  or code.rfind('\n', 0, toks[i][1]) >= toks[i - 1][1]):
+            continue
+        j, sized = i, False
+        while T(j) in _DECL_QUALS:
+            sized |= T(j) in _SIZE_QUALS; j += 1
+        if isid(T(j)) and T(j) not in _NOT_A_DECL_TYPE and not (
+                sized and T(j + 1) in ('=', ';', ',', '{', '[')):
+            j += 1                                  # the type name
+            while T(j) == '::' and isid(T(j + 1)): j += 2
+            if T(j) == '<':
+                k, d = j, 0
+                while k < n and T(k) not in (';', '{', '}'):
+                    if T(k) == '<': d += 1
+                    elif T(k) == '>':
+                        d -= 1
+                        if d == 0: break
+                    elif T(k) == '>>':
+                        d -= 2
+                        if d <= 0: break
+                    k += 1
+                if k >= n or T(k) not in ('>', '>>'): continue
+                j = k + 1
+        elif not sized:
+            continue                                # `unsigned x`: the size words were the type
+        while True:
+            while T(j) in ('*', '&', '&&') or T(j) in _DECLARATOR_QUALS: j += 1
+            if not isid(T(j)) or T(j) in _NOT_A_DECL_TYPE or T(j) in _DECL_QUALS: break
+            name, pos = T(j), toks[j][1]; j += 1
+            while T(j) == '[': j = skip_to(j, ('[',), (']',))
+            f = T(j)
+            if f not in ('=', ';', ',', '{') and not (hdr is not None and f in (':', ')')):
+                break
+            out.append((name, pos, hdr))
+            if f in ('=', '{'):                     # skip the initialiser
+                d = 0
+                while j < n:
+                    t = T(j)
+                    if t in ('(', '[', '{'): d += 1
+                    elif t in (')', ']', '}'):
+                        if d == 0: break
+                        d -= 1
+                    elif t in (',', ';') and d == 0: break
+                    j += 1
+                f = T(j)
+            if f != ',': break
+            j += 1
+    return out
+
+
+def _block_end(code, pos):
+    """Offset of the `}` closing the innermost {} block that contains POS (or
+    len(code)). For a for-header declaration this is the block enclosing the
+    whole `for` -- an OVER-approximation of its scope."""
+    d = 0
+    for k in range(pos, len(code)):
+        if code[k] == '{': d += 1
+        elif code[k] == '}':
+            if d == 0: return k
+            d -= 1
+    return len(code)
+
+
+def _scope_over(code, pos, hdr, raw=None):
+    """The end (offset of its last character) of the scope of a declaration at
+    POS: the enclosing block for a block declaration, and the whole statement
+    for a for/while/switch/if header declaration -- an `if`'s else branch
+    included, which the first version missed. Given RAW (CODE before
+    _blank_pp, same offsets), _stmt_end REFUSES the shapes it can see it
+    cannot measure on preprocessor-blanked text (a conditional directive where
+    a statement starts or between an if body and its else) instead of
+    returning a short scope. NOT exact: a brace duplicated across #if/#else
+    arms INSIDE a braced extent is still miscounted, since _close_brace runs
+    on blanked text and RAW is consulted only at statement starts (fourth
+    review; -Wshadow in shadowcheck is the backstop). It also skips
+    labels and [[attributes]] (third review, 2026-12-13: all three made the
+    scope SHORT, which turned a shadow refusal into a silent pass -- the
+    deliberate over-approximation this replaced had refused all three)."""
+    # A header declaration's scope is its whole STATEMENT -- for an `if`, the
+    # entire if/else chain -- and _stmt_end finds exactly that, braced body or
+    # not. Falling back to the enclosing block made k_cofac_ecm's
+    # `for (int i = 0; i < L; i++) g.v[i] = ...;` (unbraced) appear to reach the
+    # later `finish(...)` call, whose own loop also names `i`.
+    if hdr is not None:
+        km = re.search(r'\b(?:for|while|switch|if)\s*(?:constexpr\s*)?$', code[:hdr])
+        assert km, 'a header declaration with no for/while/switch/if before its paren'
+        return _stmt_end(code, km.start(), raw) - 1
+    return _block_end(code, pos)
+
+
+def _lambda_captures(icode, pnames):
+    """Every identifier the lambda body names, except its parameters and member
+    names (`.x`, `->x`) -- deliberately OVER-approximate. Subtracting the
+    body's own declarations was tried and is the SILENT direction: any
+    spurious "declaration" (`if (lane & mask)`, a continuation line
+    `stride * mask;`) removed a real capture from the shadow check (second
+    review, 2026-12-13). An extra name here can only cause a loud refusal.
+    This pre-check is an early warning; the sound check is the compiler's
+    -Wshadow (metal/shadowcheck.py)."""
+    code = _blank_pp(icode)
+    caps = set()
+    for m in re.finditer(r'(?<![\w.])[A-Za-z_]\w*', code):
+        if code[:m.start()].rstrip().endswith('->'): continue
+        if m.group(0) not in pnames: caps.add(m.group(0))
+    return caps
+
+
+def inline_lambdas(body):
+    """MSL has no lambdas. Every VOID by-reference lambda called only as a
+    statement,
+        auto NAME = [&](T1 p1, T2 &p2, ...) { BODY };
+        ...  NAME(a1, a2, ...);
+    has each call replaced by a scope of its own,
+        do { T1 p1 = (a1); SPACE T2 &p2 = (a2); ... BODY } while (0);
+    which is what a [&] lambda means: by-value parameters are fresh copies,
+    reference parameters alias the argument, and everything else in BODY names
+    the enclosing function's variables -- now by being in their scope rather
+    than by capture. A `return;` becomes `break;` (asserted to be outside any
+    loop/switch of the lambda's own). Generic (`auto`) lambdas are
+    inline_degree_lambdas' business, and value-returning ones (`-> T`) are left
+    alone for their generator to refuse.
+
+    Two ways the substitution could silently mean something else, both
+    ASSERTED rather than assumed:
+      * SELF-INITIALISATION: an argument naming a lambda parameter.
+        `do_slow(t, ...)` with a parameter `t` would emit `uint32_t t = (t);`,
+        which compiles and reads the uninitialised new `t`.
+      * SHADOWING: a name the lambda captures, re-declared between the lambda
+        and a call. A capture binds at the lambda; an inlined copy binds at the
+        call, so a declaration in between would be silently picked up instead.
+    A reference parameter's address space is the argument's, found the way
+    qualify_locals finds a pointer's; one it cannot tell is an error.
+    Returns (body, {lambda: copies})."""
+    done = {}
+    # `const auto` included: matching from `auto` left the `const` glued to
+    # whatever statement followed the removed lambda.
+    head = re.compile(r'(?:\bconst\s+)?auto\s+(\w+)\s*=\s*\[&\]\s*\(([^()]*)\)\s*\{')
+    start = 0
+    while True:
+        code = _blank(body)
+        m = next((m for m in head.finditer(code, start)
+                  if not re.search(r'\bauto\b', m.group(2))), None)
+        if not m: break
+        name = m.group(1)
+        a = m.end() - 1; z = _close_brace(code, a)
+        assert code[z + 1] == ';', '%s: lambda not terminated by `};`' % name
+        params = [q.strip() for q in _split_args(m.group(2)) if q.strip()]
+        pnames = [param_name(q) for q in params]
+        inner = _rewrite_returns(body[a + 1:z], name)
+        # the enclosing block: the lambda's scope ends where it does
+        d, scope_end = 0, None
+        for k in range(z + 2, len(code)):
+            if code[k] == '{': d += 1
+            elif code[k] == '}':
+                if d == 0: scope_end = k; break
+                d -= 1
+        assert scope_end is not None, name
+        fn = [(nm, ps, fa, fb) for nm, ps, fa, fb in function_spans(body) if fa <= m.start() < fb]
+        assert len(fn) == 1, '%s: not inside exactly one function' % name
+        tab = _symtab(fn[0][1], body[fn[0][2]:fn[0][3]], None, {})
+        # the identifiers the body reads from the enclosing scope
+        captures = _lambda_captures(_blank(inner), set(pnames))
+        uses = [u for u in re.finditer(r'\b%s\b' % re.escape(name), code[z:scope_end])]
+        out, i, n = body[:m.start()], z + 2, 0
+        out += '/* %s: inlined at each call (portlib.inline_lambdas) */' % name
+        for u in uses:
+            c = z + u.start()
+            cm = re.match(r'%s\s*\(' % re.escape(name), code[c:])
+            assert cm, '%s is used other than as a call' % name
+            pa = c + cm.end() - 1
+            dd, pz = 0, pa
+            while True:
+                if code[pz] == '(': dd += 1
+                elif code[pz] == ')':
+                    dd -= 1
+                    if dd == 0: break
+                pz += 1
+            semi = re.match(r'\s*;', code[pz + 1:])
+            assert semi, '%s: a call whose value is used cannot be inlined' % name
+            args = [x.strip() for x in call_args(body[pa + 1:pz])]
+            assert len(args) == len(params), ('%s: called with %d arguments, declares %d'
+                                              % (name, len(args), len(params)))
+            for x in args:
+                hit = [p for p in pnames if re.search(r'\b%s\b' % re.escape(p), _blank(x))]
+                assert not hit, ('%s(%s): argument %r names lambda parameter %s -- inlined it'
+                                 ' would initialise the parameter from itself'
+                                 % (name, ', '.join(args), x, hit))
+            # A declaration between the lambda and this call whose scope (over-
+            # approximated, _scope_over) reaches the call would be what the
+            # inlined copy binds.
+            pcode = _blank_pp(code)
+            for w, dpos, hdr in _declarations(pcode[z + 2:c]):
+                if w in captures and _scope_over(
+                        pcode, z + 2 + dpos, None if hdr is None else z + 2 + hdr, code) > c:
+                    raise AssertionError(
+                        '%s captures %s, which is re-declared at offset %d before the call at'
+                        ' offset %d; inlined, the call would bind the new %s'
+                        % (name, w, z + 2 + dpos, c, w))
+            decls = []
+            for q, x in zip(params, args):
+                q = q.split('=', 1)[0].strip()
+                if re.search(r'&', q) and not re.search(_SPACE, q):
+                    sp = _base_space(x, tab, None, {})
+                    if not sp and re.fullmatch(r'\w+', x) and re.search(
+                            r'(?:^|[;{(]\s*)(?:const\s+)?(?!(?:return|else|case|goto|delete|throw)\b)[\w:<>]+\s+(?:\w+\s*(?:=\s*[^,;*&]+)?,\s*)*'
+                            + x + r'\s*[=,;]', _blank(body[fn[0][2]:fn[0][3]]), re.M):
+                        sp = 'thread'   # a later name in `T a = 0, b = 0;`, a non-pointer local
+                    assert sp, '%s: cannot tell the address space of reference argument %r' % (name, x)
+                    q = ('const %s %s' % (sp, q[6:])) if q.startswith('const ') else '%s %s' % (sp, q)
+                decls.append('%s = (%s);' % (q, x))
+            out += body[i:c] + 'do { /* %s(%s) */ %s%s} while (0);' % (
+                name, ', '.join(args), ' '.join(decls), inner)
+            i = pz + 1 + semi.end(); n += 1
+        assert n, '%s is never called' % name
+        body = out + body[i:]
+        done[name] = done.get(name, 0) + n
+        start = m.start()
+    return body, done
+
+
+_PURE_MASK_CALLS = ('__activemask', 'uint', 'uint32_t', 'unsigned')
+
+
+def width_shuffles(body):
+    """CUDA's WIDTH-limited shuffles, which MSL has no form of:
+        __shfl_up_sync(m, v, d, w)  ->  cu_shfl_up_w(v, d, w, threadIdx.x & 31u)
+        __shfl_sync(m, v, s, w)     ->  cu_shfl_idx_w(v, s, w, threadIdx.x & 31u)
+    (cuda_msl_compat.h). The lane is passed in because MSL exposes it only as a
+    kernel attribute; `threadIdx.x & 31u` is thread_index_in_simdgroup for the
+    1-D threadgroups this tree launches (metal-probe/lanemap.metal), and
+    thread_ids_to_helpers -- which must run AFTER this -- carries threadIdx
+    into any helper the call sits in. The three-argument forms are untouched
+    (compat macros); a four-argument __shfl_down_sync has no rewrite and is
+    refused rather than left to a macro arity error.
+
+    A 2-D threadgroup, where `threadIdx.x & 31u` would not be the lane, cannot
+    reach this: cuda_msl_compat.h's cu_dim has only `x`, so threadIdx.y does
+    not compile. The mask is dropped (the helper reads only the caller's own
+    group, so CUDA's group mask is implied); it is asserted to be free of side
+    effects, so dropping it cannot drop an effect.
+    Returns (body, {form: count})."""
+    counts = {}
+    for cu, fn in (('__shfl_up_sync', 'cu_shfl_up_w'), ('__shfl_sync', 'cu_shfl_idx_w'),
+                   ('__shfl_down_sync', None)):
+        out, i, n = [], 0, 0
+        code = _blank(body)
+        for m in re.finditer(r'\b%s\s*\(' % cu, code):
+            a = m.end() - 1; d, z = 0, a
+            while True:
+                if code[z] == '(': d += 1
+                elif code[z] == ')':
+                    d -= 1
+                    if d == 0: break
+                z += 1
+            args = [x.strip() for x in call_args(body[a + 1:z])]
+            if len(args) == 3: continue
+            assert len(args) == 4 and fn, '%s with %d arguments has no MSL rewrite: %s' % (
+                cu, len(args), body[m.start():z + 1])
+            mk = _blank(args[0])
+            # Side effects: increments, any assignment (`<<=`/`>>=` included --
+            # the old lookbehind exempted them), and any call, templated or not,
+            # except a few known to be pure. A false refusal is loud.
+            calls = [c.group(1) for c in re.finditer(
+                r'([A-Za-z_]\w*)\s*(?:<[^<>()]*>)?\s*\(', mk)]
+            assert not (re.search(r'\+\+|--|<<=|>>=|(?<![=!<>])=(?!=)', mk) or
+                        [c for c in calls if c not in _PURE_MASK_CALLS]), (
+                '%s: mask %r may have a side effect, and the rewrite drops it' % (cu, args[0]))
+            out.append(body[i:m.start()])
+            out.append('%s(%s, %s, %s, threadIdx.x & 31u)' % (fn, args[1], args[2], args[3]))
+            i = z + 1; n += 1
+        out.append(body[i:]); body = ''.join(out)
+        if n: counts[cu] = n
+    return body, counts
 
 
 IDS_NAMES = ('_tid', '_ntid', '_bid', '_lid', '_bdim', '_gdim')
@@ -1015,6 +1596,44 @@ def _argname(p):
     return re.sub(r'.*?(\w+)\s*$', r'\1', p.strip().replace('*', ' '))
 
 
+def mutated_scalar_params(params, inner):
+    """Names of the non-pointer parameters the kernel body ASSIGNS to or takes
+    the ADDRESS of. CUDA's by-value parameters are ordinary mutable locals
+    (`if (dn) n = min(n, *dn);`); MSL binds a scalar as `constant T &`, which is
+    read-only, and `&p` of it is a `constant` pointer no thread-space helper
+    accepts (k_cofac's `mz_cmp<L>(&m, &lim2)`). Over-detection is harmless (a
+    needless copy); a miss is a loud compile error."""
+    code = _blank(inner)
+    out = []
+    for p in params:
+        if '*' in p or '&' in p: continue
+        nm = _argname(p)
+        if re.search(r'(?<![.\w>])%s\s*(?:\.\w+|\[[^\]]*\])*\s*(?:[-+*/%%&|^]|<<|>>)?=(?!=)'
+                     % re.escape(nm), code) \
+                or re.search(r'&\s*\w+\s*=\s*%s\b' % re.escape(nm), code) \
+                or re.search(r'(?<![.\w>])%s\s*(?:\+\+|--)|(?:\+\+|--)\s*%s\b'
+                             % (re.escape(nm), re.escape(nm)), code) \
+                or _address_taken(nm, code):
+            out.append(nm)
+    return out
+
+
+def _address_taken(nm, code):
+    """Is there a UNARY `&NAME` (or `&(NAME)`) in CODE? Binary `a & NAME`
+    follows an operand (identifier, number, `)` or `]`); unary follows anything
+    else -- or a keyword, or the `)` of a pointer cast."""
+    for m in re.finditer(r'(?<!&)&(?!&)[\s(]*%s\b' % re.escape(nm), code):
+        pre = code[:m.start()].rstrip()
+        if not pre or not (pre[-1].isalnum() or pre[-1] in '_)]'):
+            return True
+        if re.search(r'\b(?:return|case|sizeof)$', pre):
+            return True
+        # `(const uint32_t *)&n`: a `)` that closes a CAST makes `&` unary
+        if re.search(r'\(\s*[\w\s:<>,]*\*\s*\)$', pre):
+            return True
+    return False
+
+
 def emit_kernels(body, K, tparams_all, optional_buffers):
     """Turn every CUDA kernel named in K ({name: (tparams|None, [inst tuples])},
     portlib.derive_K) into MSL. A plain kernel becomes a `kernel` function; a
@@ -1126,18 +1745,52 @@ def emit_kernels(body, K, tparams_all, optional_buffers):
         assert tparams is not None or tail_struct(name, params) is None, (
             '%s is not templated and has more than 31 parameters; give the plain-kernel'
             ' path the tail too' % name)
+        # A scalar parameter the body assigns to: CUDA's is a mutable copy, MSL's
+        # `constant T &` is not. A plain kernel binds it as NAME_arg and copies it
+        # into a local of the CUDA name; a _body template takes it BY VALUE, so
+        # the wrapper's binding is copied at the call.
+        mut = mutated_scalar_params(params, inner)
+        if mut: print('  %s: mutable copies of scalar parameter(s) %s' % (name, ', '.join(mut)))
         if tparams is None:
-            assert name not in optional_buffers, (
-                '%s is not templated, so it has no wrapper to forward an optional'
-                ' buffer through; give it one or drop the entry' % name)
-            head = 'kernel void %s(\n    %s)\n{\n    CUDA_KERNEL_IDS\n' % (
-                name, ',\n    '.join([_bufparam(p, k) for k, p in enumerate(params)]
-                                     + smem_param + IDS))
+            # An optional buffer of a PLAIN kernel has no wrapper to forward it,
+            # so the kernel forwards it itself: the binding is NAME_arg, declared
+            # under its function constant, and the body gets a local of the CUDA
+            # name that is null when the argument does not exist -- the same
+            # local the templated path builds in its wrapper, built in place.
+            # (A function-constant argument may be NAMED only where it exists,
+            # and the `if` makes the only reference conditional on it.)
+            _names = [_argname(p) for p in params]
+            _want = optional_buffers.get(name, ())
+            if _want: opt_seen.add(name)
+            for _w in _want:
+                assert _w in _names, ('%s has no parameter named %s' % (name, _w))
+                assert '*' in params[_names.index(_w)], (
+                    '%s: optional %s is not a pointer' % (name, _w))
+            opt = set(_names.index(w) for w in _want)
+            opt_indices |= opt
+            kp = []
+            for k, p in enumerate(params):
+                q = _bufparam(p, k, opt)
+                if _argname(p) in mut:
+                    q = re.sub(r'&(\w+)(\s*\[\[)', r'&\1_arg\2', q, count=1)
+                if k in opt:
+                    q, _nr = re.subn(r'\b(\w+)(\s*\[\[)', r'\1_arg\2', q, count=1)
+                    assert _nr == 1, q
+                kp.append(q)
+            copies = ''.join('    %s = %s_arg;\n' % (p.strip(), _argname(p))
+                             for p in params if _argname(p) in mut)
+            for k in sorted(opt):
+                pk = params[k].strip(); an = _argname(pk)
+                copies += ('    device %s = nullptr;\n    if (%s) %s = %s_arg;\n'
+                           % (pk, bound_name(k), an, an))
+            head = 'kernel void %s(\n    %s)\n{\n    CUDA_KERNEL_IDS\n%s' % (
+                name, ',\n    '.join(kp + smem_param + IDS), copies)
             newtext = head + inner + '}\n'
         else:
             head = tg_types + ('template <%s>\nstatic inline void %s_body(\n    %s)\n{\n    CUDA_KERNEL_IDS\n'
                     % (', '.join(tparams), name,
-                       ',\n    '.join([_plainparam(p) for p in params] + smem_plain
+                       ',\n    '.join([(p.strip() if _argname(p) in mut else _plainparam(p))
+                                         for p in params] + smem_plain
                                         + tg_params + IDS_PLAIN)))
             wrappers = []
             _names = [_argname(p) for p in params]
@@ -1222,17 +1875,70 @@ def counters64(body, names):
     """64-bit DIAGNOSTIC counters become uint32 pairs: Metal has no 64-bit
     atomics at all (Phase 0). Two little-endian uint32 words at one address ARE
     a little-endian uint64, so the host's 8-byte readback is unchanged. Sound
-    only because nothing computes from them. The `(_opt)?` covers the local an
-    optional-buffer wrapper forwards through (`_` is a word character, so a bare
-    \\b would miss it). Returns (body, {name: sites})."""
+    only because nothing computes from them. The `(_opt|_arg)?` covers the names
+    an optional-buffer wrapper forwards through -- `NAME_opt` (templated kernels)
+    and the `NAME_arg` binding (plain kernels, third review) -- since `_` is a
+    word character and a bare \\b would miss both. `atomicAdd(&NAME[i], v)`
+    becomes `atomicAdd64(&NAME[2u * i], v)`. Returns (body, {name: sites}).
+    By NAME across the whole text: a caller with an unrelated pointer of the same
+    name elsewhere must pass only the kernels that own the counter."""
     hit = {}
     for c in names:
-        body, n1 = re.subn(r'device ulong \*( ?)' + c + r'(_opt)?\b',
-                           lambda m, c=c: 'device uint32_t *' + m.group(1) + c + (m.group(2) or ''),
-                           body)
-        body, n2 = re.subn(r'\batomicAdd\(\s*' + c + r'\s*,', 'atomicAdd64(' + c + ',', body)
-        hit[c] = n1 + n2
+        # code only: a comment or string quoting the add is prose, and counting
+        # it would let a missed real site hide behind it (fourth review)
+        mask = _code_mask(body)
+        n1 = n2 = 0
+        def _ty(m, c=c):
+            nonlocal n1
+            if not mask[m.start()]: return m.group(0)
+            n1 += 1
+            return 'device uint32_t *' + m.group(1) + c + (m.group(2) or '')
+        body = re.sub(r'device ulong \*( ?)' + c + r'(_opt|_arg)?\b', _ty, body)
+        mask = _code_mask(body)
+        def _ad(m, c=c):
+            nonlocal n2
+            if not mask[m.start()]: return m.group(0)
+            n2 += 1
+            return 'atomicAdd64(' + c + ','
+        body = re.sub(r'\batomicAdd\(\s*' + c + r'\s*,', _ad, body)
+        # the ELEMENT form, atomicAdd(&c[i], v): an element is now TWO words, so
+        # the index doubles. Matching only the pointer form left any element add
+        # resolving to compat's 32-bit atomicAdd through an implicit narrowing --
+        # the wrong word and no carry, silently (third review, 2026-12-13).
+        out, i, n3 = [], 0, 0
+        mask = _code_mask(body)
+        for m in re.finditer(r'\batomicAdd\(\s*&\s*' + c + r'\s*\[', body):
+            if m.start() < i or not mask[m.start()]: continue
+            z = _close_of_bracket(body, m.end() - 1)
+            idx = body[m.end():z].strip()
+            idx = idx if re.fullmatch(r'[\w.]+', idx) else '(%s)' % idx
+            out.append(body[i:m.start()] + 'atomicAdd64(&%s[2u * %s]' % (c, idx))
+            i = z + 1; n3 += 1
+        body = ''.join(out) + body[i:]
+        # Any add on the counter NOT in one of the two forms above -- `NAME + i`,
+        # `atomicAdd (NAME, ..)`, `&(NAME[i])` -- would now resolve to compat's
+        # 32-bit atomicAdd through an implicit narrowing, since the declaration
+        # was retyped regardless: the wrong word and no carry, and MSL compiles
+        # it without a diagnostic (measured). Refused instead (fourth review).
+        res = re.search(r'\batomicAdd\s*\(\s*&?\s*\(?\s*%s(?:_opt|_arg)?\b' % c, _blank(body))
+        assert not res, ('counters64: an add on %s in a form this cannot convert: %r'
+                         % (c, body[res.start():res.start() + 60]))
+        hit[c] = n1 + n2 + n3
     return body, hit
+
+
+def _close_of_bracket(text, lb):
+    """Index of the `]` matching the `[` at LB, counting () and [] (an index
+    may call a function or index another array)."""
+    d = 0
+    for j in range(lb, len(text)):
+        if text[j] in '([': d += 1
+        elif text[j] in ')]':
+            d -= 1
+            if d == 0:
+                assert text[j] == ']', 'unbalanced index at %d: %r' % (lb, text[lb:lb + 40])
+                return j
+    raise AssertionError('unterminated index at %d: %r' % (lb, text[lb:lb + 40]))
 
 
 def ull_counters(src_body):
@@ -1255,3 +1961,488 @@ def ull_counters(src_body):
                 raise AssertionError('64-bit counter %s is used other than atomically at'
                                      ' line %d: %r' % (nm, line, code[u.start() - 30:u.end() + 20].strip()))
     return names
+
+
+# ---- which kernel parameters can be null: derived, both ways ------------
+# Metal has no unbound argument. A parameter the host may pass null for must be
+# declared under a function constant (emit_kernels' optional_buffers), or the
+# launch is undefined -- the validation layer aborts, and metal_rt now refuses
+# it outright when the kernel reads the argument. So each generator's
+# OPTIONAL_BUFFERS table must contain every parameter that CAN be null and
+# should contain nothing else. Both sets are derived here from the CUDA sources
+# (third review, 2026-12-13): the tables had been written from memory, and
+# unified main's queue_record(nacc, NULL) path passed NULL to four td kernels
+# whose table entries nobody had added.
+
+def cuda_kernels(paths):
+    """name -> {'params': [decl, ...], 'body': blanked body text, 'file': path}
+    for every __global__ DEFINITION in PATHS (prototypes skipped). Anchored on
+    the function name, as kernel_template_params is. A kernel defined twice
+    (in two files) is refused."""
+    out = {}
+    for path in paths:
+        raw = open(path).read()
+        t = _blank(raw)
+        for m in re.finditer(r'\bvoid\s+(\w+)\s*\(', t):
+            lo = max(t.rfind(';', 0, m.start()), t.rfind('}', 0, m.start())) + 1
+            if '__global__' not in t[lo:m.start()]:
+                continue
+            a = m.end() - 1
+            b = _close_paren(t, a)
+            ob = _skip_ws(t, b + 1)
+            if t[ob] != '{':
+                continue                       # a prototype
+            z = _close_brace(t, ob)
+            name = m.group(1)
+            assert name not in out, 'kernel %s defined twice (%s, %s)' % (
+                name, out[name]['file'], path)
+            out[name] = {'params': [p.strip() for p in _split_args(_strip_comments(raw[a + 1:b]))
+                                    if p.strip()],
+                         'body': t[ob:z + 1], 'file': path}
+    return out
+
+
+def _launch_at(text, j):
+    """Parse the launch whose `<<<` is at J in TEXT. Returns (e, base, targs,
+    m, parts, a, b): callee start, callee name, template-argument list (or
+    None), the `>>>` offset, the configuration parts, and the argument list's
+    parentheses. The ONE launch parser: rewrite_launches and kernel_launches
+    both use it."""
+    k = j
+    while k > 0 and text[k - 1].isspace(): k -= 1
+    targs = None
+    if text[k - 1] == '>':
+        d = 0; lt = k - 1
+        while lt >= 0:
+            if text[lt] == '>': d += 1
+            elif text[lt] == '<':
+                d -= 1
+                if d == 0: break
+            lt -= 1
+        targs = _split_args(text[lt + 1:k - 1]); k = lt
+    e = k
+    while e > 0 and (text[e - 1].isalnum() or text[e - 1] == '_'): e -= 1
+    base = text[e:k]
+    assert base, 'a launch with no callee at %d' % j
+    # Scan to the closing >>>. The configuration can contain `->`
+    # (S->apply_smem) and std::min<T>(...); at depth 0 a `>` closes
+    # nothing and is an operator (`xmax >> log_region`).
+    d = 0; m = j + 3
+    while m < len(text):
+        c = text[m]
+        if c == '>' and text[m - 1] == '-':
+            m += 1; continue
+        if c in '<(': d += 1
+        elif c in ')': d -= 1
+        elif c == '>':
+            if d == 0:
+                if text[m:m + 3] == '>>>': break
+            else:
+                d -= 1
+        m += 1
+    assert text[m:m + 3] == '>>>', 'unterminated launch configuration at %d' % j
+    parts = _split_args(text[j + 3:m])
+    a = text.index('(', m); d = 0; b = a
+    while b < len(text):
+        if text[b] == '(': d += 1
+        elif text[b] == ')':
+            d -= 1
+            if d == 0: break
+        b += 1
+    return e, base, targs, m, parts, a, b
+
+
+_CTRL = {'if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof', 'defined',
+         'constexpr', 'alignof', 'decltype'}
+
+
+def _enclosing_callable(t, pos):
+    """The innermost function or lambda whose body encloses POS in blanked T:
+    (kind, name, param text, body start, body end), kind 'func' or 'lambda'
+    (name: the `auto NAME = [..]` it is stored in, or '' if none). None at
+    file scope."""
+    d, j = 0, pos - 1
+    while j >= 0:
+        c = t[j]
+        if c == '}': d += 1
+        elif c == '{':
+            if d: d -= 1
+            else:
+                k = j - 1
+                while k >= 0 and t[k].isspace(): k -= 1
+                hm = re.search(r'(?:->\s*[\w:<>*&\s]+?|\bmutable|\bconst|\bnoexcept)\s*$', t[max(0, k - 80):k + 1])
+                if hm and t[k] != ')':
+                    k = max(0, k - 80) + hm.start() - 1
+                    while k >= 0 and t[k].isspace(): k -= 1
+                if k >= 0 and t[k] == ')':
+                    dd, pa = 0, k
+                    while pa >= 0:
+                        if t[pa] == ')': dd += 1
+                        elif t[pa] == '(':
+                            dd -= 1
+                            if dd == 0: break
+                        pa -= 1
+                    b = pa - 1
+                    while b >= 0 and t[b].isspace(): b -= 1
+                    if b >= 0 and t[b] == ']':
+                        lm = re.search(r'\bauto\s+(?:const\s+)?(\w+)\s*=\s*\[[^\[\]]*$', t[max(0, b - 200):b])
+                        return ('lambda', lm.group(1) if lm else '', t[pa + 1:k], j, _close_brace(t, j))
+                    e = b + 1
+                    while b >= 0 and (t[b].isalnum() or t[b] == '_'): b -= 1
+                    nm = t[b + 1:e]
+                    if nm and nm not in _CTRL:
+                        return ('func', nm, t[pa + 1:k], j, _close_brace(t, j))
+        j -= 1
+    return None
+
+
+def _call_sites(name, kind, scope, files):
+    """(text, offset of `(`, file) for each call of NAME: a function anywhere
+    in FILES (blanked texts), a lambda only after its own definition inside
+    the function SCOPE=(text, start, end) that holds it. The definition's own
+    parameter list is excluded."""
+    if kind == 'lambda':
+        t, a, z = scope
+        for m in re.finditer(r'(?<![\w.>])%s\s*\(' % re.escape(name), t[a:z]):
+            yield t, a + m.end() - 1
+        return
+    for t in files:
+        for m in re.finditer(r'(?<![\w.>:])%s\s*(?:<[^;{}()]*?>)?\s*\(' % re.escape(name), t):
+            pa = m.end() - 1
+            nx = _skip_ws(t, _close_paren(t, pa) + 1)
+            if re.match(r'(?:const\s*|noexcept\s*|->\s*[\w:<>*&\s]+?)?\{', t[nx:nx + 60]):
+                continue                        # the definition (a `:` would be a ternary)
+            pre = t[max(0, m.start() - 40):m.start()]
+            if re.search(r'(?:\bstatic|\binline|\bint|\bvoid|\bauto|[*&])\s*$', pre):
+                continue                        # a declaration
+            yield t, pa
+
+
+def _strip_casts(x):
+    """X without enclosing parentheses and pointer casts: `(T *)(e)`,
+    `static_cast<T *>(e)`, `reinterpret_cast<..>(e)`, `const_cast<..>(e)`."""
+    while True:
+        x = x.strip()
+        y = x
+        if x.startswith('(') and _close_paren(x, 0) == len(x) - 1:
+            y = x[1:-1]
+        else:
+            cm = re.match(r'\((?:const\s+)?[\w:\s<>,]*\*[\s*const]*\)\s*', x)
+            if cm and cm.end() < len(x):
+                y = x[cm.end():]
+            else:
+                sm = re.match(r'(?:static|reinterpret|const)_cast\s*<', x)
+                if sm:
+                    lt = sm.end() - 1
+                    gt = _close_of(x, lt)
+                    pa = _skip_ws(x, gt + 1)
+                    if pa < len(x) and x[pa] == '(' and _close_paren(x, pa) == len(x) - 1:
+                        y = x[pa + 1:-1]
+        if y == x:
+            return x
+        x = y
+
+
+def null_expr(x):
+    """True if the expression X is, or may be, a null pointer: a literal null
+    (NULL, nullptr, 0, `{}`), possibly cast or parenthesised, or a
+    conditional with such an arm."""
+    x = _strip_casts(_blank(x))
+    if re.fullmatch(r'NULL|nullptr|0[lLuU]*|\{\s*\}', x):
+        return True
+    d, q = 0, -1
+    for i, c in enumerate(x):              # a top-level ?: splits into arms
+        if c in '([{': d += 1
+        elif c in ')]}': d -= 1
+        elif c == '?' and d == 0 and q < 0: q = i
+        elif c == ':' and d == 0 and q >= 0 and x[i - 1] != ':' and (i + 1 >= len(x) or x[i + 1] != ':'):
+            return null_expr(x[q + 1:i]) or null_expr(x[i + 1:])
+    return False
+
+
+def null_tested(p, code):
+    """True if blanked kernel CODE uses pointer P as a truth value: `if (p)`,
+    `!p`, `p && ..`, `.. || p`, `p ? ..`, `p == nullptr`, `NULL != p`,
+    `(p)` in a condition. A use as a value -- p[i], p->x, *p, an argument
+    f(.., p) -- is not a test."""
+    v = r'(?!\s*(?:\[|\.|->|\())'             # not indexed/dereferenced/called
+    nd = r'(?<![\w.>\]*&])'                     # not *p, &p, a member, a longer name
+    return bool(re.search('|'.join([
+        r'\bif\s*\(\s*!?\s*\(?\s*%s\s*\)' % p,
+        r'!\s*\(?\s*%s\b%s' % (p, v),
+        r'(?:&&|\|\|)\s*\(?\s*%s\b%s' % (p, v),
+        nd + r'%s\s*\)?\s*(?:&&|\|\||\?)' % p,
+        nd + r'%s\s*[!=]=\s*(?:\(\s*[\w:\s]+\*\s*\)\s*)?(?:nullptr|NULL|0)\b' % p,
+        r'\b(?:nullptr|NULL)\s*[!=]=\s*%s\b' % p,
+        r'\bbool\s+\w+\s*=\s*!?\s*%s\s*;' % p]), code))
+
+
+def _kernel_candidates(var, fn_body, t, kernels, depth=0):
+    """Kernel names a kernel-POINTER variable VAR may hold, from its
+    assignments in FN_BODY: kernel names on the right-hand side, or the kernel
+    names a helper function on the right returns (pipe_apply_kern)."""
+    out = set()
+    for am in re.finditer(r'(?<![\w.>])%s\s*=(?!=)\s*([^;]+);' % re.escape(var), fn_body):
+        rhs = am.group(1)
+        ks = set(re.findall(r'\b(k_\w+)\b', rhs)) & set(kernels)
+        if ks:
+            out |= ks; continue
+        cm = re.match(r'\s*(\w+)\s*(?:<[^()]*>)?\s*\(', rhs)
+        if cm and depth < 2:
+            fm = re.search(r'\b%s\s*\(' % cm.group(1) + r'[^;{}]*\)\s*\{', t)
+            if fm:
+                fb = t[fm.end() - 1:_close_brace(t, fm.end() - 1) + 1]
+                out |= set(re.findall(r'\b(k_\w+)\b', fb)) & set(kernels)
+    return out
+
+
+def kernel_launches(paths, kernels):
+    """Every launch in PATHS of a kernel in KERNELS (from cuda_kernels):
+    yields dicts {file, kernels (candidate set), args (raw strings), fn}.
+    A launch through a kernel-pointer variable is resolved to the kernels it
+    may hold; one that cannot be resolved is yielded with an EMPTY candidate
+    set, so a caller can refuse rather than skip it."""
+    for path in paths:
+        raw = open(path).read()
+        t = _blank(raw)
+        for lm in re.finditer('<<<', t):
+            e, base, targs, m, parts, a, b = _launch_at(t, lm.start())
+            fn = _enclosing_callable(t, lm.start())
+            if base in kernels:
+                cands = {base}
+            else:
+                cands = _kernel_candidates(base, t[fn[3]:fn[4]] if fn else '', t, kernels)
+                pnames = [param_name(q) for q in _split_args(fn[2])] if fn else []
+                if not cands and fn and fn[0] == 'func' and base in pnames:
+                    # a kernel passed in as a function-pointer PARAMETER
+                    # (run_device_cases): the kernels its callers pass
+                    i = pnames.index(base)
+                    for ct, pa in _call_sites(fn[1], 'func', None, [t]):
+                        args = call_args(ct[pa + 1:_close_paren(ct, pa)])
+                        if i < len(args):
+                            cands |= set(re.findall(r'\b(k_\w+)\b', args[i])) & set(kernels)
+            yield {'file': path, 'callee': base, 'kernels': cands, 'fn': fn, 'text': t,
+                   'pos': lm.start(),
+                   'args': [x.strip() for x in call_args(raw[a + 1:b].replace('\\\n', '\n'))]}
+
+
+def _allocations(name, t, fs, fz):
+    """Offsets in T[FS:FZ] of every allocation of NAME: a call whose name
+    contains `alloc` taking `&NAME` (possibly cast) as its first argument."""
+    return [fs + am.start() for am in re.finditer(
+        r'\b\w*[Aa]lloc\w*\s*\(\s*(?:\([^()]*\)\s*)?&\s*%s\b' % re.escape(name), t[fs:fz])]
+
+
+def _null_killed(name, t, fn, q, pos):
+    """True if a null stored into NAME at Q cannot reach a launch at POS: an
+    allocation of NAME lies in a block enclosing POS, before POS, and after Q
+    -- or, for a store AFTER the launch (a loop-carried `x = NULL;` following
+    a free), anywhere before POS in such a block, since the loop passes
+    through it again. This is the declare-then-cudaMalloc idiom; a store the
+    allocation does not dominate stays a possible null."""
+    params, fs, fz = fn
+    for a in _allocations(name, t, fs, pos):
+        if _block_end(t, a) >= pos and (q > pos or a > q):
+            return True
+    return False
+
+
+def _rhs_at(t, k):
+    """The assigned expression starting at K: up to the first top-level `,`
+    or `;` (a multi-declarator `T *a = NULL, *b = NULL;` is two stores), with
+    any chained `x = y = ` prefix dropped."""
+    d, e = 0, k
+    while e < len(t):
+        c = t[e]
+        if c in '([{': d += 1
+        elif c in ')]}':
+            if d == 0: break
+            d -= 1
+        elif c in ',;' and d == 0: break
+        e += 1
+    rhs = t[k:e]
+    while True:
+        m = re.match(r'\s*[A-Za-z_]\w*\s*=(?!=)', rhs)
+        if not m: return rhs
+        rhs = rhs[m.end():]
+
+
+def _may_be_null(x, t, pos, files, depth=0, seen=None):
+    """True if expression X, evaluated at POS in blanked T, may be a null
+    pointer: a null literal or conditional arm (null_expr), or an identifier
+    some store in its enclosing function or lambda makes null (stores an
+    allocation dominates excepted, _null_killed), or a parameter of that
+    function or lambda whose default is null or that some CALLER passes a
+    possibly-null value for -- followed through FILES, to depth 4."""
+    if null_expr(x):
+        return True
+    xs = _blank(x).strip()
+    if depth > 4 or not re.fullmatch(r'[A-Za-z_]\w*', xs):
+        return False
+    seen = seen if seen is not None else set()
+    key = (id(t), pos, xs)
+    if key in seen:
+        return False
+    seen.add(key)
+    fn = _enclosing_callable(t, pos)
+    if not fn:
+        return False
+    kind, name, params, fs, fz = fn
+    for am in re.finditer(r'(?<![\w.>])%s\s*=(?!=)' % re.escape(xs), t[fs:fz]):
+        q = fs + am.start()
+        rhs = _rhs_at(t, fs + am.end())
+        if null_expr(rhs):
+            if not _null_killed(xs, t, (params, fs, fz), q, pos):
+                return True
+        elif _may_be_null(rhs, t, q, files, depth + 1, seen):
+            return True
+    ps = _split_args(params)
+    if kind == 'lambda' and xs not in [param_name(p) for p in ps]:
+        # not the lambda's own: a capture, so its value is the enclosing
+        # function's at the point the lambda is defined (or later, by reference)
+        if _may_be_null(xs, t, fs, files, depth + 1, seen):
+            return True
+    for i, p in enumerate(ps):
+        if param_name(p) != xs:
+            continue
+        if '=' in p and null_expr(p.split('=', 1)[1]):
+            return True
+        if kind == 'lambda' and not name:
+            return False                       # an anonymous lambda: callers unknown
+        outer = _enclosing_callable(t, fs - 1) if kind == 'lambda' else None
+        scope = (t, outer[3], outer[4]) if outer else (t, fs, len(t))
+        for ct, pa in _call_sites(name, kind, scope, files):
+            args = call_args(ct[pa + 1:_close_paren(ct, pa)])
+            if i < len(args) and _may_be_null(args[i], ct, pa, files, depth + 1, seen):
+                return True
+    return False
+
+
+def nullable_params(kernels, host_paths):
+    """{kernel: {'tested': set, 'launch': set}} -- the pointer parameters each
+    kernel tests for null in its body, and those some launch in HOST_PATHS may
+    pass a null for (_may_be_null on the argument, or an omitted argument
+    whose default is null). Also returns the launches that could not be
+    resolved to a kernel (callee names), which a caller should refuse."""
+    res = {k: {'tested': set(), 'launch': set()} for k in kernels}
+    for k, kv in kernels.items():
+        for p in kv['params']:
+            if '*' in p.split('=', 1)[0] and null_tested(param_name(p), kv['body']):
+                res[k]['tested'].add(param_name(p))
+    files = [_blank(open(f).read()) for f in host_paths]
+    unresolved = []
+    for L in kernel_launches(host_paths, kernels):
+        if not L['kernels']:
+            unresolved.append('%s:%s' % (L['file'], L['callee']))
+            continue
+        t = files[host_paths.index(L['file'])]
+        for k in L['kernels']:
+            ps = kernels[k]['params']
+            assert len(L['args']) <= len(ps), ('%s launched with %d arguments, declares %d (%s)'
+                                               % (k, len(L['args']), len(ps), L['file']))
+            for i, p in enumerate(ps):
+                decl, _, dflt = p.partition('=')
+                if '*' not in decl:
+                    continue
+                if i >= len(L['args']):
+                    if dflt and null_expr(dflt):
+                        res[k]['launch'].add(param_name(p))
+                elif _may_be_null(L['args'][i], t, L['pos'], files):
+                    res[k]['launch'].add(param_name(p))
+    return res, unresolved
+
+
+def check_optional_buffers(table, derived, kernels_emitted, allow_extra=None, params=None,
+                           not_optional=None):
+    """Assert TABLE (a generator's OPTIONAL_BUFFERS) equals what nullable_params
+    derived, for every kernel this generator emits. ALLOW_EXTRA: {kernel:
+    {param: reason}} for an entry the derivation cannot see (each must still
+    be listed in TABLE, and must NOT be derivable -- a stale exemption fails)."""
+    allow_extra = allow_extra or {}
+    not_optional = not_optional or {}
+    for k in sorted(kernels_emitted):
+        need = derived[k]['tested'] | derived[k]['launch']
+        # NOT OPTIONAL although the scan finds a null that can reach the
+        # launch's argument. The scan is flow-insensitive and per kernel BASE
+        # name, so it cannot see two things a reader can:
+        #   GUARDED -- the host launches only once the buffer is allocated,
+        #              under a flag the scan cannot follow (e.g. rs_on);
+        #   UNREAD  -- null reaches only template instances that never touch
+        #              the parameter (e.g. INDEX=false).
+        # Either way the parameter must NOT be optional: psocheck builds every
+        # optional kernel with all its optional buffers absent, and a touching
+        # instance specialised against a constant null is a kernel that faults
+        # by construction -- for an unconditional atomic, Apple's compiler
+        # service crashes outright (k_record_scan npair, k_fill_atomic index;
+        # psocheck, 2026-12-13). Left non-optional, a host path that DOES pass
+        # null to a touching instance is refused by metal_rt, by name.
+        # Each entry carries its reason (a verified host guard or template
+        # parameter), must still be derived (else it is stale and is dropped),
+        # and must not be body-tested (a tested parameter tolerates null, so
+        # it is optional, not guarded).
+        g = set(not_optional.get(k, {}))
+        assert g <= derived[k]['launch'], ('%s: not_optional lists %s, which no launch may pass'
+                                          ' null any more -- drop it' % (k, sorted(g - derived[k]['launch'])))
+        assert not (g & derived[k]['tested']), ('%s: not_optional lists %s, which the body tests'
+                                                ' for null -- that is optional'
+                                                % (k, sorted(g & derived[k]['tested'])))
+        assert not (g & set(table.get(k, ()))), ('%s: %s both not_optional and optional'
+                                                 % (k, sorted(g & set(table.get(k, ())))))
+        for prm, why in not_optional.get(k, {}).items():
+            assert isinstance(why, str) and why.split(':')[0] in ('GUARDED', 'UNREAD'), (
+                '%s.%s: a not_optional reason must start GUARDED: or UNREAD:' % (k, prm))
+        need -= g
+        if params and k in params and len(params[k]) > MTL_MAX_BUFFER_ARGS:
+            # parameters MTL_TAIL_INDEX.. travel as fields of one struct (THE
+            # TAIL), not as bindings: a null there is address 0, which the body
+            # tests exactly as CUDA's does, and needs no function constant
+            tail = set(param_name(p) for p in params[k][MTL_TAIL_INDEX:])
+            need -= tail
+            assert not (set(table.get(k, ())) & tail), (
+                '%s: OPTIONAL_BUFFERS lists %s, which travel in the tail struct and are'
+                ' not bindings' % (k, sorted(set(table.get(k, ())) & tail)))
+        have = set(table.get(k, ()))
+        extra = set(allow_extra.get(k, {}))
+        assert need <= have, ('%s: %s may be null (body-tested %s, passed null by a launch %s)'
+                              ' but OPTIONAL_BUFFERS does not list it'
+                              % (k, sorted(need - have), sorted(derived[k]['tested']),
+                                 sorted(derived[k]['launch'])))
+        assert not (extra & need), ('%s: allow_extra lists %s, which the derivation now'
+                                    ' finds; drop the exemption' % (k, sorted(extra & need)))
+        assert have <= need | extra, ('%s: OPTIONAL_BUFFERS lists %s, which no body tests and'
+                                      ' no launch passes null -- stale, or say why in allow_extra'
+                                      % (k, sorted(have - need - extra)))
+    stale = sorted(k for k in table if k not in kernels_emitted)
+    assert not stale, 'OPTIONAL_BUFFERS keys this generator does not emit: %s' % stale
+
+
+_NULLABLE_CACHE = {}
+
+def derive_optional_buffers(table, emitted, allow_extra=None, srcdir='bench', not_optional=None):
+    """The one call a generator makes: derive which parameters of the kernels
+    it EMITS may be null, from every CUDA source in SRCDIR, and assert its
+    OPTIONAL_BUFFERS TABLE matches (check_optional_buffers). Every source is
+    scanned, not only the generator's own, because a kernel defined in one
+    file is launched from others (k_td from pipeline.cuh and bench_kernels.cu).
+    Refuses a launch it cannot resolve to a kernel. Returns a one-line
+    summary for the generator to print."""
+    import glob, os
+    srcs = sorted(glob.glob(os.path.join(srcdir, '*.cu')) + glob.glob(os.path.join(srcdir, '*.cuh')))
+    key = tuple(srcs)
+    if key not in _NULLABLE_CACHE:
+        kernels = cuda_kernels(srcs)
+        derived, unresolved = nullable_params(kernels, srcs)
+        assert not unresolved, ('launches whose kernel could not be resolved, so their null'
+                                ' arguments cannot be checked: %s' % ', '.join(unresolved))
+        _NULLABLE_CACHE[key] = (kernels, derived)
+    kernels, derived = _NULLABLE_CACHE[key]
+    missing = sorted(k for k in emitted if k not in kernels)
+    assert not missing, 'emitted kernels with no CUDA definition in %s: %s' % (srcdir, missing)
+    check_optional_buffers(table, derived, set(emitted), allow_extra,
+                           {k: kernels[k]['params'] for k in emitted}, not_optional)
+    stale = sorted(k for k in (not_optional or {}) if k not in emitted)
+    assert not stale, 'not_optional keys this generator does not emit: %s' % stale
+    nt = sum(len(derived[k]['tested']) for k in emitted)
+    nl = sum(len(derived[k]['launch']) for k in emitted)
+    return ('optional buffers derived for %d kernels: body-tested %d, may be passed null %d,'
+            ' listed %d' % (len(emitted), nt, nl, sum(len(v) for v in table.values())))

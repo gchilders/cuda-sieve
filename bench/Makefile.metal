@@ -253,6 +253,18 @@ metalcheck: rtcheck scancheck argbufcheck classifycheck $(BUILD)/sf_test_host $(
 clean:
 	rm -rf $(BUILD)
 
+# ---- every kernel builds a pipeline (metal/psocheck.mm says why) ---------
+# No GPU work, seconds to run. A kernel nothing launches can still fail to
+# build -- over the threadgroup ceiling, a constant mistake -- and would
+# otherwise surface only when a production path first reaches it.
+$(BUILD)/psocheck: metal/psocheck.mm | $(BUILD)
+	$(CXX) -fobjc-arc -O2 -mmacosx-version-min=$(METAL_MIN_MACOS) metal/psocheck.mm \
+	    -framework Metal -framework Foundation -o $@
+
+.PHONY: psocheck
+psocheck: $(BUILD)/psocheck $(BUILD)/bench.metallib
+	@$(BUILD)/psocheck $(BUILD)/bench.metallib
+
 # ---- Phase 3 gate: the metal_rt runtime shim ----------------------------
 
 $(BUILD)/rt_test.metallib: metal/rt_test.metal | $(BUILD)
@@ -303,11 +315,36 @@ $(BUILD)/scan_test: metal/scan_test.cpp metal/metal_scan.cpp metal/metal_rt.mm |
 
 # fbgpucheck.sh wants ./fbgen_gpu and ./fbgen next to it, as the CUDA build
 # leaves them. Stage the Metal build under those names for the run only.
+#
+# The CPU REFERENCE is built here too, from the current fbgen.c. This target
+# used to name a bare `fbgen` with no rule: in a checkout that had one lying
+# around (the main one's dated from 2026-09-16) the gate compared against
+# THAT, whatever fbgen.c now says; in a fresh one make's built-in rule ran
+# `cc fbgen.c -o fbgen` with none of its objects and the gate could not even
+# build (found preparing a release from a clean worktree, 2026-12-13). Built
+# with CPUOBJ_MAKEVARS' objects, never `make -f Makefile fbgen`: that rebuilds
+# the SHARED poly.o/primes.o with -march=native and no deployment target, and
+# the next bench link here would pick them up as up to date. An existing
+# ./fbgen is set aside and put back, not overwritten.
+# The object list is LIFTED from the CUDA Makefile's own `fbgen:` rule, not
+# retyped: unified main added sym.o to it, and a retyped list was stale the
+# day it was written.
+FBGEN_REF_OBJ := $(filter %.o,$(shell sed -n 's/^fbgen:\(.*\)/\1/p' Makefile))
+ifeq ($(strip $(FBGEN_REF_OBJ)),)
+$(error cannot read fbgen's objects from Makefile's `fbgen:` rule)
+endif
+$(BUILD)/fbgen_cpu: fbgen.c $(FBGEN_REF_OBJ:.o=.c) bench.h $(METAL_STAMP) | $(BUILD)
+	$(MAKE) $(CPUOBJ_MAKEVARS) $(FBGEN_REF_OBJ)
+	$(CC) -O2 -std=c11 $(CPUOBJ_TUNE) -o $@ fbgen.c $(FBGEN_REF_OBJ) -lm -pthread
+
 .PHONY: fbcheck
-fbcheck: $(BUILD)/fbgen_gpu fbgen
-	@cp $(BUILD)/fbgen_gpu ./fbgen_gpu
+fbcheck: $(BUILD)/fbgen_gpu $(BUILD)/fbgen_cpu
+	@if [ -e ./fbgen ]; then mv ./fbgen ./fbgen.fbcheck-saved; fi
+	@cp $(BUILD)/fbgen_gpu ./fbgen_gpu; cp $(BUILD)/fbgen_cpu ./fbgen
 	@CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib sh fbgpucheck.sh; \
-	  rc=$$?; rm -f ./fbgen_gpu; exit $$rc
+	  rc=$$?; rm -f ./fbgen_gpu ./fbgen; \
+	  if [ -e ./fbgen.fbcheck-saved ]; then mv ./fbgen.fbcheck-saved ./fbgen; fi; \
+	  exit $$rc
 
 # ---- BOINC progress gate: the calibration pass must not pin the counter ---
 # HAVE_BOINC defaults to 0, so the fraction-done path is compiled OUT of every
@@ -413,6 +450,21 @@ fillcheck: $(BUILD)/bench
 msgcheck:
 	@python3 metal/msgscan.py .
 
+# The sound check behind portlib's lambda inlining: compile each translation
+# unit that carries inlined copies with -Wshadow and fail on any declaration
+# that rebinds a name a pasted body uses (metal/shadowcheck.py says how). The
+# inliner's own refusal is a heuristic; the compiler's view of scopes is not.
+SHADOW_TUS := metal/td.metal metal/bench_kernels.metal metal/cofac.metal
+SHADOW_SRCS := metal/td_body.metal.inc metal/bench_kernels_body.metal.inc \
+               metal/cofac_body.metal.inc
+shadowcheck: $(MSL_HEADERS) $(SHADOW_TUS) $(SHADOW_SRCS) | $(BUILD)
+	@rm -f $(BUILD)/shadow.log
+	@for tu in $(SHADOW_TUS); do \
+	    $(METAL) $(MSLFLAGS) -Wshadow -Wuninitialized -fsyntax-only $$tu \
+	        2>>$(BUILD)/shadow.log || { cat $(BUILD)/shadow.log; exit 1; }; \
+	done
+	@python3 metal/shadowcheck.py $(BUILD)/shadow.log $(SHADOW_SRCS)
+
 progresscheck: ../oracle/c183.fb1
 	@$(MAKE) -f Makefile.metal $(BUILD)/bench >/dev/null
 	@sh metal/progresscheck.sh $(CURDIR)/$(BUILD)/bench \
@@ -510,7 +562,8 @@ SIEVE_CPUOBJ := verify_cpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o \
 
 MSL_HEADERS := metal/cuda_msl_compat.h metal/softfp64.h metal/portable_log2.h \
                metal/sf_sites.h metal/bigint_msl.h metal/prp_msl.h \
-               metal/plattice_msl.h metal/slab_msl.h metal/td_msl.h
+               metal/plattice_msl.h metal/slab_msl.h metal/td_msl.h \
+               metal/cofac_arith_msl.h
 
 $(BUILD)/bench.metallib: metal/bench_kernels.metal metal/bench_kernels_body.metal.inc \
                          metal/td.metal metal/td_body.metal.inc \

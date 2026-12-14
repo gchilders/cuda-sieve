@@ -82,13 +82,6 @@ void runlog_warn(const char *fmt, ...);
 /* Drop every record and warning until turned back off. Slab calibration's
  * probe bands only -- see runlog.c for why both halves of runlog_warn go. */
 void runlog_quiet(int on);
-/* Set (and restored) only around a throwaway pass that must not be able to
- * write anything a reader could mistake for the real run's own diagnostics --
- * currently just the Metal pipeline's slab-size calibration probes. Suppresses
- * runlog_warn()'s stderr half only; the log-file half is already inert there
- * since a throwaway pass runs with no --log path configured. Zero by
- * default and never set by any CUDA-side code, so this is a no-op there. */
-extern int g_runlog_quiet;
 
 /* Bind the telemetry to the card THIS process selected, by PCI bus ID in
  * NVML's "domain:bus:device.function" form -- from cudaDeviceProp, never from

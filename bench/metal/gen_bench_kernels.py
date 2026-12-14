@@ -162,10 +162,10 @@ body = re.sub(r'__global__\s+__launch_bounds__\([^)]*\)\s*\n?', '__global__ ', b
 # metal_rt sets ONE constant, a uint bitmask at index 0, bit i meaning
 # "argument i is bound"; the per-argument booleans are derived from it below.
 #
-# The list is the union over every launch site, taken from the audit in plan
-# 9z-c. An index missing here that is passed nullptr somewhere shows up as a
-# validation abort naming the kernel and the index, which is how these were
-# found in the first place.
+# The list was first taken from the audit in plan 9z-c, and is now DERIVED
+# and checked both ways against the CUDA sources (below the table). An entry
+# missing here that the host passes nullptr for is refused by metal_rt at the
+# launch, naming the kernel and the argument.
 #
 # BY PARAMETER NAME, not by index. They were indices until upstream 2a3dfb0
 # inserted `nsplit` in the middle of k_apply's list and shifted the last two by
@@ -175,16 +175,54 @@ body = re.sub(r'__global__\s+__launch_bounds__\([^)]*\)\s*\n?', '__global__ ', b
 # along, the mask would simply have described the wrong two buffers, and the
 # only symptom would have been a validation abort on a path that passes null.
 OPTIONAL_BUFFERS = {
-    'k_apply':             ['dump', 'dbg_cells', 'probe_out', 'survbits'],
-    'k_fill_atomic':       ['walk_cur', 'walk_next', 'gate'],
+    'k_apply':             ['dbg_cells', 'dump', 'probe_out', 'survbits'],   # ngate: in the tail
+    'k_apply_sparse':      ['smag'],
+    'k_fill_atomic':       ['gate', 'walk_cur', 'walk_next'],
+    'k_fill_merged':       ['gate'],
     'k_fill_rows':         ['gate'],
-    'k_transform':         ['walk_cur', 'rt_out'],
+    'k_intersect_bitmap':  ['nrow0'],
+    'k_intersect_compact': ['nqb', 'nrow0', 'out_a', 'out_b', 'out_x', 'twosided'],
+    'k_transform':         ['rt_out', 'walk_cur'],
     # k_resieve_scatter and k_resieve_rows are NOT emitted here: they come from
     # td.cuh/pipeline.cuh through gen_td_metal.py, which carries its own table.
-    # Entries for them sat in this one doing nothing until the consumed-key
-    # assert below named them.
-    'k_intersect_compact': ['out_x', 'out_a', 'out_b', 'nqb'],
 }
+# Checked BOTH ways against the CUDA sources (portlib.derive_optional_buffers,
+# fourth review 2026-12-13; this table was hand-written and missed ten
+# parameters unified main can pass null). The one entry the CUDA scan cannot
+# see is phase5_test.cpp's, a Metal-only gate that passes survbits null.
+#
+# Derived-nullable but NOT optional (portlib.check_optional_buffers explains
+# why optional would be wrong). Each was classified by reading the kernel and
+# every launch, then adversarially re-verified, 2026-12-13; k_fill_atomic's
+# index was measured to crash Apple's compiler service when made optional.
+_TWO = ('GUARDED: the only launch is inside `if (d_two && hn && hn <= icap)`'
+        ' (bench_kernels.cu recovery block, mirrored in metal/bench_host.cpp)')
+_U2 = ('UNREAD: touched only under `if constexpr (U2)`; the one U2 launch'
+       ' passes (uint2*)bk->index, which use_u2 requires non-null')
+_IX = ('UNREAD: touched only under `if constexpr (INDEX)` (dead after the U2'
+       ' branch continues); every INDEX=true, U2=false launch passes bk->index,'
+       ' which selects INDEX by being non-null')
+_SP = ('GUARDED: the only launch is under `if (sp_mode)`, which needs'
+       ' can_sparse, which needs ngate != NULL (pipeline.cuh)')
+_GF = ('GUARDED: the only launch is under `if (gate_bits && gshift)`, the'
+       ' exact condition under which d_gate is allocated and passed')
+NOT_OPTIONAL = {
+    'k_apply_ovf_dense': {'ngate': _SP},
+    'k_apply_sparse':    {'ngate': _SP},
+    'k_build_summary':   {'bits': _TWO},
+    'k_fill_atomic':     {'index': _IX, 'index_ovf': _IX, 'out_u2': _U2},
+    'k_fill_s0_dyn':     {'index': _IX, 'out_u2': _U2,
+                          'gate': 'GUARDED: both launches sit under use_s0_dyn,'
+                                  ' which requires gate_bits != NULL'},
+    'k_gate_fold':       {'bits': _GF, 'gate': _GF},
+    'k_purge':           {'bits': _TWO},
+    'k_purge_prime':     {'bits': _TWO},
+    'k_resieve_rewalk':  {'bits': _TWO},
+}
+print('  ' + portlib.derive_optional_buffers(
+    OPTIONAL_BUFFERS, _declared,
+    allow_extra={'k_apply': {'survbits': 'metal/phase5_test.cpp passes it null'}},
+    not_optional=NOT_OPTIONAL))
 
 body, OPT_INDICES, _opt_seen = portlib.emit_kernels(body, K, TPARAMS, OPTIONAL_BUFFERS)
 
@@ -285,6 +323,13 @@ assert not re.search(r'\blut\s*\[', body), 'k_apply has a LUT again; see the not
 # unified tree adds more (out32, Tb, T, rec ...). Now: inside each function,
 # with every parameter already qualified, a local pointer or cast takes the
 # space of what it points at. Anything left unqualified afterwards is an error.
+# Run for what they REFUSE as much as what they do: none of the sieve
+# kernels uses a void lambda or a width-limited shuffle today, and either
+# arriving upstream should be transformed here, not met as an MSL error.
+body, _lam = portlib.inline_lambdas(body)
+assert not _lam, _lam
+body, _ws = portlib.width_shuffles(body)
+assert not _ws, _ws
 body = portlib.qualify_locals(body)
 body, _rr = portlib.rename_msl_reserved(body)
 body, _il = portlib.inline_degree_lambdas(body)

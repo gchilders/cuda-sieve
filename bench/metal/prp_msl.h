@@ -24,6 +24,7 @@ using namespace metal;
 
 #include "bigint_msl.h"
 #include "sf_sites.h"
+#include "cofac_arith_msl.h"
 
 #define M_LIMBS 4
 
@@ -106,7 +107,6 @@ static inline void m_mul(thread m128_t *r, const thread m128_t *a, const thread 
     if (t[M_LIMBS] || m_cmp(r, n) >= 0) m_sub(r, n);
 }
 
-#if defined(__CUDACC__)
 /* Device-side L-limb SPRP2 built on cofac_arith.cuh's PTX Montgomery products
  * (mz_mul<3>: 46 SASS for any odd n < 2^96; mz_mul<4>: 59 SASS for odd
  * n < 2^127). Base-2 multiplies are mz_dbl_mod (exact: 2*(xR) == (2x)R mod n),
@@ -152,7 +152,6 @@ static inline int m_sprp2_mz(const thread mz<L> *n)
     }
     return 0;
 }
-#endif
 
 /* Strong probable prime test, base 2. n must be odd and at least 3.
  * Returns 1 if n is a base-2 strong probable prime. */

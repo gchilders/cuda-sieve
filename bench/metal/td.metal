@@ -28,11 +28,6 @@
 #define BENCH_MAX_DEGREE 8
 #define BENCH_NCOEFF (BENCH_MAX_DEGREE + 1)
 
-/* MSL has no <stddef.h>; the ported code uses NULL as a null pointer only. */
-#ifndef NULL
-#define NULL nullptr
-#endif
-
 /* td.cuh's shared section -- types, TD_* bounds, td_mod_magic, SS_KSHIFT --
  * comes from td_msl.h, generated from td.cuh itself. Stated once per build. */
 

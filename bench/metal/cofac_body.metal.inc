@@ -1,168 +1,41 @@
-/* LIFTED from bench.h by metal/gen_cofac_metal.py -- do not edit. */
-#ifndef CF_ECM_D
-#define CF_ECM_D       210u
+/* ---- constants from cofac.cuh / bench.h, lifted by name (portlib.lift_used_defines) ---- */
+#ifndef CF_DEAD
+#define CF_DEAD 1
 #endif
-#if CF_ECM_D == 30 || CF_ECM_D == 60 || CF_ECM_D == 120
-#define CF_ECM_NBABY   (CF_ECM_D / 30u * 4u)          /* phi(D)/2: 4, 8, 16 */
-#elif CF_ECM_D == 210
-#define CF_ECM_NBABY   24u
-#else
-#error "CF_ECM_D must be 30, 60, 120 or 210"
+#ifndef CF_INCOMPLETE
+#define CF_INCOMPLETE 2
 #endif
-/* Stage 2 runs only for B1 >= this, at every D. Its first giant step covers
- * primes above D/2, so with B1 < D/2 the primes in (B1, D/2] are folded into
- * stage 1 instead (cofac.cuh, cf_ecm_s2_lo) and every prime to B2 is still
- * covered. */
-#define CF_ECM_B1_MIN  30u
+#ifndef CF_MAXFAC
+#define CF_MAXFAC 4
+#endif
+#ifndef CF_OK
+#define CF_OK 0
+#endif
+#ifndef CF_OVERFLOW
+#define CF_OVERFLOW 3
+#endif
+#ifndef COFAC_THREADS_MAX
+#define COFAC_THREADS_MAX 256
+#endif
 
-/* Optional buffer arguments: metal_rt supplies bit i = "argument i is bound". */
+/* Optional buffer arguments: see metal/portlib.py, emit_kernels.
+ * metal_rt supplies bit i = "kernel argument i is bound". */
 constant uint mtl_bound_mask [[function_constant(0)]];
+constant bool mtl_bound_3 = (mtl_bound_mask & (1u << 3)) != 0;
+constant bool mtl_bound_4 = (mtl_bound_mask & (1u << 4)) != 0;
+constant bool mtl_bound_5 = (mtl_bound_mask & (1u << 5)) != 0;
+constant bool mtl_bound_6 = (mtl_bound_mask & (1u << 6)) != 0;
 constant bool mtl_bound_10 = (mtl_bound_mask & (1u << 10)) != 0;
+constant bool mtl_bound_11 = (mtl_bound_mask & (1u << 11)) != 0;
+constant bool mtl_bound_13 = (mtl_bound_mask & (1u << 13)) != 0;
+constant bool mtl_bound_14 = (mtl_bound_mask & (1u << 14)) != 0;
+constant bool mtl_bound_15 = (mtl_bound_mask & (1u << 15)) != 0;
+constant bool mtl_bound_18 = (mtl_bound_mask & (1u << 18)) != 0;
+constant bool mtl_bound_19 = (mtl_bound_mask & (1u << 19)) != 0;
 
-template <int L> struct mz { uint32_t v[L]; };
+/* lifted from cofac.cuh by name */
+constant uint8_t CF_MASKED_L3 = 0xFEu;
 
-template <int L> static inline int mz_cmp(const thread mz<L> *a, const thread mz<L> *b)
-{
-    #pragma unroll
-    for (int i = L - 1; i >= 0; i--)
-        if (a->v[i] != b->v[i]) return a->v[i] < b->v[i] ? -1 : 1;
-    return 0;
-}
-
-template <int L> static inline int mz_is_zero(const thread mz<L> *a)
-{
-    uint32_t o = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) o |= a->v[i];
-    return o == 0;
-}
-
-template <int L> static inline int mz_is_one(const thread mz<L> *a)
-{
-    uint32_t o = a->v[0] ^ 1u;
-    #pragma unroll
-    for (int i = 1; i < L; i++) o |= a->v[i];
-    return o == 0;
-}
-
-template <int L> static inline uint32_t mz_sub(thread mz<L> *a, const thread mz<L> *b)
-{
-    uint64_t borrow = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint64_t d = (uint64_t)a->v[i] - b->v[i] - borrow;
-        a->v[i] = (uint32_t)d;
-        borrow = (d >> 32) & 1u;
-    }
-    return (uint32_t)borrow;
-}
-
-/* a = a - b mod n, given a, b < n */
-template <int L> static inline void mz_sub_mod(thread mz<L> *a, const thread mz<L> *b, const thread mz<L> *n)
-{
-    if (mz_sub<L>(a, b)) {
-        uint64_t c = 0;
-        #pragma unroll
-        for (int i = 0; i < L; i++) {
-            uint64_t s = (uint64_t)a->v[i] + n->v[i] + c;
-            a->v[i] = (uint32_t)s;
-            c = s >> 32;
-        }
-    }
-}
-
-/* a = a + b mod n, given a, b < n */
-template <int L> static inline void mz_add_mod(thread mz<L> *a, const thread mz<L> *b, const thread mz<L> *n)
-{
-    uint64_t c = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint64_t s = (uint64_t)a->v[i] + b->v[i] + c;
-        a->v[i] = (uint32_t)s;
-        c = s >> 32;
-    }
-    if (c || mz_cmp<L>(a, n) >= 0) mz_sub<L>(a, n);
-}
-
-/* a = 2a mod n */
-template <int L> static inline void mz_dbl_mod(thread mz<L> *a, const thread mz<L> *n)
-{
-    uint32_t carry = 0;
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint32_t hi = a->v[i] >> 31;
-        a->v[i] = (a->v[i] << 1) | carry;
-        carry = hi;
-    }
-    if (carry || mz_cmp<L>(a, n) >= 0) mz_sub<L>(a, n);
-}
-
-template <int L> static inline void mz_rshift1(thread mz<L> *a)
-{
-    #pragma unroll
-    for (int i = 0; i < L - 1; i++)
-        a->v[i] = (a->v[i] >> 1) | (a->v[i + 1] << 31);
-    a->v[L - 1] >>= 1;
-}
-
-template <int L> static inline int mz_bits(const thread mz<L> *a)
-{
-    #pragma unroll
-    for (int i = L - 1; i >= 0; i--)
-        if (a->v[i]) return i * 32 + (32 - __clz(a->v[i]));
-    return 0;
-}
-
-/* -n^{-1} mod 2^32, Newton. n odd. */
-static inline uint32_t mz_n0inv(uint32_t n0)
-{
-    uint32_t inv = n0;
-    for (int k = 0; k < 5; k++) inv *= 2u - n0 * inv;
-    return (uint32_t)(0u - inv);
-}
-
-/* r = a*b*R^-1 mod n, R = 2^(32L). CIOS. */
-template <int L>
-static inline void mz_mul(thread mz<L> *r, const thread mz<L> *a, const thread mz<L> *b,
-                  const thread mz<L> *n, uint32_t n0inv)
-{
-    uint32_t t[L + 2];
-    #pragma unroll
-    for (int i = 0; i < L + 2; i++) t[i] = 0;
-
-    #pragma unroll
-    for (int i = 0; i < L; i++) {
-        uint64_t C = 0;
-        #pragma unroll
-        for (int j = 0; j < L; j++) {
-            uint64_t p = (uint64_t)a->v[j] * b->v[i] + t[j] + C;
-            t[j] = (uint32_t)p;
-            C = p >> 32;
-        }
-        {
-            uint64_t p = (uint64_t)t[L] + C;
-            t[L] = (uint32_t)p;
-            t[L + 1] = (uint32_t)(p >> 32);
-        }
-        {
-            uint32_t m = t[0] * n0inv;
-            uint64_t p = (uint64_t)m * n->v[0] + t[0];
-            C = p >> 32;
-            #pragma unroll
-            for (int j = 1; j < L; j++) {
-                p = (uint64_t)m * n->v[j] + t[j] + C;
-                t[j - 1] = (uint32_t)p;
-                C = p >> 32;
-            }
-            p = (uint64_t)t[L] + C;
-            t[L - 1] = (uint32_t)p;
-            t[L] = t[L + 1] + (uint32_t)(p >> 32);
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < L; i++) r->v[i] = t[i];
-    if (t[L] || mz_cmp<L>(r, n) >= 0) mz_sub<L>(r, n);
-}
 
 /* Binary GCD. Both arguments are destroyed. n is odd, which removes half the
  * usual bookkeeping: the common power of two is always 1. */
@@ -173,8 +46,63 @@ template <int L> static inline void mz_gcd(thread mz<L> *g, mz<L> a, mz<L> b)
     for (;;) {
         while ((b.v[0] & 1u) == 0u) mz_rshift1<L>(&b);
         if (mz_cmp<L>(&a, &b) > 0) { mz<L> t = a; a = b; b = t; }
-        mz_sub<L>(&b, &a);                       /* b >= a, so no borrow */
+        mz_sub_fast<L>(&b, &a);                  /* b >= a, so no borrow */
         if (mz_is_zero<L>(&b)) { *g = a; return; }
+    }
+}
+
+/* Montgomery modular division: res = (num / den) * R mod n given Montgomery
+ * inputs num_mont = num*R and den_mont = den*R mod n, for odd n.
+ *
+ * Reducing den_mont by 1*R^{-1} gives plain u = den mod n, and running the
+ * binary extended GCD with x1 = num_mont, x2 = 0 maintains
+ *     u * num_mont == x1 * den (mod n)   and   v * num_mont == x2 * den (mod n).
+ * When u == v == 1, x1 == num_mont * den^{-1} == (num / den) * R mod n directly,
+ * with no post-multiply or power-of-2 correction.
+ *
+ * Returns 0 on success (*res set), 1 on a nontrivial factor (*g_out set), or
+ * -1 on a degenerate gcd == n. Flat loop (no nested while) keeps warp
+ * divergence low; static inline keeps one copy per L out of k_cofac's register
+ * and icache budget. */
+template <int L>
+static inline int mz_div_mod_mont(thread mz<L> *res, thread mz<L> *g_out,
+                                const thread mz<L> *num_mont, const thread mz<L> *den_mont,
+                                const thread mz<L> *n, uint32_t n0inv)
+{
+    mz<L> plain1, u, v, x1, x2;
+    #pragma unroll
+    for (int i = 0; i < L; i++) { plain1.v[i] = 0; x2.v[i] = 0; }
+    plain1.v[0] = 1u;
+    mz_mul<L>(&u, den_mont, &plain1, n, n0inv);
+    if (mz_is_zero<L>(&u)) { *g_out = *n; return -1; }
+    v = *n;
+    x1 = *num_mont;
+    for (;;) {
+        if ((u.v[0] & 1u) == 0u) {
+            mz_rshift1<L>(&u);
+            mz_half_mod<L>(&x1, n);
+        } else if ((v.v[0] & 1u) == 0u) {
+            mz_rshift1<L>(&v);
+            mz_half_mod<L>(&x2, n);
+        } else {
+            const int cmp = mz_cmp<L>(&u, &v);
+            if (cmp == 0) {
+                if (mz_is_one<L>(&u)) { *res = x1; return 0; }
+                *g_out = u;
+                return (mz_cmp<L>(&u, n) == 0) ? -1 : 1;
+            }
+            if (cmp > 0) {
+                mz_sub_fast<L>(&u, &v);
+                mz_rshift1<L>(&u);
+                mz_sub_mod<L>(&x1, &x2, n);
+                mz_half_mod<L>(&x1, n);
+            } else {
+                mz_sub_fast<L>(&v, &u);
+                mz_rshift1<L>(&v);
+                mz_sub_mod<L>(&x2, &x1, n);
+                mz_half_mod<L>(&x2, n);
+            }
+        }
     }
 }
 
@@ -251,27 +179,28 @@ template <int L> static inline void mz_divexact(thread mz<L> *q, const thread mz
  * around 2^-40, it never emits one with a composite ideal. */
 template <int L> static inline int mz_sprp2(const thread mz<L> *n)
 {
-    mz<L> one, two, nm1, x, base, d;
+    mz<L> one, nm1, x, d;
     uint32_t n0inv = mz_n0inv(n->v[0]);
+    const int nbits = mz_bits<L>(n);
     int r = 0, dbits;
 
+    const int topw = (nbits - 1) >> 5;
+    const uint32_t topb = 1u << ((nbits - 1) & 31);
     #pragma unroll
-    for (int i = 0; i < L; i++) one.v[i] = 0;
-    one.v[0] = 1;
-    for (int i = 0; i < 32 * L; i++) mz_dbl_mod<L>(&one, n);   /* R mod n */
-    two = one; mz_dbl_mod<L>(&two, n);
+    for (int i = 0; i < L; i++) one.v[i] = (i == topw) ? topb : 0u;
+    for (int i = nbits - 1; i < 32 * L; i++) mz_dbl_mod<L>(&one, n); /* R mod n */
 
-    nm1 = *n; { mz<L> t = one; mz_sub<L>(&nm1, &t); }
+    nm1 = *n; { mz<L> t = one; mz_sub_fast<L>(&nm1, &t); }
 
     d = *n; d.v[0] -= 1u;
     while ((d.v[0] & 1u) == 0u) { mz_rshift1<L>(&d); r++; }
     dbits = mz_bits<L>(&d);
 
-    x = one; base = two;
-    for (int i = dbits - 1; i >= 0; i--) {
+    x = one; mz_dbl_mod<L>(&x, n);
+    for (int i = dbits - 2; i >= 0; i--) {
         mz<L> t;
         mz_mul<L>(&t, &x, &x, n, n0inv); x = t;
-        if ((d.v[i >> 5] >> (i & 31)) & 1u) { mz_mul<L>(&t, &x, &base, n, n0inv); x = t; }
+        if ((d.v[i >> 5] >> (i & 31)) & 1u) mz_dbl_mod<L>(&x, n);
     }
     if (mz_cmp<L>(&x, &one) == 0 || mz_cmp<L>(&x, &nm1) == 0) return 1;
     for (int i = 1; i < r; i++) {
@@ -309,7 +238,7 @@ static inline int mz_rho(thread mz<L> *fac, const thread mz<L> *n, uint32_t c0, 
     const uint32_t n0inv = mz_n0inv(n->v[0]);
     mz<L> one, y, x, ys, q, g, c;
     uint32_t steps = 0, r = 1;
-    bool rho_found = false;   /* stands in for the original goto */
+    bool rho_found = false;   /* stands in for the CUDA source's goto */
 
     #pragma unroll
     for (int i = 0; i < L; i++) one.v[i] = 0;
@@ -380,71 +309,117 @@ static inline int mz_rho(thread mz<L> *fac, const thread mz<L> *n, uint32_t c0, 
  * Montgomery curves By^2 = x^3 + Ax^2 + x in XZ coordinates, which is the form
  * whose differential addition needs no y and no inversion.
  *
- * The curve constant is kept PROJECTIVE, A24 = (an : ad). Suyama's
- * parameterisation puts A24 = (v-u)^3 (3u+v) / (16 u^3 v), and carrying that as
- * a fraction costs one extra multiply per doubling -- 12 modmuls per ladder bit
- * against 11 -- while removing a modular inversion that would otherwise be paid
- * once per curve per record. At tens of curves per record that trade is clearly
- * the right way round, and it keeps a binary extended GCD out of the file.
- *
- * Stage 2 is the baby-step/giant-step Montgomery-XZ continuation below, at a
- * compile-time D (CF_ECM_D: 30, 60, 120 or 210). The baby residues are the odd
- * u < D/2 coprime to D -- phi(D)/2 of them. The host supplies one mask per
- * giant step; bit k is set when vD-u_k or vD+u_k is prime in (B1,B2]. Thus
- * every lane follows the same giant-step walk and only the cheap
- * product-of-differences loop is masked. A larger D trades a larger baby table
- * for fewer giant steps: (B2-B1)/D of them, at one differential addition each.
+ * Three algorithmic improvements (row 58, finding 168):
+ *   (a) Affine curve constant a24 = (v-u)^3*(3u+v) / (16 u^3 v) mod n, computed
+ *       once per curve by flat-loop binary extended GCD (mz_div_mod_mont, ~179
+ *       mz_mul equivalents at L=4). Cuts x_dbl from 6 to 5 mz_muls (~600 muls
+ *       saved per curve at B1=400); a non-invertible denominator immediately
+ *       yields a factor of n.
+ *   (b) Host-precomputed PRAC Lucas chains for stage 1 (warp-uniform because B1
+ *       is per side), run by an inlined fused-op interpreter without PRAC_R1
+ *       (only 3 live points A, B, C). Cuts stage-1 muls at B1=400 from 6,286
+ *       (affine ladder) to 5,514 (-12.3%) while keeping 128 regs / 2 blk/SM.
+ *   (c) Stage 2 at D = 60 with 8 unsigned baby residues {1,7,11,13,17,19,23,29}
+ *       stored in bank-conflict-free striped shared memory (24 KB at L=3,
+ *       32 KB at L=4; 2 blocks/SM on sm_80..120), built in a 15-op differential
+ *       chain + peeled shared denominator, with x_mul_pair computing both
+ *       [vmin](60Q) and [vmin+1](60Q) in one ladder. Halves giant steps while
+ *       preserving uint8_t masks. Stage 2 reaches no prime below D/2 = 30;
+ *       cf_ecm_s2_lo folds those into stage 1, so B1 may be anything from 2
+ *       up and the domain restriction is on the CONTINUATION, not on B1.
  */
 
-/* CF_ECM_D, CF_ECM_NBABY and CF_ECM_B1_MIN live in bench.h: bench_main's
- * B1/B2 validation needs the same floor. */
-typedef uint32_t cf_s2mask_t;            /* one bit per baby residue */
+#define CF_ECM_D       60u
+#define CF_ECM_NBABY    8u
 #define CF_ECM_MAX_B1   1000000u
 #define CF_ECM_MAX_B2  10000000u
 
 /* One definition supplies both the host mask-bit mapping and the device baby
- * order. A duplicated host/device table can compile and test cleanly while
- * silently assigning different meanings to the same mask bit: the device
- * builds its table by walking the odd m < D/2 and keeping those this accepts,
- * and cf_ecm_baby numbers them in the same walk. */
-static inline int cf_ecm_coprime(uint32_t m)
+ * scalar. A duplicated host/device table can compile and test cleanly while
+ * silently assigning different meanings to the same mask bit. */
+static inline uint8_t cf_ecm_baby(uint32_t k)
 {
-    return (m & 1u) && m % 3u && m % 5u && (CF_ECM_D % 7u || m % 7u);
-}
-static inline uint32_t cf_ecm_baby(uint32_t k)
-{
-    for (uint32_t m = 1, i = 0; m < CF_ECM_D / 2u; m += 2)
-        if (cf_ecm_coprime(m) && i++ == k) return m;
-    return 0;
+    switch (k) {
+    case 0: return 1u;
+    case 1: return 7u;
+    case 2: return 11u;
+    case 3: return 13u;
+    case 4: return 17u;
+    case 5: return 19u;
+    case 6: return 23u;
+    default: return 29u;
+    }
 }
 
 /* Shared composite sieve for both ECM plans. Bounds live here as well as in
  * the CLI: these helpers are also called by tests and must be safe on their
  * own. */
+/* cf_ecm_sieve: host code, see the CUDA source */
 
-/* Stage 2's first giant step is v >= 1, so it covers primes above D/2 only.
- * A B1 below that leaves (B1, D/2] to stage 1 instead: those primes are
- * folded into its exponent (one power each), and stage 2 starts above
- * cf_ecm_s2_lo(). Every prime up to B2 is still covered once. */
+/* PRAC Lucas-chain opcodes for stage 1 (no PRAC_R1: only 3 live points A,B,C,
+ * avoiding local-memory register spills while giving up only ~15 muls out of
+ * 5,500 at B1=400). */
+enum cf_prac_op_t : uint8_t {
+    CF_PRAC_DBL_A = 0,  /* A <- 2A */
+    CF_PRAC_INIT  = 1,  /* B <- 2A; C <- A */
+    CF_PRAC_FIN   = 2,  /* A <- A + B (diff C) */
+    CF_PRAC_SWAP  = 3,  /* swap(A, B) */
+    CF_PRAC_R2    = 4,  /* B <- A + B (diff C); A <- 2A */
+    CF_PRAC_R4    = 5,  /* C <- A + C (diff B); A <- 2A */
+    CF_PRAC_R5    = 6,  /* T <- A + B (diff C); C <- B; B <- T */
+    CF_PRAC_R6    = 7   /* C <- B + C (diff A); B <- 2B */
+};
 
-/* The stage-1 exponent lcm(1..B1) -- times the primes in (B1, D/2] when
- * stage 2 is on and B1 < D/2 (see cf_ecm_s2_lo) -- held as its prime powers
- * rather than as one big integer: each is at most B1 (or D/2), so the ladder
- * for it is a dozen bits and the whole schedule is an array of uint32 instead
- * of a 1.4*B1-bit number the device would have to store and shift. Returns
- * the count. b2 == 0 is stage 1 alone. */
+/* cf_gcd_u32: host code, see the CUDA source */
 
-/* Build the stage-2 prime-pair schedule. For every prime q in (lo, B2],
- * lo = cf_ecm_s2_lo(B1), write q = vD +/- u with 0 < u < D/2. Since q > lo >=
- * D/2 > 7, q is coprime to D and u is a baby residue. One x-coordinate
- * comparison covers both signs. Empty giant steps remain in the schedule so
- * the device can advance with one differential addition rather than restart a
- * scalar multiplication at every populated v.
+/* Exact integer verification of a PRAC opcode sequence: confirms that starting
+ * from A = 1 every differential addition has valid difference |P-Q| or P+Q and
+ * the chain ends at A == k. */
+/* cf_prac_verify: host code, see the CUDA source */
+
+/* Build a minimum-mul PRAC Lucas chain (affine cost: x_add=6, x_dbl=5) for an
+ * odd multiplier k >= 3. Writes ops into best_ops (capacity >= 512) and returns
+ * the op count (0 on failure), with mul cost in *cost_out. */
+/* cf_prac_build_odd: host code, see the CUDA source */
+
+/* Stage 2's first giant step is v >= 1 and every prime is written q = vD +/- u
+ * with 0 < u < D/2, so stage 2 can only reach primes above D/2. A B1 below
+ * that would leave (B1, D/2] covered by NEITHER stage. cf_ecm_s2_lo is where
+ * stage 2 actually starts; the primes between B1 and it are folded into
+ * stage 1 instead, one power each, so every prime up to B2 is still covered
+ * exactly once.
  *
- * Returns 0 and the giant-step count in *nv_out -- 0 when no prime lies in
- * (lo, B2], all of them folded into stage 1 -- or -1 on bad bounds, an
- * allocation failure, or a prime with no baby residue (an inconsistency
- * between cf_ecm_coprime and D that must not silently drop primes). */
+ * Ported from origin/main 924e62b, whose version sits on the D=210 prime-power
+ * stage 1. Here stage 1 is Kyle's PRAC opcode stream, so the fold lands in
+ * cf_ecm_prac_plan's loop rather than in an exponent array. Without this the
+ * build simply REFUSES a B1 below D/2 -- cf_ecm_dev_init prints "empty ECM
+ * stage-2 plan" and fails -- which is loud but is a capability origin/main
+ * has and this tree did not. */
+/* cf_ecm_s2_lo: host code, see the CUDA source */
+
+/* Host stage-1 PRAC schedule for lcm(1..B1) -- times the primes in (B1, D/2]
+ * when stage 2 is on and B1 < D/2, see cf_ecm_s2_lo: emits the flat opcode
+ * stream into *ops_out (caller frees) and stores the prime-power count in
+ * *npp_out. b2 == 0 means stage 1 alone, and then nothing is folded.
+ * Returns the opcode count (0 on invalid B1 or allocation failure). */
+/* cf_ecm_prac_plan: host code, see the CUDA source */
+
+/* Build the stage-2 prime-pair schedule for D = 60. For every prime q in
+ * (lo, B2], where lo = cf_ecm_s2_lo(B1) >= D/2 = 30, write q = vD +/- u with
+ * 0 < u < D/2. THE LOWER BOUND IS lo, NOT B1 -- that is what makes the
+ * residue mapping total, and it holds however small B1 is. Since q > 30,
+ * q >= 31 is coprime to 60, v >= 1, and u is one of the 8 residues
+ * {1,7,11,13,17,19,23,29} (one uint8_t mask bit each): a q whose u matched
+ * none of them would be dropped from the schedule in silence, so the bound
+ * is load-bearing rather than decorative. One x-coordinate comparison covers
+ * both signs. Empty giant steps remain in the schedule so the device
+ * advances with one differential addition. */
+/* Returns 0 on success -- with *nv_out possibly 0, meaning every prime in
+ * (B1, B2] was folded into stage 1 and there is no stage 2 to run, which the
+ * launch already handles by dispatching k_cofac<L,1,0> on s2nv -- or -1 on
+ * bad bounds or an allocation failure. The count is an out-param because 0
+ * stopped being a failure when B1 below D/2 became legal (924e62b). */
+/* cf_ecm_stage2_plan: host code, see the CUDA source */
 
 template <int L> struct mpt { mz<L> X, Z; };
 
@@ -464,9 +439,9 @@ static inline void mz_small(thread mz<L> *r, uint32_t k, const thread mz<L> *one
     }
 }
 
-/* 2P. r must not alias p. */
+/* 2P with affine a24 = (A+2)/4 mod n (5 mz_muls). r must not alias p. */
 template <int L>
-static inline void x_dbl(thread mpt<L> *r, const thread mpt<L> *p, const thread mz<L> *an, const thread mz<L> *ad,
+static inline void x_dbl(thread mpt<L> *r, const thread mpt<L> *p, const thread mz<L> *a24,
                  const thread mz<L> *n, uint32_t n0inv)
 {
     mz<L> t1, t2, s1, s2, d, w, z;
@@ -475,15 +450,13 @@ static inline void x_dbl(thread mpt<L> *r, const thread mpt<L> *p, const thread 
     mz_mul<L>(&s1, &t1, &t1, n, n0inv);            /* (X+Z)^2 */
     mz_mul<L>(&s2, &t2, &t2, n, n0inv);            /* (X-Z)^2 */
     d = s1; mz_sub_mod<L>(&d, &s2, n);             /* 4XZ     */
-    mz_mul<L>(&t1, ad, &s1, n, n0inv);
-    mz_mul<L>(&r->X, &t1, &s2, n, n0inv);          /* ad*(X+Z)^2*(X-Z)^2 */
-    mz_mul<L>(&t2, ad, &s2, n, n0inv);
-    mz_mul<L>(&w, an, &d, n, n0inv);
-    z = t2; mz_add_mod<L>(&z, &w, n);
+    mz_mul<L>(&r->X, &s1, &s2, n, n0inv);          /* (X+Z)^2*(X-Z)^2 */
+    mz_mul<L>(&w, a24, &d, n, n0inv);              /* a24*4XZ */
+    z = s2; mz_add_mod<L>(&z, &w, n);
     mz_mul<L>(&r->Z, &d, &z, n, n0inv);
 }
 
-/* P+Q given the difference D = P-Q. r must not alias p, q or d. */
+/* P+Q given the difference D = P-Q. r must not alias p, q or dif. */
 template <int L>
 static inline void x_add(thread mpt<L> *r, const thread mpt<L> *p, const thread mpt<L> *q, const thread mpt<L> *dif,
                  const thread mz<L> *n, uint32_t n0inv)
@@ -503,188 +476,185 @@ static inline void x_add(thread mpt<L> *r, const thread mpt<L> *p, const thread 
     mz_mul<L>(&r->Z, &dif->X, &b, n, n0inv);
 }
 
-/* P = [k]P by the Montgomery ladder. k is a prime power <= B1, so this is a
- * dozen bits at most and the ladder's constant-time shape costs nothing. */
+/* Compute both [k]P and [k+1]P in one Montgomery ladder (k >= 1). Used to seed
+ * stage 2's starting giant steps [vmin](60Q) and [vmin+1](60Q) in one call. */
 template <int L>
-static inline void x_mul(thread mpt<L> *p, uint32_t k, const thread mz<L> *an, const thread mz<L> *ad,
-                 const thread mz<L> *n, uint32_t n0inv, thread uint64_t *work)
+static inline void x_mul_pair(thread mpt<L> *r0_out, thread mpt<L> *r1_out, const thread mpt<L> *p,
+                            uint32_t k, const thread mz<L> *a24,
+                            const thread mz<L> *n, uint32_t n0inv, thread uint64_t *work)
 {
     mpt<L> r0 = *p, r1, t;
     int b = 31;
-    if (k < 2) { if (!k) { for (int i = 0; i < L; i++) { p->X.v[i] = 0; p->Z.v[i] = 0; } } return; }
+    if (k == 1u) {
+        *r0_out = *p;
+        x_dbl<L>(r1_out, p, a24, n, n0inv);
+        (*work)++;
+        return;
+    }
     while (b > 0 && !((k >> b) & 1u)) b--;
-    x_dbl<L>(&r1, p, an, ad, n, n0inv);
+    x_dbl<L>(&r1, p, a24, n, n0inv);
     for (b--; b >= 0; b--) {
         if ((k >> b) & 1u) {
             x_add<L>(&t, &r1, &r0, p, n, n0inv); r0 = t;
-            x_dbl<L>(&t, &r1, an, ad, n, n0inv);  r1 = t;
+            x_dbl<L>(&t, &r1, a24, n, n0inv);    r1 = t;
         } else {
             x_add<L>(&t, &r1, &r0, p, n, n0inv); r1 = t;
-            x_dbl<L>(&t, &r0, an, ad, n, n0inv);  r0 = t;
+            x_dbl<L>(&t, &r0, a24, n, n0inv);    r0 = t;
         }
         (*work)++;
     }
-    *p = r0;
+    *r0_out = r0;
+    *r1_out = r1;
 }
 
-/* Keep one copy of the ladder behind a call boundary. Force-inlining x_mul at
- * every baby/giant setup site makes nvcc expand seven copies of the bigint
- * arithmetic into this already-large kernel and markedly increases both
- * compile time and register pressure. */
+/* Execute the host-precomputed PRAC stage-1 Lucas chain. Inlined (CF_FN) so
+ * A, B, C stay in registers rather than spilling behind an ABI boundary. */
 template <int L>
-static inline void x_mul_s2(thread mpt<L> *p, uint32_t k, const thread mz<L> *an,
-                          const thread mz<L> *ad, const thread mz<L> *n, uint32_t n0inv,
-                          thread uint64_t *work)
+static inline void x_prac_run(thread mpt<L> *P, const device uint8_t * ops, uint32_t nops,
+                      const thread mz<L> *a24, const thread mz<L> *n, uint32_t n0inv,
+                      thread uint64_t *work)
 {
-    x_mul<L>(p, k, an, ad, n, n0inv, work);
+    mpt<L> A = *P, B, C, T;
+    for (uint32_t i = 0; i < nops; i++) {
+        switch (ops[i]) {
+        case CF_PRAC_DBL_A:
+            x_dbl<L>(&T, &A, a24, n, n0inv); A = T;
+            break;
+        case CF_PRAC_INIT:
+            x_dbl<L>(&B, &A, a24, n, n0inv); C = A;
+            break;
+        case CF_PRAC_FIN:
+            x_add<L>(&T, &A, &B, &C, n, n0inv); A = T;
+            break;
+        case CF_PRAC_SWAP:
+            T = A; A = B; B = T;
+            break;
+        case CF_PRAC_R2:
+            x_add<L>(&T, &A, &B, &C, n, n0inv); B = T;
+            x_dbl<L>(&T, &A, a24, n, n0inv);    A = T;
+            break;
+        case CF_PRAC_R4:
+            x_add<L>(&T, &A, &C, &B, n, n0inv); C = T;
+            x_dbl<L>(&T, &A, a24, n, n0inv);    A = T;
+            break;
+        case CF_PRAC_R5:
+            x_add<L>(&T, &A, &B, &C, n, n0inv); C = B; B = T;
+            break;
+        default: /* CF_PRAC_R6 */
+            x_add<L>(&T, &B, &C, &A, n, n0inv); C = T;
+            x_dbl<L>(&T, &B, a24, n, n0inv);    B = T;
+            break;
+        }
+        (*work)++;
+    }
+    *P = A;
 }
 
-/* One pass over the baby-step/giant-step continuation (D = CF_ECM_D). All selected
- * cross-products are accumulated and normally only one gcd is paid. If hits
- * for different prime factors make that gcd equal n, replay the same curve and
- * gcd each selected difference. The replay is rare, preserves the fast common
- * path, and prevents a batched product from swallowing every factor it found. */
+/* mz_ecm_stage2_pass_load_bx: mz_ecm_stage2_pass's `load_bx` lambda (CUDA branch), hoisted to a
+ * function because MSL has no lambdas; it captured s_bx and tid. */
+template <int L>
+static inline mz<L> mz_ecm_stage2_pass_load_bx(threadgroup uint32_t *s_bx, uint32_t tid, int k)
+{
+        mz<L> r;
+        #pragma unroll
+        for (int l = 0; l < L; l++)
+            r.v[l] = s_bx[(k * L + l) * COFAC_THREADS_MAX + tid];
+        return r;
+    }
+
+/* mz_ecm_stage2_pass_save_bx: mz_ecm_stage2_pass's `save_bx` lambda (CUDA branch), hoisted to a
+ * function because MSL has no lambdas; it captured s_bx and tid. */
+template <int L>
+static inline void mz_ecm_stage2_pass_save_bx(threadgroup uint32_t *s_bx, uint32_t tid, int k, const thread mz<L> &v)
+{
+        #pragma unroll
+        for (int l = 0; l < L; l++)
+            s_bx[(k * L + l) * COFAC_THREADS_MAX + tid] = v.v[l];
+    }
+
+/* One pass over the D = 60 baby-step/giant-step continuation.
+ *
+ * The 8 baby steps {1,7,11,13,17,19,23,29}Q and the giant step 60Q are built
+ * once in a 15-op differential chain, then put on a shared denominator
+ * bz = prod_j Z_j with rescaled x-coordinates bx[k] = X_k * prod_{j!=k} Z_j
+ * stored in bank-conflict-free striped shared memory (24 KB at L=3, 32 KB at
+ * L=4 per 256-thread block) so they do not bloat the thread's local stack.
+ * Every active giant step hoists G->X * bz once and evaluates selected pairs
+ * with one multiply each. If the batched product's gcd equals n, replay the
+ * giant-step walk (reusing the already-computed baby table in s_bx) and gcd
+ * each selected difference individually. */
 template <int L>
 static inline int mz_ecm_stage2_pass(thread mz<L> *fac, const thread mpt<L> *Q,
-                                    const thread mz<L> *an, const thread mz<L> *ad,
-                                    const thread mz<L> *one, const thread mz<L> *n,
-                                    uint32_t n0inv,
-                                    const device cf_s2mask_t * masks,
-                                    uint32_t vmin, uint32_t nv,
-                                    thread uint64_t *work)
+                                   const thread mz<L> *a24, const thread mz<L> *one,
+                                   const thread mz<L> *n, uint32_t n0inv,
+                                   const device uint8_t * masks,
+                                   uint32_t vmin, uint32_t nv,
+                                   thread uint64_t *work,
+                                   threadgroup uint32_t *s_bx, uint32_t tid)
 {
-    /* The baby steps are held on a SHARED DENOMINATOR: bx[k] = X_k *
-     * prod_{j!=k} Z_j against one bz = prod_j Z_j, so (bx[k] : bz) is the
-     * same projective point (X_k : Z_k) was. Every cross product below is
-     * then the old one scaled by prod_{j!=k} Z_j.
-     *
-     * That scaling leaves gcd(d, n) alone only when the scale factor is a UNIT
-     * mod n. It normally is -- cofcheck.sh's pinned counts match and a 148-q
-     * A/B produced identical relations either way -- but that is empirical,
-     * NOT a proof, and an earlier version of this comment wrongly claimed the
-     * factors were provably identical.
-     *
-     * Note the BLAST RADIUS when it is not. Every bx[k] except k's own carries
-     * Z_k as a factor, so ONE baby step whose Z shares a factor f with n
-     * contaminates the cross product of every OTHER k. All of those gcds
-     * become multiples of f, which may surface f earlier than the per-point
-     * form would, or may grow to exactly n and be discarded by the g != n
-     * guard -- losing chances the per-point form kept independent. Z_k == 0
-     * mod n is the extreme: every other k's d collapses to 0 and is rejected
-     * outright, while k's own term survives. The per-point form has no such
-     * coupling between k.
-     *
-     * It needs a baby-step Z sharing a factor with n (the lucky-hit case
-     * stage 1 usually catches), and it can NEVER return a wrong factor: any
-     * gcd with n is a true divisor, and g == n is rejected. That is what
-     * makes this safe -- "never returns a non-factor", not "same factors".
-     *
-     * The point is the inner loop: with one denominator for every baby step,
-     * the X_G * Z term is common to all k and hoists out, so a selected pair
-     * costs ONE multiply instead of two. At B1=200/B2=6000 that is ~540 fewer
-     * mz_mul per curve against the rescale's one-off cost -- 4*NBABY mz_mul
-     * issued, two per k in each of the forward and backward passes. Three of
-     * those are provably redundant (both passes open by multiplying into
-     * acc == one, which is the identity in Montgomery form, and the backward
-     * pass's final acc update is never read), so 4*NBABY - 3 do real work.
-     * Peeling them is left alone deliberately: 3 multiplies per replay is
-     * ~1% of the ~540 this change saves, and it is not worth restructuring
-     * delicate modular arithmetic for. Measured
-     * A/B on gfx1103 (oracle/c183, 148 q, only this function differing):
-     * algebraic queue 52.62/52.18 -> 50.19/49.75 ms, ~4.6%, with the rational
-     * (rho) queue unchanged as the control and 596 relations either way.
-     *
-     * Chosen over per-point affine normalisation deliberately: affine needs a
-     * modular inverse, there is no mz_inv in this file, and a binary extended
-     * GCD in device code is new delicate arithmetic for no extra gain here.
-     * The shared denominator needs no inversion at all.
-     *
-     * NOT a register-pressure fix, and not why RDNA1/2 lost stage 2 -- every
-     * stage-2 kernel is already at vgpr=128, so trimming live values relocates
-     * spill rather than freeing registers (measured: scratch 336 -> 384 on
-     * gfx1030 L=3). That was the gfx10 MUBUF stack lowering; see CLAUDE.md. */
-    mz<L> bx[CF_ECM_NBABY], bz;
+/* the stage-2 baby table: CUDA branch taken, its two lambdas
+     * hoisted above this function (gen_cofac_metal.py) */
+
+    mz<L> bz, prod, g;
     mpt<L> step, prev, cur, next;
-    mz<L> prod, g;
+
+    /* Build {1,7,11,13,17,19,23,29}Q and 60Q once (invariant across replay),
+     * then rescale bx[0..7] onto the shared denominator bz = prod Z_k. */
+    {
+        mz<L> bzs[CF_ECM_NBABY], acc, t;
+        mpt<L> q2, q3, q5, q6, q7, q11, q13, q17, q19, q23, q29, q10, q20, q30;
+        mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 0, Q->X); bzs[0] = Q->Z;
+        x_dbl<L>(&q2, Q, a24, n, n0inv);
+        x_add<L>(&q3, &q2, Q, Q, n, n0inv);
+        x_add<L>(&q5, &q3, &q2, Q, n, n0inv);
+        x_dbl<L>(&q6, &q3, a24, n, n0inv);
+        x_add<L>(&q7,  &q6,  Q,   &q5,  n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 1, q7.X);  bzs[1] = q7.Z;
+        x_add<L>(&q11, &q6,  &q5, Q,    n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 2, q11.X); bzs[2] = q11.Z;
+        x_add<L>(&q13, &q7,  &q6, Q,    n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 3, q13.X); bzs[3] = q13.Z;
+        x_add<L>(&q17, &q11, &q6, &q5,  n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 4, q17.X); bzs[4] = q17.Z;
+        x_add<L>(&q19, &q13, &q6, &q7,  n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 5, q19.X); bzs[5] = q19.Z;
+        x_add<L>(&q23, &q17, &q6, &q11, n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 6, q23.X); bzs[6] = q23.Z;
+        x_add<L>(&q29, &q23, &q6, &q17, n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, 7, q29.X); bzs[7] = q29.Z;
+        x_dbl<L>(&q10, &q5,  a24, n, n0inv);
+        x_dbl<L>(&q20, &q10, a24, n, n0inv);
+        x_add<L>(&q30, &q20, &q10, &q10, n, n0inv);
+        x_dbl<L>(&step, &q30, a24, n, n0inv);
+        (*work) += 15u;
+
+        /* Peeled forward/backward prefix products (4*NBABY - 5 = 27 muls). */
+        acc = bzs[0];
+        for (int k = 1; k < (int)CF_ECM_NBABY; k++) {
+            mz<L> bk = mz_ecm_stage2_pass_load_bx<L>(s_bx, tid, k);
+            mz_mul<L>(&t, &bk, &acc, n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, k, t);
+            mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t;
+        }
+        bz = acc;
+        acc = bzs[CF_ECM_NBABY - 1];
+        for (int k = (int)CF_ECM_NBABY - 2; k >= 0; k--) {
+            mz<L> bk = mz_ecm_stage2_pass_load_bx<L>(s_bx, tid, k);
+            mz_mul<L>(&t, &bk, &acc, n, n0inv); mz_ecm_stage2_pass_save_bx<L>(s_bx, tid, k, t);
+            if (k > 0) { mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t; }
+        }
+    }
 
     for (int replay = 0; replay < 2; replay++) {
         prod = *one;
-        {
-            /* Each baby step is built in ONE scratch point, then split into
-             * bx[k] and bzs[k]; bx[] doubles as the running accumulator, so
-             * no separate prefix array is needed.
-             *
-             * This does NOT reduce peak storage, and an earlier version of
-             * this comment wrongly implied it did: an mpt<L> is (X, Z), so
-             * the baby[CF_ECM_NBABY] this replaced was already 2*NBABY mz
-             * values -- exactly what bx[] + bzs[] is. With p, acc, t and gx
-             * live on top, the peak is slightly HIGHER, which is what the
-             * measured scratch 336 -> 384 below is. Deliberately NOT unrolled --
-             * x_mul_s2 is __noinline__, and unrolling its call sites widens
-             * the live range of every argument across all NBABY calls. */
-            mz<L> bzs[CF_ECM_NBABY], acc, t;
-            {
-                /* The odd multiples [m]Q, m < D/2, by one differential
-                 * addition each: [m+2]Q = [m]Q + [2]Q, difference [m-2]Q.
-                 * Those coprime to D are the baby steps, in cf_ecm_baby's
-                 * order. One ladder per baby would cost ~log2(m) ladder steps
-                 * each -- at D=210, 24 of them -- for what this walk does in
-                 * 52 additions. */
-                mpt<L> q2, pm, cm, nm;
-                uint32_t kk = 0;
-                x_dbl<L>(&q2, Q, an, ad, n, n0inv);
-                pm = *Q;
-                bx[kk] = pm.X; bzs[kk] = pm.Z; kk++;        /* m = 1 */
-                x_add<L>(&cm, &q2, Q, Q, n, n0inv);         /* m = 3 */
-                (*work)++;
-                for (uint32_t m = 3; m < CF_ECM_D / 2u; m += 2) {
-                    /* cf_ecm_coprime orders the baby steps for the host's
-                     * mask too (cf_ecm_stage2_plan's kidx), and the plan
-                     * refuses to build unless it accepts exactly NBABY
-                     * residues -- so kk cannot overrun bx[]. */
-                    if (cf_ecm_coprime(m)) { bx[kk] = cm.X; bzs[kk] = cm.Z; kk++; }
-                    if (m + 2 < CF_ECM_D / 2u) {
-                        x_add<L>(&nm, &cm, &q2, &pm, n, n0inv);
-                        pm = cm; cm = nm;
-                        (*work)++;
-                    }
-                }
-            }
-            /* Forward: bx[k] = X_k * prod_{j<k} Z_j, acc ends at prod_j Z_j. */
-            acc = *one;
-            for (uint32_t k = 0; k < CF_ECM_NBABY; k++) {
-                mz_mul<L>(&t, &bx[k], &acc, n, n0inv); bx[k] = t;
-                mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t;
-            }
-            bz = acc;
-            /* Backward: acc holds prod_{j>k} Z_j, so this completes each
-             * bx[k] to X_k * prod_{j!=k} Z_j. */
-            acc = *one;
-            for (int k = (int)CF_ECM_NBABY - 1; k >= 0; k--) {
-                mz_mul<L>(&t, &bx[k], &acc, n, n0inv); bx[k] = t;
-                mz_mul<L>(&t, &acc, &bzs[k], n, n0inv); acc = t;
-            }
-        }
-        step = *Q; x_mul_s2<L>(&step, CF_ECM_D, an, ad, n, n0inv, work);
-        prev = step; x_mul_s2<L>(&prev, vmin, an, ad, n, n0inv, work);
-        if (nv > 1) {
-            cur = step;
-            x_mul_s2<L>(&cur, vmin + 1, an, ad, n, n0inv, work);
-        }
+        x_mul_pair<L>(&prev, &cur, &step, vmin, a24, n, n0inv, work);
 
         for (uint32_t vi = 0; vi < nv; vi++) {
-            const thread mpt<L> *G = vi ? &cur : &prev;
-            const cf_s2mask_t mask = masks[vi];
+            thread const mpt<L> *G = vi ? &cur : &prev;
+            const uint32_t mask = masks[vi];
             if (mask) {
                 /* One denominator for every baby step, so this term is the
                  * same for all k -- hoisted out of the loop below, and not
                  * computed at all on a giant step that selects nothing. */
                 mz<L> gx;
                 mz_mul<L>(&gx, &G->X, &bz, n, n0inv);
+                #pragma unroll
                 for (uint32_t k = 0; k < CF_ECM_NBABY; k++)
-                    if (mask & ((cf_s2mask_t)1u << k)) {
-                        mz<L> b, d;
-                        mz_mul<L>(&b, &bx[k], &G->Z, n, n0inv);
+                    if (mask & (1u << k)) {
+                        mz<L> bk = mz_ecm_stage2_pass_load_bx<L>(s_bx, tid, (int)k), b, d;
+                        mz_mul<L>(&b, &bk, &G->Z, n, n0inv);
                         d = gx; mz_sub_mod<L>(&d, &b, n);
                         (*work)++;              /* one selected stage-2 pair */
                         if (replay) {
@@ -699,7 +669,7 @@ static inline int mz_ecm_stage2_pass(thread mz<L> *fac, const thread mpt<L> *Q,
             }
             if (vi + 1 < nv && vi) {
                 x_add<L>(&next, &cur, &step, &prev, n, n0inv);
-                (*work)++;                       /* one stage-2 giant step */
+                (*work)++;                      /* one stage-2 giant step */
                 prev = cur; cur = next;
             }
         }
@@ -711,16 +681,18 @@ static inline int mz_ecm_stage2_pass(thread mz<L> *fac, const thread mpt<L> *Q,
     return 0;
 }
 
-/* One curve of stage 1. `s` holds the prime powers p^e <= B1, ascending.
- * Returns 1 and a nontrivial factor when gcd(Z, n) splits n. */
+/* One curve of ECM (stage 1 via PRAC + optional D = 60 stage 2).
+ * Returns 1 and a nontrivial factor when Suyama inversion, stage 1, or stage 2
+ * splits n. */
 template <int L, int STAGE2>
 static inline int mz_ecm(thread mz<L> *fac, const thread mz<L> *n, uint32_t sigma,
-                 const device uint32_t * s, uint32_t ns,
-                 const device cf_s2mask_t * s2mask, uint32_t s2vmin,
-                 uint32_t s2nv, thread uint64_t *work)
+                 const device uint8_t * prac, uint32_t nprac,
+                 const device uint8_t * s2mask, uint32_t s2vmin,
+                 uint32_t s2nv, thread uint64_t *work,
+                 threadgroup uint32_t *s_bx, uint32_t tid)
 {
     const uint32_t n0inv = mz_n0inv(n->v[0]);
-    mz<L> one, sig, u, v, t, w, an, ad, g;
+    mz<L> one, sig, u, v, t, w, an, ad, a24, g;
     mpt<L> P;
 
     #pragma unroll
@@ -753,14 +725,20 @@ static inline int mz_ecm(thread mz<L> *fac, const thread mz<L> *n, uint32_t sigm
     mz_mul<L>(&ad, &w, &v, n, n0inv);                             /* *v       */
     if (mz_is_zero<L>(&ad)) return 0;
 
-    for (uint32_t i = 0; i < ns; i++)
-        x_mul<L>(&P, s[i], &an, &ad, n, n0inv, work);
+    {
+        const int rc = mz_div_mod_mont<L>(&a24, &g, &an, &ad, n, n0inv);
+        if (rc == 1) { *fac = g; return 1; }
+        if (rc < 0) return 0;
+    }
+
+    x_prac_run<L>(&P, prac, nprac, &a24, n, n0inv, work);
 
     mz_gcd<L>(&g, P.Z, *n);
     if (mz_is_one<L>(&g)) {
         if constexpr (STAGE2) {
-            if (mz_ecm_stage2_pass<L>(fac, &P, &an, &ad, &one, n, n0inv,
-                                      s2mask, s2vmin, s2nv, work)) return 1;
+            if (mz_ecm_stage2_pass<L>(fac, &P, &a24, &one, n, n0inv,
+                                      s2mask, s2vmin, s2nv, work,
+                                      s_bx, tid)) return 1;
         }
         return 0;
     }
@@ -776,18 +754,38 @@ static inline int mz_ecm(thread mz<L> *fac, const thread mz<L> *n, uint32_t sigm
  * them -- which is why this makes far fewer primality calls than a general
  * cofactorizer would. On this job that threshold is 2^54 on the algebraic side,
  * so only the middle part of a 3LP split is ever tested.
+ *
+ * "By construction" holds only if trial division saw EVERY factor-base prime
+ * dividing the norm. Row j = 0 broke that (finding 156): bucketed primes with
+ * a projective transformed root were never offered there, and the product of
+ * two of them went out as one large prime. k_intersect_compact now drops row
+ * 0. Any future path that skips a prime's hits must either drop the point or
+ * make this rule test primality; `--check-relations` catches the symptom.
  */
-/* METHOD 0 is Pollard-Brent rho and `budget` is an iteration count; METHOD 1 is
- * ECM and `budget` is a CURVE count. Both are bounded per launch and
- * neither turns an exhausted budget into a proof, so the requeue structure
- * around them is unchanged. */
+/* Pollard-Brent rho only: `budget` is an iteration count, bounded per launch,
+ * and an exhausted budget is never turned into a proof, so the requeue
+ * structure around it is unchanged.
+ *
+ * On CF_INCOMPLETE, *nout is the number of splits this call made before the
+ * budget ran out (0: it found nothing). The round driver's abort rule reads
+ * it; see cf_sched_t's abort_after.
+ *
+ * ECM SPLITS IN k_cofac_ecm (finding 174). This function had an ECM path too
+ * (METHOD 1: `budget` curves per composite, sigma `c0*1000 + cv + 6`), run by
+ * k_cofac one record per thread until k_cofac_ecm replaced it. Nothing
+ * launched it after that, so it was removed rather than kept as a copy that
+ * no build would compile; k_cofac_ecm states the sequence it keeps. The
+ * template keeps METHOD and STAGE2 so k_cofac's signature is unchanged, and
+ * the static_assert stops anyone instantiating the missing path. */
 template <int L, int METHOD, int STAGE2>
 static inline int mz_split(const thread mz<L> *n0, const thread mz<L> *lim2, uint32_t lpb,
                    uint32_t c0, uint32_t budget, thread uint64_t *out, thread int *nout,
-                   thread uint64_t *acc, const device uint32_t * s, uint32_t ns,
-                   const device cf_s2mask_t * s2mask, uint32_t s2vmin,
-                   uint32_t s2nv)
+                   thread uint64_t *acc, const device uint8_t * prac, uint32_t nprac,
+                   const device uint8_t * s2mask, uint32_t s2vmin,
+                   uint32_t s2nv, threadgroup uint32_t *s_bx, uint32_t tid)
 {
+    static_assert(METHOD == 0 && STAGE2 == 0,
+                  "mz_split is rho only: ECM runs in k_cofac_ecm (finding 174)");
     mz<L> st[CF_MAXFAC];
     int sp = 0, nf = 0;
     st[sp++] = *n0;
@@ -806,15 +804,7 @@ static inline int mz_split(const thread mz<L> *n0, const thread mz<L> *lim2, uin
             continue;
         }
         if (mz_sprp2<L>(&m)) return CF_DEAD;        /* prime, and >= lim2 > 2^lpb */
-        if constexpr (METHOD == 0) {
-            if (!mz_rho<L>(&g, &m, c0, budget, acc)) return CF_INCOMPLETE;
-        } else {
-            uint32_t cv = 0;
-            for (; cv < budget; cv++)
-                if (mz_ecm<L, STAGE2>(&g, &m, c0 * 1000u + cv + 6u, s, ns,
-                                      s2mask, s2vmin, s2nv, acc)) break;
-            if (cv == budget) return CF_INCOMPLETE;
-        }
+        if (!mz_rho<L>(&g, &m, c0, budget, acc)) { *nout = nf + sp; return CF_INCOMPLETE; }
         mz_divexact<L>(&h, &m, &g);
         if (sp + 2 > CF_MAXFAC) return CF_OVERFLOW;
         st[sp++] = g; st[sp++] = h;
@@ -828,7 +818,7 @@ static inline int mz_split(const thread mz<L> *n0, const thread mz<L> *lim2, uin
 template <int L, int METHOD, int STAGE2>
 static inline void k_cofac_body(
     device const mz<L> * n,
-    constant mz<L> &lim2_v,
+    mz<L> lim2,
     constant uint32_t &lpb,
     constant uint32_t &c0,
     constant uint32_t &budget,
@@ -838,13 +828,15 @@ static inline void k_cofac_body(
     device uint64_t * fac,
     device uint8_t * nfac,
     device ulong * iters,
-    device const uint32_t * s,
-    constant uint32_t &ns,
-    device const cf_s2mask_t * s2mask,
+    device const uint8_t * prac,
+    constant uint32_t &nprac,
+    device const uint8_t * s2mask,
     constant uint32_t &s2vmin,
     constant uint32_t &s2nv,
     constant uint32_t &ibeg,
     constant uint32_t &iend,
+    device uint8_t * part,
+    threadgroup uint32_t *s_bx_arr,
     uint _tid,
     uint _ntid,
     uint _bid,
@@ -853,8 +845,12 @@ static inline void k_cofac_body(
     uint _gdim)
 {
     CUDA_KERNEL_IDS
-    mz<L> lim2 = lim2_v;   /* CUDA passes this by value */
 
+    /* Striped bank-conflict-free shared memory for D=60 stage-2 baby table
+     * (24 KB at L=3, 32 KB at L=4; 4 B dummy for rho or stage-1-only). */
+
+    threadgroup uint32_t *const s_bx = (METHOD == 1 && STAGE2 == 1) ? s_bx_arr : NULL;
+    const uint32_t tid = threadIdx.x;
     /* [ibeg, iend) is this launch's slice of the compacted list; cf_sched_t's
      * `chunk` comment says why the caller may split a round this way. The
      * count is still read on the device, so the host never has to know it and
@@ -874,8 +870,12 @@ static inline void k_cofac_body(
         if (status[t] != CF_INCOMPLETE) continue;
         v = n[t];
         st = mz_split<L, METHOD, STAGE2>(&v, &lim2, lpb, c0, budget, o, &k,
-                                         &acc, s, ns, s2mask, s2vmin, s2nv);
+                                         &acc, prac, nprac, s2mask, s2vmin,
+                                         s2nv, s_bx, tid);
         if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+        /* Sticky: a record that has split once is a record worth more rounds.
+         * NULL when the side has no abort rule, so nothing is stored. */
+        if (part && st == CF_INCOMPLETE && k) part[t] = 1;
         status[t] = (uint8_t)st;
         if (st == CF_OK) {
             nfac[t] = (uint8_t)k;
@@ -884,68 +884,7 @@ static inline void k_cofac_body(
     }
 }
 
-kernel void k_cofac_2_1_1(
-    device const mz<2> * n [[buffer(0)]],
-    constant mz<2> &lim2 [[buffer(1)]],
-    constant uint32_t &lpb [[buffer(2)]],
-    constant uint32_t &c0 [[buffer(3)]],
-    constant uint32_t &budget [[buffer(4)]],
-    device const uint32_t * sel [[buffer(5)]],
-    device const uint32_t * njp [[buffer(6)]],
-    device uint8_t * status [[buffer(7)]],
-    device uint64_t * fac [[buffer(8)]],
-    device uint8_t * nfac [[buffer(9)]],
-    device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
-    constant uint32_t &s2vmin [[buffer(14)]],
-    constant uint32_t &s2nv [[buffer(15)]],
-    constant uint32_t &ibeg [[buffer(16)]],
-    constant uint32_t &iend [[buffer(17)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    device ulong * iters_opt = nullptr;
-    if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<2, 1, 1>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cofac_2_1_0(
-    device const mz<2> * n [[buffer(0)]],
-    constant mz<2> &lim2 [[buffer(1)]],
-    constant uint32_t &lpb [[buffer(2)]],
-    constant uint32_t &c0 [[buffer(3)]],
-    constant uint32_t &budget [[buffer(4)]],
-    device const uint32_t * sel [[buffer(5)]],
-    device const uint32_t * njp [[buffer(6)]],
-    device uint8_t * status [[buffer(7)]],
-    device uint64_t * fac [[buffer(8)]],
-    device uint8_t * nfac [[buffer(9)]],
-    device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
-    constant uint32_t &s2vmin [[buffer(14)]],
-    constant uint32_t &s2nv [[buffer(15)]],
-    constant uint32_t &ibeg [[buffer(16)]],
-    constant uint32_t &iend [[buffer(17)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    device ulong * iters_opt = nullptr;
-    if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<2, 1, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
+[[max_total_threads_per_threadgroup(256)]]
 kernel void k_cofac_2_0_0(
     device const mz<2> * n [[buffer(0)]],
     constant mz<2> &lim2 [[buffer(1)]],
@@ -958,13 +897,14 @@ kernel void k_cofac_2_0_0(
     device uint64_t * fac [[buffer(8)]],
     device uint8_t * nfac [[buffer(9)]],
     device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
+    device const uint8_t * prac [[buffer(11), function_constant(mtl_bound_11)]],
+    constant uint32_t &nprac [[buffer(12)]],
+    device const uint8_t * s2mask [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &s2vmin [[buffer(14)]],
     constant uint32_t &s2nv [[buffer(15)]],
     constant uint32_t &ibeg [[buffer(16)]],
     constant uint32_t &iend [[buffer(17)]],
+    device uint8_t * part [[buffer(18), function_constant(mtl_bound_18)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -972,73 +912,20 @@ kernel void k_cofac_2_0_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
+    threadgroup uint32_t s_bx_arr[(0 == 1 && 0 == 1)
+                                 ? (CF_ECM_NBABY * 2 * COFAC_THREADS_MAX) : 1];
     device ulong * iters_opt = nullptr;
     if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<2, 0, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint8_t * prac_opt = nullptr;
+    if (mtl_bound_11) prac_opt = prac;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_13) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_18) part_opt = part;
+    k_cofac_body<2, 0, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, prac_opt, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
-kernel void k_cofac_3_1_1(
-    device const mz<3> * n [[buffer(0)]],
-    constant mz<3> &lim2 [[buffer(1)]],
-    constant uint32_t &lpb [[buffer(2)]],
-    constant uint32_t &c0 [[buffer(3)]],
-    constant uint32_t &budget [[buffer(4)]],
-    device const uint32_t * sel [[buffer(5)]],
-    device const uint32_t * njp [[buffer(6)]],
-    device uint8_t * status [[buffer(7)]],
-    device uint64_t * fac [[buffer(8)]],
-    device uint8_t * nfac [[buffer(9)]],
-    device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
-    constant uint32_t &s2vmin [[buffer(14)]],
-    constant uint32_t &s2nv [[buffer(15)]],
-    constant uint32_t &ibeg [[buffer(16)]],
-    constant uint32_t &iend [[buffer(17)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    device ulong * iters_opt = nullptr;
-    if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<3, 1, 1>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cofac_3_1_0(
-    device const mz<3> * n [[buffer(0)]],
-    constant mz<3> &lim2 [[buffer(1)]],
-    constant uint32_t &lpb [[buffer(2)]],
-    constant uint32_t &c0 [[buffer(3)]],
-    constant uint32_t &budget [[buffer(4)]],
-    device const uint32_t * sel [[buffer(5)]],
-    device const uint32_t * njp [[buffer(6)]],
-    device uint8_t * status [[buffer(7)]],
-    device uint64_t * fac [[buffer(8)]],
-    device uint8_t * nfac [[buffer(9)]],
-    device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
-    constant uint32_t &s2vmin [[buffer(14)]],
-    constant uint32_t &s2nv [[buffer(15)]],
-    constant uint32_t &ibeg [[buffer(16)]],
-    constant uint32_t &iend [[buffer(17)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    device ulong * iters_opt = nullptr;
-    if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<3, 1, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
+[[max_total_threads_per_threadgroup(256)]]
 kernel void k_cofac_3_0_0(
     device const mz<3> * n [[buffer(0)]],
     constant mz<3> &lim2 [[buffer(1)]],
@@ -1051,13 +938,14 @@ kernel void k_cofac_3_0_0(
     device uint64_t * fac [[buffer(8)]],
     device uint8_t * nfac [[buffer(9)]],
     device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
+    device const uint8_t * prac [[buffer(11), function_constant(mtl_bound_11)]],
+    constant uint32_t &nprac [[buffer(12)]],
+    device const uint8_t * s2mask [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &s2vmin [[buffer(14)]],
     constant uint32_t &s2nv [[buffer(15)]],
     constant uint32_t &ibeg [[buffer(16)]],
     constant uint32_t &iend [[buffer(17)]],
+    device uint8_t * part [[buffer(18), function_constant(mtl_bound_18)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -1065,73 +953,20 @@ kernel void k_cofac_3_0_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
+    threadgroup uint32_t s_bx_arr[(0 == 1 && 0 == 1)
+                                 ? (CF_ECM_NBABY * 3 * COFAC_THREADS_MAX) : 1];
     device ulong * iters_opt = nullptr;
     if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<3, 0, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint8_t * prac_opt = nullptr;
+    if (mtl_bound_11) prac_opt = prac;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_13) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_18) part_opt = part;
+    k_cofac_body<3, 0, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, prac_opt, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
-kernel void k_cofac_4_1_1(
-    device const mz<4> * n [[buffer(0)]],
-    constant mz<4> &lim2 [[buffer(1)]],
-    constant uint32_t &lpb [[buffer(2)]],
-    constant uint32_t &c0 [[buffer(3)]],
-    constant uint32_t &budget [[buffer(4)]],
-    device const uint32_t * sel [[buffer(5)]],
-    device const uint32_t * njp [[buffer(6)]],
-    device uint8_t * status [[buffer(7)]],
-    device uint64_t * fac [[buffer(8)]],
-    device uint8_t * nfac [[buffer(9)]],
-    device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
-    constant uint32_t &s2vmin [[buffer(14)]],
-    constant uint32_t &s2nv [[buffer(15)]],
-    constant uint32_t &ibeg [[buffer(16)]],
-    constant uint32_t &iend [[buffer(17)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    device ulong * iters_opt = nullptr;
-    if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<4, 1, 1>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cofac_4_1_0(
-    device const mz<4> * n [[buffer(0)]],
-    constant mz<4> &lim2 [[buffer(1)]],
-    constant uint32_t &lpb [[buffer(2)]],
-    constant uint32_t &c0 [[buffer(3)]],
-    constant uint32_t &budget [[buffer(4)]],
-    device const uint32_t * sel [[buffer(5)]],
-    device const uint32_t * njp [[buffer(6)]],
-    device uint8_t * status [[buffer(7)]],
-    device uint64_t * fac [[buffer(8)]],
-    device uint8_t * nfac [[buffer(9)]],
-    device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
-    constant uint32_t &s2vmin [[buffer(14)]],
-    constant uint32_t &s2nv [[buffer(15)]],
-    constant uint32_t &ibeg [[buffer(16)]],
-    constant uint32_t &iend [[buffer(17)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    device ulong * iters_opt = nullptr;
-    if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<4, 1, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
+[[max_total_threads_per_threadgroup(256)]]
 kernel void k_cofac_4_0_0(
     device const mz<4> * n [[buffer(0)]],
     constant mz<4> &lim2 [[buffer(1)]],
@@ -1144,13 +979,14 @@ kernel void k_cofac_4_0_0(
     device uint64_t * fac [[buffer(8)]],
     device uint8_t * nfac [[buffer(9)]],
     device ulong * iters [[buffer(10), function_constant(mtl_bound_10)]],
-    device const uint32_t * s [[buffer(11)]],
-    constant uint32_t &ns [[buffer(12)]],
-    device const cf_s2mask_t * s2mask [[buffer(13)]],
+    device const uint8_t * prac [[buffer(11), function_constant(mtl_bound_11)]],
+    constant uint32_t &nprac [[buffer(12)]],
+    device const uint8_t * s2mask [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &s2vmin [[buffer(14)]],
     constant uint32_t &s2nv [[buffer(15)]],
     constant uint32_t &ibeg [[buffer(16)]],
     constant uint32_t &iend [[buffer(17)]],
+    device uint8_t * part [[buffer(18), function_constant(mtl_bound_18)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -1158,9 +994,472 @@ kernel void k_cofac_4_0_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
+    threadgroup uint32_t s_bx_arr[(0 == 1 && 0 == 1)
+                                 ? (CF_ECM_NBABY * 4 * COFAC_THREADS_MAX) : 1];
     device ulong * iters_opt = nullptr;
     if (mtl_bound_10) iters_opt = iters;
-    k_cofac_body<4, 0, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, s, ns, s2mask, s2vmin, s2nv, ibeg, iend, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint8_t * prac_opt = nullptr;
+    if (mtl_bound_11) prac_opt = prac;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_13) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_18) part_opt = part;
+    k_cofac_body<4, 0, 0>(n, lim2, lpb, c0, budget, sel, njp, status, fac, nfac, iters_opt, prac_opt, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+
+template <int L, int STAGE2>
+static inline void k_cofac_ecm_body(
+    device const mz<L> * n,
+    mz<L> lim2,
+    constant uint32_t &lpb,
+    constant uint32_t &c0,
+    constant uint32_t &budget,
+    device const uint32_t * sel,
+    device const uint32_t * njp,
+    device uint32_t * next,
+    device uint8_t * status,
+    device uint64_t * fac,
+    device uint8_t * nfac,
+    device ulong * iters,
+    device const uint8_t * prac,
+    constant uint32_t &nprac,
+    device const uint8_t * s2mask,
+    constant uint32_t &s2vmin,
+    constant uint32_t &s2nv,
+    constant uint32_t &ibeg,
+    constant uint32_t &iend,
+    device uint8_t * part,
+    constant uint32_t &rlanes,
+    threadgroup uint32_t *s_bx_arr,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    /* k_cofac's stage-2 baby table, striped by tid in the same way. */
+
+    threadgroup uint32_t *const s_bx = STAGE2 ? s_bx_arr : NULL;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    /* This warp's lanes: all 32 unless the block is not a whole number of
+     * warps. No lane leaves the loop below before the others, so the mask
+     * stays exact for every vote. */
+    const uint32_t nl = blockDim.x - (tid & ~31u);
+    const unsigned wm = (nl >= 32u) ? 0xffffffffu : ((1u << nl) - 1u);
+    const uint32_t cnt = *njp;
+    const uint32_t hi = (iend < cnt) ? iend : cnt;
+    /* G lanes per record (see GROUPS above). The same on every thread, so
+     * uniform. Groups need whole warps: a partial-warp block keeps G = 1. */
+    const uint32_t live = (hi > ibeg) ? hi - ibeg : 0u;
+    uint32_t G = 1;
+    if (!(blockDim.x & 31u))
+        while (G < 8u && 2u * G <= budget && (uint64_t)live * (2u * G) <= rlanes)
+            G <<= 1;
+    const uint32_t gj = lane & (G - 1u);             /* my curve within the group */
+    const uint32_t gbase = lane & ~(G - 1u);         /* the group's first lane */
+    const unsigned gm = ((1u << G) - 1u) << gbase;   /* the group's lanes */
+
+    /* One record's split state, kept across the warp's passes. */
+    mz<L> st[CF_MAXFAC], m;
+    uint64_t o[CF_MAXFAC];
+    uint64_t acc = 0;
+    uint32_t t = 0, cv = 0;
+    int sp = 0, nf = 0;
+    int mode = 0;          /* 0 no record, 1 bookkeeping, 2 at a curve */
+    int exhausted = 0;     /* the counter has passed `hi` for this lane */
+
+    /* k_cofac's epilogue, for a record that has resolved this round. Every
+     * lane of a group holds the same state; its first lane writes. */
+    /* finish: inlined at each call (portlib.inline_lambdas) */
+
+    for (;;) {
+        /* Bookkeep and refill until every lane is at a curve or out of
+         * records. A record that resolves in bookkeeping frees its lane for
+         * the next refill in the same pass. */
+        for (;;) {
+            /* the split's loop up to its next curve */
+            while (mode == 1) {
+                if (!sp) { do { /* finish(CF_OK, nf) */ int stt = (CF_OK); int k = (nf);
+        if (gj == 0) {
+            if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    } while (0); break; }
+                m = st[--sp];
+                if (mz_is_one<L>(&m)) continue;
+                if (mz_cmp<L>(&m, &lim2) < 0) {              /* prime by size */
+                    if ((uint32_t)mz_bits<L>(&m) > lpb) { do { /* finish(CF_DEAD, 0) */ int stt = (CF_DEAD); int k = (0);
+        if (gj == 0) {
+            if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    } while (0); break; }
+                    if (nf >= CF_MAXFAC) { do { /* finish(CF_OVERFLOW, 0) */ int stt = (CF_OVERFLOW); int k = (0);
+        if (gj == 0) {
+            if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    } while (0); break; }
+                    if constexpr (L >= 2) o[nf++] = ((uint64_t)m.v[1] << 32) | m.v[0];
+                    else                  o[nf++] = (uint64_t)m.v[0];
+                    continue;
+                }
+                if (mz_sprp2<L>(&m)) { do { /* finish(CF_DEAD, 0) */ int stt = (CF_DEAD); int k = (0);
+        if (gj == 0) {
+            if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    } while (0); break; }
+                cv = 0; mode = 2;
+                if (cv == budget) do { /* finish(CF_INCOMPLETE, nf + sp) */ int stt = (CF_INCOMPLETE); int k = (nf + sp);
+        if (gj == 0) {
+            if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    } while (0);  /* budget 0 */
+            }
+            const unsigned need = __ballot_sync(wm, mode == 0 && !exhausted);
+            if (!need) break;
+            const int leader = __ffs(need) - 1;
+            uint32_t base = 0;
+            if ((int)lane == leader) base = atomicAdd(next, (uint32_t)__popc(need) / G);
+            base = __shfl_sync(wm, base, leader);
+            if ((need >> lane) & 1u) {         /* a group's lanes agree: whole groups */
+                const uint64_t ii = (uint64_t)ibeg + base
+                                  + (uint32_t)__popc(need & ((1u << gbase) - 1u)) / G;
+                if (ii >= hi) exhausted = 1;
+                else {
+                    t = sel[(uint32_t)ii];
+                    if (status[t] == CF_INCOMPLETE) {   /* else: refill again */
+                        st[0] = n[t]; sp = 1; nf = 0; acc = 0; mode = 1;
+                    }
+                }
+            }
+        }
+        /* Here every lane is at a curve (mode 2) or out of records (mode 0). */
+        if (!__any_sync(wm, mode == 2)) break;
+        if (mode == 2) {           /* one curve per lane: the group's cv + gj */
+            mz<L> g, h;
+            const uint32_t mycv = cv + gj;
+            uint64_t a = 0;          /* this curve's work (mz_ecm only adds) */
+            int found = 0;
+            if (mycv < budget)
+                found = mz_ecm<L, STAGE2>(&g, &m, c0 * 1000u + mycv + 6u, prac,
+                                          nprac, s2mask, s2vmin, s2nv, &a, s_bx, tid);
+            /* Commit the lowest curve that split and count work up to it. */
+            const unsigned fm = (__ballot_sync(gm, found) >> gbase) & ((1u << G) - 1u);
+            const uint32_t jw = fm ? (uint32_t)(__ffs(fm) - 1) : G - 1u;
+            uint64_t v = (gj <= jw) ? a : 0;
+            for (uint32_t off = G >> 1; off; off >>= 1) v += __shfl_xor_sync(gm, v, off, G);
+            acc += v;
+            if (fm) {
+                #pragma unroll
+                for (int i = 0; i < L; i++) g.v[i] = cu_shfl_idx_w(g.v[i], jw, G, threadIdx.x & 31u);
+                mz_divexact<L>(&h, &m, &g);
+                if (sp + 2 > CF_MAXFAC) do { /* finish(CF_OVERFLOW, 0) */ int stt = (CF_OVERFLOW); int k = (0);
+        if (gj == 0) {
+            if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    } while (0);
+                else { st[sp++] = g; st[sp++] = h; mode = 1; }
+            } else if ((cv += G) >= budget) {
+                do { /* finish(CF_INCOMPLETE, nf + sp) */ int stt = (CF_INCOMPLETE); int k = (nf + sp);
+        if (gj == 0) {
+            if (iters) iters[t] += (ulong)acc;   /* summed over rounds */
+            if (part && stt == CF_INCOMPLETE && k) part[t] = 1;
+            status[t] = (uint8_t)stt;
+            if (stt == CF_OK) {
+                nfac[t] = (uint8_t)k;
+                for (int i = 0; i < k; i++) fac[(size_t)t * CF_MAXFAC + i] = o[i];
+            }
+        }
+        mode = 0;
+    } while (0);
+            }
+        }
+    }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void k_cofac_ecm_2_0(
+    device const mz<2> * n [[buffer(0)]],
+    constant mz<2> &lim2 [[buffer(1)]],
+    constant uint32_t &lpb [[buffer(2)]],
+    constant uint32_t &c0 [[buffer(3)]],
+    constant uint32_t &budget [[buffer(4)]],
+    device const uint32_t * sel [[buffer(5)]],
+    device const uint32_t * njp [[buffer(6)]],
+    device uint32_t * next [[buffer(7)]],
+    device uint8_t * status [[buffer(8)]],
+    device uint64_t * fac [[buffer(9)]],
+    device uint8_t * nfac [[buffer(10)]],
+    device ulong * iters [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint8_t * prac [[buffer(12)]],
+    constant uint32_t &nprac [[buffer(13)]],
+    device const uint8_t * s2mask [[buffer(14), function_constant(mtl_bound_14)]],
+    constant uint32_t &s2vmin [[buffer(15)]],
+    constant uint32_t &s2nv [[buffer(16)]],
+    constant uint32_t &ibeg [[buffer(17)]],
+    constant uint32_t &iend [[buffer(18)]],
+    device uint8_t * part [[buffer(19), function_constant(mtl_bound_19)]],
+    constant uint32_t &rlanes [[buffer(20)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint32_t s_bx_arr[0 ? (CF_ECM_NBABY * 2 * COFAC_THREADS_MAX) : 1];
+    device ulong * iters_opt = nullptr;
+    if (mtl_bound_11) iters_opt = iters;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_14) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_19) part_opt = part;
+    k_cofac_ecm_body<2, 0>(n, lim2, lpb, c0, budget, sel, njp, next, status, fac, nfac, iters_opt, prac, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, rlanes, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void k_cofac_ecm_2_1(
+    device const mz<2> * n [[buffer(0)]],
+    constant mz<2> &lim2 [[buffer(1)]],
+    constant uint32_t &lpb [[buffer(2)]],
+    constant uint32_t &c0 [[buffer(3)]],
+    constant uint32_t &budget [[buffer(4)]],
+    device const uint32_t * sel [[buffer(5)]],
+    device const uint32_t * njp [[buffer(6)]],
+    device uint32_t * next [[buffer(7)]],
+    device uint8_t * status [[buffer(8)]],
+    device uint64_t * fac [[buffer(9)]],
+    device uint8_t * nfac [[buffer(10)]],
+    device ulong * iters [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint8_t * prac [[buffer(12)]],
+    constant uint32_t &nprac [[buffer(13)]],
+    device const uint8_t * s2mask [[buffer(14), function_constant(mtl_bound_14)]],
+    constant uint32_t &s2vmin [[buffer(15)]],
+    constant uint32_t &s2nv [[buffer(16)]],
+    constant uint32_t &ibeg [[buffer(17)]],
+    constant uint32_t &iend [[buffer(18)]],
+    device uint8_t * part [[buffer(19), function_constant(mtl_bound_19)]],
+    constant uint32_t &rlanes [[buffer(20)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint32_t s_bx_arr[1 ? (CF_ECM_NBABY * 2 * COFAC_THREADS_MAX) : 1];
+    device ulong * iters_opt = nullptr;
+    if (mtl_bound_11) iters_opt = iters;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_14) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_19) part_opt = part;
+    k_cofac_ecm_body<2, 1>(n, lim2, lpb, c0, budget, sel, njp, next, status, fac, nfac, iters_opt, prac, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, rlanes, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void k_cofac_ecm_3_0(
+    device const mz<3> * n [[buffer(0)]],
+    constant mz<3> &lim2 [[buffer(1)]],
+    constant uint32_t &lpb [[buffer(2)]],
+    constant uint32_t &c0 [[buffer(3)]],
+    constant uint32_t &budget [[buffer(4)]],
+    device const uint32_t * sel [[buffer(5)]],
+    device const uint32_t * njp [[buffer(6)]],
+    device uint32_t * next [[buffer(7)]],
+    device uint8_t * status [[buffer(8)]],
+    device uint64_t * fac [[buffer(9)]],
+    device uint8_t * nfac [[buffer(10)]],
+    device ulong * iters [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint8_t * prac [[buffer(12)]],
+    constant uint32_t &nprac [[buffer(13)]],
+    device const uint8_t * s2mask [[buffer(14), function_constant(mtl_bound_14)]],
+    constant uint32_t &s2vmin [[buffer(15)]],
+    constant uint32_t &s2nv [[buffer(16)]],
+    constant uint32_t &ibeg [[buffer(17)]],
+    constant uint32_t &iend [[buffer(18)]],
+    device uint8_t * part [[buffer(19), function_constant(mtl_bound_19)]],
+    constant uint32_t &rlanes [[buffer(20)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint32_t s_bx_arr[0 ? (CF_ECM_NBABY * 3 * COFAC_THREADS_MAX) : 1];
+    device ulong * iters_opt = nullptr;
+    if (mtl_bound_11) iters_opt = iters;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_14) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_19) part_opt = part;
+    k_cofac_ecm_body<3, 0>(n, lim2, lpb, c0, budget, sel, njp, next, status, fac, nfac, iters_opt, prac, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, rlanes, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void k_cofac_ecm_3_1(
+    device const mz<3> * n [[buffer(0)]],
+    constant mz<3> &lim2 [[buffer(1)]],
+    constant uint32_t &lpb [[buffer(2)]],
+    constant uint32_t &c0 [[buffer(3)]],
+    constant uint32_t &budget [[buffer(4)]],
+    device const uint32_t * sel [[buffer(5)]],
+    device const uint32_t * njp [[buffer(6)]],
+    device uint32_t * next [[buffer(7)]],
+    device uint8_t * status [[buffer(8)]],
+    device uint64_t * fac [[buffer(9)]],
+    device uint8_t * nfac [[buffer(10)]],
+    device ulong * iters [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint8_t * prac [[buffer(12)]],
+    constant uint32_t &nprac [[buffer(13)]],
+    device const uint8_t * s2mask [[buffer(14), function_constant(mtl_bound_14)]],
+    constant uint32_t &s2vmin [[buffer(15)]],
+    constant uint32_t &s2nv [[buffer(16)]],
+    constant uint32_t &ibeg [[buffer(17)]],
+    constant uint32_t &iend [[buffer(18)]],
+    device uint8_t * part [[buffer(19), function_constant(mtl_bound_19)]],
+    constant uint32_t &rlanes [[buffer(20)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint32_t s_bx_arr[1 ? (CF_ECM_NBABY * 3 * COFAC_THREADS_MAX) : 1];
+    device ulong * iters_opt = nullptr;
+    if (mtl_bound_11) iters_opt = iters;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_14) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_19) part_opt = part;
+    k_cofac_ecm_body<3, 1>(n, lim2, lpb, c0, budget, sel, njp, next, status, fac, nfac, iters_opt, prac, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, rlanes, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void k_cofac_ecm_4_0(
+    device const mz<4> * n [[buffer(0)]],
+    constant mz<4> &lim2 [[buffer(1)]],
+    constant uint32_t &lpb [[buffer(2)]],
+    constant uint32_t &c0 [[buffer(3)]],
+    constant uint32_t &budget [[buffer(4)]],
+    device const uint32_t * sel [[buffer(5)]],
+    device const uint32_t * njp [[buffer(6)]],
+    device uint32_t * next [[buffer(7)]],
+    device uint8_t * status [[buffer(8)]],
+    device uint64_t * fac [[buffer(9)]],
+    device uint8_t * nfac [[buffer(10)]],
+    device ulong * iters [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint8_t * prac [[buffer(12)]],
+    constant uint32_t &nprac [[buffer(13)]],
+    device const uint8_t * s2mask [[buffer(14), function_constant(mtl_bound_14)]],
+    constant uint32_t &s2vmin [[buffer(15)]],
+    constant uint32_t &s2nv [[buffer(16)]],
+    constant uint32_t &ibeg [[buffer(17)]],
+    constant uint32_t &iend [[buffer(18)]],
+    device uint8_t * part [[buffer(19), function_constant(mtl_bound_19)]],
+    constant uint32_t &rlanes [[buffer(20)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint32_t s_bx_arr[0 ? (CF_ECM_NBABY * 4 * COFAC_THREADS_MAX) : 1];
+    device ulong * iters_opt = nullptr;
+    if (mtl_bound_11) iters_opt = iters;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_14) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_19) part_opt = part;
+    k_cofac_ecm_body<4, 0>(n, lim2, lpb, c0, budget, sel, njp, next, status, fac, nfac, iters_opt, prac, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, rlanes, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void k_cofac_ecm_4_1(
+    device const mz<4> * n [[buffer(0)]],
+    constant mz<4> &lim2 [[buffer(1)]],
+    constant uint32_t &lpb [[buffer(2)]],
+    constant uint32_t &c0 [[buffer(3)]],
+    constant uint32_t &budget [[buffer(4)]],
+    device const uint32_t * sel [[buffer(5)]],
+    device const uint32_t * njp [[buffer(6)]],
+    device uint32_t * next [[buffer(7)]],
+    device uint8_t * status [[buffer(8)]],
+    device uint64_t * fac [[buffer(9)]],
+    device uint8_t * nfac [[buffer(10)]],
+    device ulong * iters [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint8_t * prac [[buffer(12)]],
+    constant uint32_t &nprac [[buffer(13)]],
+    device const uint8_t * s2mask [[buffer(14), function_constant(mtl_bound_14)]],
+    constant uint32_t &s2vmin [[buffer(15)]],
+    constant uint32_t &s2nv [[buffer(16)]],
+    constant uint32_t &ibeg [[buffer(17)]],
+    constant uint32_t &iend [[buffer(18)]],
+    device uint8_t * part [[buffer(19), function_constant(mtl_bound_19)]],
+    constant uint32_t &rlanes [[buffer(20)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    threadgroup uint32_t s_bx_arr[1 ? (CF_ECM_NBABY * 4 * COFAC_THREADS_MAX) : 1];
+    device ulong * iters_opt = nullptr;
+    if (mtl_bound_11) iters_opt = iters;
+    device const uint8_t * s2mask_opt = nullptr;
+    if (mtl_bound_14) s2mask_opt = s2mask;
+    device uint8_t * part_opt = nullptr;
+    if (mtl_bound_19) part_opt = part;
+    k_cofac_ecm_body<4, 1>(n, lim2, lpb, c0, budget, sel, njp, next, status, fac, nfac, iters_opt, prac, nprac, s2mask_opt, s2vmin, s2nv, ibeg, iend, part_opt, rlanes, s_bx_arr, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -1168,6 +1467,8 @@ kernel void k_cof_selflags(
     constant uint32_t &n [[buffer(0)]],
     device const uint8_t * st [[buffer(1)]],
     device uint32_t * flag [[buffer(2)]],
+    device const uint8_t * part_arg [[buffer(3), function_constant(mtl_bound_3)]],
+    constant int &only_part [[buffer(4)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -1176,11 +1477,13 @@ kernel void k_cof_selflags(
     uint _gdim [[threadgroups_per_grid]])
 {
     CUDA_KERNEL_IDS
+    device const uint8_t * part = nullptr;
+    if (mtl_bound_3) part = part_arg;
 
     const uint64_t stride = bench_grid_stride_x();
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
         const uint32_t t = (uint32_t)tt;
-        flag[t] = (st[t] == CF_INCOMPLETE) ? 1u : 0u;
+        flag[t] = (st[t] == CF_INCOMPLETE && (!only_part || part[t])) ? 1u : 0u;
     }
 }
 
@@ -1206,6 +1509,484 @@ kernel void k_cof_selscatter(
         if (flag[t]) sel[off[t]] = t;
         if (t == n - 1) *nsel = off[t] + flag[t];
     }
+}
+
+
+kernel void k_cof_part_flags3(
+    constant uint32_t &n [[buffer(0)]],
+    device const uint8_t * st [[buffer(1)]],
+    device const mz<4> * c4 [[buffer(2)]],
+    device uint32_t * flag3 [[buffer(3)]],
+    device uint32_t * d_n4_arg [[buffer(4), function_constant(mtl_bound_4)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+    device uint32_t * d_n4 = nullptr;
+    if (mtl_bound_4) d_n4 = d_n4_arg;
+
+    uint32_t loc4 = 0;
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        const int live = (st[t] == CF_INCOMPLETE);
+        const int fit3 = live && (c4[t].v[3] == 0u);
+        flag3[t] = fit3 ? 1u : 0u;
+        if (live && !fit3) loc4++;
+    }
+    if (d_n4 && loc4) atomicAdd(d_n4, loc4);
+}
+
+
+kernel void k_cof_part_pack3(
+    constant uint32_t &n [[buffer(0)]],
+    device uint8_t * st [[buffer(1)]],
+    device const mz<4> * c4 [[buffer(2)]],
+    device const uint32_t * flag3 [[buffer(3)]],
+    device const uint32_t * off3 [[buffer(4)]],
+    device mz<3> * c3 [[buffer(5)]],
+    device uint32_t * map3 [[buffer(6)]],
+    device uint8_t * st3 [[buffer(7)]],
+    device uint8_t * nsp3 [[buffer(8)]],
+    device uint32_t * d_n3 [[buffer(9)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        if (flag3[t]) {
+            const uint32_t p = off3[t];
+            mz<3> v;
+            v.v[0] = c4[t].v[0];
+            v.v[1] = c4[t].v[1];
+            v.v[2] = c4[t].v[2];
+            c3[p] = v;
+            map3[p] = t;
+            st3[p] = CF_INCOMPLETE;
+            nsp3[p] = 0u;
+            st[t] = CF_MASKED_L3;
+        }
+        if (t == n - 1u) *d_n3 = off3[t] + flag3[t];
+    }
+}
+
+
+kernel void k_cof_part_unpack3(
+    constant uint32_t &n3 [[buffer(0)]],
+    device const uint32_t * map3 [[buffer(1)]],
+    device const uint8_t * st3 [[buffer(2)]],
+    device const uint64_t * sp3 [[buffer(3)]],
+    device const uint8_t * nsp3 [[buffer(4)]],
+    device const uint8_t * part3_arg [[buffer(5), function_constant(mtl_bound_5)]],
+    device const ulong * iters3_arg [[buffer(6), function_constant(mtl_bound_6)]],
+    device uint8_t * st [[buffer(7)]],
+    device uint64_t * sp [[buffer(8)]],
+    device uint8_t * nsp [[buffer(9)]],
+    device uint8_t * part_arg [[buffer(10), function_constant(mtl_bound_10)]],
+    device ulong * iters_arg [[buffer(11), function_constant(mtl_bound_11)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+    device const uint8_t * part3 = nullptr;
+    if (mtl_bound_5) part3 = part3_arg;
+    device const ulong * iters3 = nullptr;
+    if (mtl_bound_6) iters3 = iters3_arg;
+    device uint8_t * part = nullptr;
+    if (mtl_bound_10) part = part_arg;
+    device ulong * iters = nullptr;
+    if (mtl_bound_11) iters = iters_arg;
+
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t pp = bench_grid_thread_x(); pp < n3; pp += stride) {
+        const uint32_t p = (uint32_t)pp;
+        const uint32_t t = map3[p];
+        const uint8_t s = st3[p];
+        st[t] = s;
+        if (part && part3) part[t] = part3[p];
+        if (iters && iters3) iters[t] = iters3[p];
+        if (s == CF_OK) {
+            const uint8_t k = nsp3[p];
+            nsp[t] = k;
+            for (uint32_t i = 0; i < k; i++)
+                sp[(size_t)t * CF_MAXFAC + i] = sp3[(size_t)p * CF_MAXFAC + i];
+        }
+    }
+}
+
+
+template <int L0, int L1>
+static inline void k_cof_enqueue_body(
+    device const bn_t * cof0,
+    device const uint8_t * bits0,
+    device const bn_t * cof1,
+    device const uint8_t * bits1,
+    device const int64_t * a,
+    device const int64_t * b,
+    device const uint32_t * f0,
+    device const uint32_t * fn0,
+    device const uint32_t * f1,
+    device const uint32_t * fn1,
+    uint32_t n,
+    constant uint32_t &base,
+    constant uint32_t &lpb0,
+    constant uint32_t &lpb1,
+    cofq_dev_t Q,
+    device const uint32_t * dn,
+    uint _tid,
+    uint _ntid,
+    uint _bid,
+    uint _lid,
+    uint _bdim,
+    uint _gdim)
+{
+    CUDA_KERNEL_IDS
+
+    const uint64_t stride = bench_grid_stride_x();
+    /* dn: TD's device count (k_scatter_sel's spec), when this was queued
+     * before the host read it; n is then the bound the caller checked
+     * against the queue's room */
+    if (dn) n = min(n, *dn);
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        const uint32_t d = base + t;
+        Q.d_a[d] = a[t]; Q.d_b[d] = b[t];
+        Q.d_nsp0[d] = 0; Q.d_nsp1[d] = 0;
+        {
+            uint32_t c = fn0[t]; if (c > TD_FMAX) c = TD_FMAX;
+            Q.d_fn0[d] = (uint8_t)c;
+            for (uint32_t z = 0; z < c; z++)
+                Q.d_f0[(size_t)d * TD_FMAX + z] = f0[(size_t)t * TD_FMAX + z];
+            c = fn1[t]; if (c > TD_FMAX) c = TD_FMAX;
+            Q.d_fn1[d] = (uint8_t)c;
+            for (uint32_t z = 0; z < c; z++)
+                Q.d_f1[(size_t)d * TD_FMAX + z] = f1[(size_t)t * TD_FMAX + z];
+        }
+        /* A side within lpb needs no splitting, but its residual is still a
+         * prime of the relation whenever it is not 1. */
+        {
+            /* bn_fits_u64, not a hand-rolled two-limb pack: this branch is
+             * taken when the residual is already within lpb, and at lpb > 32
+             * that residual is a prime needing 64 bits. The helper also
+             * REJECTS a value with limbs above the low two set, so a future
+             * change to lpb or the bits accounting cannot silently reinstate
+             * the truncation this whole path exists to remove. A 0 here is a
+             * residual that did not fit, which cannot happen while
+             * bits <= lpb <= 64 and is emitted as "no residual" if it ever
+             * does -- visible as a failed reconstruction, not a wrong one. */
+            uint64_t sm = 0;
+            bn_t v = cof0[t];
+            if ((uint32_t)bits0[t] > lpb0) {
+                uint32_t hi = 0;
+                #pragma unroll
+                for (int i = 0; i < L0; i++) Q.d_c0[(size_t)d * L0 + i] = v.v[i];
+                #pragma unroll
+                for (int i = L0; i < BN_LIMBS; i++) hi |= v.v[i];
+                /* and the bits above what the width's arithmetic takes
+                 * (mz_mul<4>: n < 2^127) */
+                hi |= cf_top_over<L0>(v.v[L0 - 1]);
+                Q.d_sm0[d] = 0;
+                if (hi) { Q.d_st0[d] = CF_OVERFLOW; atomicAdd(Q.d_ovf, 1u); }
+                else      Q.d_st0[d] = CF_INCOMPLETE;
+            } else {
+                Q.d_sm0[d] = (bits0[t] > 1 && bn_fits_u64(&v, &sm)) ? sm : 0ull;
+                Q.d_st0[d] = CF_OK;
+            }
+            v = cof1[t];
+            if ((uint32_t)bits1[t] > lpb1) {
+                uint32_t hi = 0;
+                #pragma unroll
+                for (int i = 0; i < L1; i++) Q.d_c1[(size_t)d * L1 + i] = v.v[i];
+                #pragma unroll
+                for (int i = L1; i < BN_LIMBS; i++) hi |= v.v[i];
+                /* and the bits above what the width's arithmetic takes
+                 * (mz_mul<4>: n < 2^127) */
+                hi |= cf_top_over<L1>(v.v[L1 - 1]);
+                Q.d_sm1[d] = 0;
+                if (hi) { Q.d_st1[d] = CF_OVERFLOW; atomicAdd(Q.d_ovf, 1u); }
+                else      Q.d_st1[d] = CF_INCOMPLETE;
+            } else {
+                Q.d_sm1[d] = (bits1[t] > 1 && bn_fits_u64(&v, &sm)) ? sm : 0ull;
+                Q.d_st1[d] = CF_OK;
+            }
+        }
+    }
+}
+
+kernel void k_cof_enqueue_2_2(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<2, 2>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_2_3(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<2, 3>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_2_4(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<2, 4>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_3_2(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<3, 2>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_3_3(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<3, 3>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_3_4(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<3, 4>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_4_2(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<4, 2>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_4_3(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<4, 3>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+}
+
+kernel void k_cof_enqueue_4_4(
+    device const bn_t * cof0 [[buffer(0)]],
+    device const uint8_t * bits0 [[buffer(1)]],
+    device const bn_t * cof1 [[buffer(2)]],
+    device const uint8_t * bits1 [[buffer(3)]],
+    device const int64_t * a [[buffer(4)]],
+    device const int64_t * b [[buffer(5)]],
+    device const uint32_t * f0 [[buffer(6)]],
+    device const uint32_t * fn0 [[buffer(7)]],
+    device const uint32_t * f1 [[buffer(8)]],
+    device const uint32_t * fn1 [[buffer(9)]],
+    constant uint32_t &n [[buffer(10)]],
+    constant uint32_t &base [[buffer(11)]],
+    constant uint32_t &lpb0 [[buffer(12)]],
+    constant uint32_t &lpb1 [[buffer(13)]],
+    constant cofq_dev_t &Q [[buffer(14)]],
+    device const uint32_t * dn [[buffer(15), function_constant(mtl_bound_15)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_15) dn_opt = dn;
+    k_cof_enqueue_body<4, 4>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, dn_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -1264,7 +2045,31 @@ kernel void k_cof_status_hist(
     }
     __syncthreads();
     if (threadIdx.x < 8 && bin[threadIdx.x])
-        atomicAdd64(&out[2 * threadIdx.x], (ulong)bin[threadIdx.x]);
+        atomicAdd64(&out[2u * threadIdx.x], (ulong)bin[threadIdx.x]);
+}
+
+
+kernel void k_cof_abandon_count(
+    constant uint32_t &n [[buffer(0)]],
+    device const uint8_t * st [[buffer(1)]],
+    device const uint8_t * part [[buffer(2)]],
+    device uint32_t * out [[buffer(3)]],
+    uint _tid [[thread_position_in_grid]],
+    uint _ntid [[threads_per_grid]],
+    uint _bid [[threadgroup_position_in_grid]],
+    uint _lid [[thread_position_in_threadgroup]],
+    uint _bdim [[threads_per_threadgroup]],
+    uint _gdim [[threadgroups_per_grid]])
+{
+    CUDA_KERNEL_IDS
+
+    unsigned int c = 0;
+    const uint64_t stride = bench_grid_stride_x();
+    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
+        const uint32_t t = (uint32_t)tt;
+        c += (st[t] == CF_INCOMPLETE && !part[t]) ? 1u : 0u;
+    }
+    if (c) atomicAdd64(out, (ulong)c);
 }
 
 
@@ -1364,325 +2169,4 @@ kernel void k_rel_pack(
     }
 }
 
-
-template <int L0, int L1>
-static inline void k_cof_enqueue_body(
-    device const bn_t * cof0,
-    device const uint8_t * bits0,
-    device const bn_t * cof1,
-    device const uint8_t * bits1,
-    device const int64_t * a,
-    device const int64_t * b,
-    device const uint32_t * f0,
-    device const uint32_t * fn0,
-    device const uint32_t * f1,
-    device const uint32_t * fn1,
-    constant uint32_t &n,
-    constant uint32_t &base,
-    constant uint32_t &lpb0,
-    constant uint32_t &lpb1,
-    constant cofq_dev_t &Q,
-    uint _tid,
-    uint _ntid,
-    uint _bid,
-    uint _lid,
-    uint _bdim,
-    uint _gdim)
-{
-    CUDA_KERNEL_IDS
-
-    const uint64_t stride = bench_grid_stride_x();
-    for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
-        const uint32_t t = (uint32_t)tt;
-        const uint32_t d = base + t;
-        Q.d_a[d] = a[t]; Q.d_b[d] = b[t];
-        Q.d_nsp0[d] = 0; Q.d_nsp1[d] = 0;
-        {
-            uint32_t c = fn0[t]; if (c > TD_FMAX) c = TD_FMAX;
-            Q.d_fn0[d] = (uint8_t)c;
-            for (uint32_t z = 0; z < c; z++)
-                Q.d_f0[(size_t)d * TD_FMAX + z] = f0[(size_t)t * TD_FMAX + z];
-            c = fn1[t]; if (c > TD_FMAX) c = TD_FMAX;
-            Q.d_fn1[d] = (uint8_t)c;
-            for (uint32_t z = 0; z < c; z++)
-                Q.d_f1[(size_t)d * TD_FMAX + z] = f1[(size_t)t * TD_FMAX + z];
-        }
-        /* A side within lpb needs no splitting, but its residual is still a
-         * prime of the relation whenever it is not 1. */
-        {
-            /* bn_fits_u64, not a hand-rolled two-limb pack: this branch is
-             * taken when the residual is already within lpb, and at lpb > 32
-             * that residual is a prime needing 64 bits. The helper also
-             * REJECTS a value with limbs above the low two set, so a future
-             * change to lpb or the bits accounting cannot silently reinstate
-             * the truncation this whole path exists to remove. A 0 here is a
-             * residual that did not fit, which cannot happen while
-             * bits <= lpb <= 64 and is emitted as "no residual" if it ever
-             * does -- visible as a failed reconstruction, not a wrong one. */
-            uint64_t sm = 0;
-            bn_t v = cof0[t];
-            if ((uint32_t)bits0[t] > lpb0) {
-                uint32_t hi = 0;
-                #pragma unroll
-                for (int i = 0; i < L0; i++) Q.d_c0[(size_t)d * L0 + i] = v.v[i];
-                #pragma unroll
-                for (int i = L0; i < BN_LIMBS; i++) hi |= v.v[i];
-                Q.d_sm0[d] = 0;
-                if (hi) { Q.d_st0[d] = CF_OVERFLOW; atomicAdd(Q.d_ovf, 1u); }
-                else      Q.d_st0[d] = CF_INCOMPLETE;
-            } else {
-                Q.d_sm0[d] = (bits0[t] > 1 && bn_fits_u64(&v, &sm)) ? sm : 0ull;
-                Q.d_st0[d] = CF_OK;
-            }
-            v = cof1[t];
-            if ((uint32_t)bits1[t] > lpb1) {
-                uint32_t hi = 0;
-                #pragma unroll
-                for (int i = 0; i < L1; i++) Q.d_c1[(size_t)d * L1 + i] = v.v[i];
-                #pragma unroll
-                for (int i = L1; i < BN_LIMBS; i++) hi |= v.v[i];
-                Q.d_sm1[d] = 0;
-                if (hi) { Q.d_st1[d] = CF_OVERFLOW; atomicAdd(Q.d_ovf, 1u); }
-                else      Q.d_st1[d] = CF_INCOMPLETE;
-            } else {
-                Q.d_sm1[d] = (bits1[t] > 1 && bn_fits_u64(&v, &sm)) ? sm : 0ull;
-                Q.d_st1[d] = CF_OK;
-            }
-        }
-    }
-}
-
-kernel void k_cof_enqueue_2_2(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<2, 2>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_2_3(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<2, 3>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_2_4(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<2, 4>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_3_2(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<3, 2>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_3_3(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<3, 3>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_3_4(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<3, 4>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_4_2(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<4, 2>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_4_3(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<4, 3>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
-
-kernel void k_cof_enqueue_4_4(
-    device const bn_t * cof0 [[buffer(0)]],
-    device const uint8_t * bits0 [[buffer(1)]],
-    device const bn_t * cof1 [[buffer(2)]],
-    device const uint8_t * bits1 [[buffer(3)]],
-    device const int64_t * a [[buffer(4)]],
-    device const int64_t * b [[buffer(5)]],
-    device const uint32_t * f0 [[buffer(6)]],
-    device const uint32_t * fn0 [[buffer(7)]],
-    device const uint32_t * f1 [[buffer(8)]],
-    device const uint32_t * fn1 [[buffer(9)]],
-    constant uint32_t &n [[buffer(10)]],
-    constant uint32_t &base [[buffer(11)]],
-    constant uint32_t &lpb0 [[buffer(12)]],
-    constant uint32_t &lpb1 [[buffer(13)]],
-    constant cofq_dev_t &Q [[buffer(14)]],
-    uint _tid [[thread_position_in_grid]],
-    uint _ntid [[threads_per_grid]],
-    uint _bid [[threadgroup_position_in_grid]],
-    uint _lid [[thread_position_in_threadgroup]],
-    uint _bdim [[threads_per_threadgroup]],
-    uint _gdim [[threadgroups_per_grid]])
-{
-    k_cof_enqueue_body<4, 4>(cof0, bits0, cof1, bits1, a, b, f0, fn0, f1, fn1, n, base, lpb0, lpb1, Q, _tid, _ntid, _bid, _lid, _bdim, _gdim);
-}
 

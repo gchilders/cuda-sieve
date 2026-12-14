@@ -96,6 +96,11 @@ id<MTLLibrary>       g_lib = nil;
 Stream               g_default;
 std::vector<Alloc>   g_allocs;           /* sorted by base                   */
 std::map<std::string, id<MTLComputePipelineState>> g_psos;
+/* Per pipeline (same key as g_psos): bit i set when buffer argument i is
+ * USED by the specialised function, from the pipeline's own binding
+ * reflection. A launch that passes nil for a used argument is refused -- see
+ * mtl_launch_begin. */
+std::map<std::string, uint32_t> g_pso_used;
 std::map<std::string, void *>                      g_symbols;
 std::mutex           g_lock;
 /* PER THREAD, as CUDA's is. --cof-async runs cofq_flush on a second host
@@ -471,12 +476,20 @@ int query_core_count(void)
  * and that assertion fires in ordinary builds, not only under the validation
  * layer. So the plain lookup is a probe: ask the function what constants it
  * declares, and re-create it specialised when there are any. */
-id<MTLComputePipelineState> pso_for(const char *name, uint32_t nilmask)
+id<MTLComputePipelineState> pso_for(const char *name, uint32_t nilmask,
+                                    uint32_t *used_out = nullptr)
 {
     char key[256];
     snprintf(key, sizeof key, "%s#%u", name, (unsigned)nilmask);
     auto it = g_psos.find(key);
-    if (it != g_psos.end()) return it->second;
+    if (it != g_psos.end()) {
+        if (used_out) {
+            auto u = g_pso_used.find(key);
+            *used_out = u == g_pso_used.end() ? 0u : u->second;
+        }
+        return it->second;
+    }
+    if (used_out) *used_out = 0u;
     id<MTLComputePipelineState> p = nil;
     @autoreleasepool {
         NSString *nm = [NSString stringWithUTF8String:name];
@@ -498,10 +511,22 @@ id<MTLComputePipelineState> pso_for(const char *name, uint32_t nilmask)
         }
         if (!f) { g_psos[key] = nil; return nil; }
         NSError *err = nil;
-        p = [g_dev newComputePipelineStateWithFunction:f error:&err];
+        /* With binding reflection: which buffer arguments the function USES.
+         * The reflection object is autoreleased (the pool above drains it). */
+        MTLComputePipelineReflection *refl = nil;
+        p = [g_dev newComputePipelineStateWithFunction:f
+                                               options:MTLPipelineOptionBindingInfo
+                                            reflection:&refl
+                                                 error:&err];
         [f release];   /* +1 from newFunctionWithName:; the PSO holds what it needs */
         if (!p) fprintf(stderr, "metal_rt: pipeline for '%s' failed: %s\n",
                         name, err.description.UTF8String);
+        uint32_t used = 0;
+        for (id<MTLBinding> b in refl.bindings)
+            if (b.type == MTLBindingTypeBuffer && b.used && b.index < 32)
+                used |= 1u << b.index;
+        g_pso_used[key] = used;
+        if (used_out) *used_out = used;
     }
     g_psos[key] = p;   /* +1 from newComputePipelineState...; released at shutdown */
     return p;
@@ -646,6 +671,7 @@ extern "C" void mtlShutdown(void)
     g_allocs.clear();
     for (auto &kv : g_psos) [kv.second release];
     g_psos.clear();
+    g_pso_used.clear();
     g_symbols.clear();
     stream_teardown(&g_default);
     g_default = Stream();
@@ -1028,8 +1054,40 @@ mtlError_t mtlOccupancyMaxActiveBlocksPerMultiprocessor(int *nblocks,
                 " (occupancy query)\n", kernel ? kernel : "(null)");
         return fail(mtlErrorKernelNotFound);
     }
-    long budget = (long)pso.maxTotalThreadsPerThreadgroup;
-    long n = budget / block_threads;
+    /* A model, not a measurement: Metal reports no per-core residency.
+     *
+     * Threads: the DEVICE's per-threadgroup ceiling (1024 on every Apple7+
+     * part), not the pipeline's. pipeline.maxTotalThreadsPerThreadgroup is a
+     * LAUNCH limit, and since the cofactor kernels carry
+     * [[max_total_threads_per_threadgroup(256)]] (translated from CUDA's
+     * __launch_bounds__, third review) it reads 256 for them -- which would
+     * make this report one block per core and quietly shrink cofac's lane
+     * budget 4x and disable its mixed-width mode, a performance change nobody
+     * asked for. Every kernel this is queried for measured 1024 before that
+     * attribute existed, so the device figure reproduces the old answer
+     * exactly; what it gives up is the register-pressure signal a pipeline
+     * below 1024 would carry, and none of them is below it today. A pipeline
+     * that cannot take block_threads at all still gets 0 here.
+     *
+     * Threadgroup memory: the DYNAMIC request only, against the per-thread-
+     * group budget -- unchanged from before the third review. That review
+     * added the static part (k_cofac_ecm<4,1> carries 32,768 B of static s_bx
+     * and so reported four blocks per core), on the premise that a threadgroup
+     * asking for the whole 32 KB fits one per core. The fourth review MEASURED
+     * that premise and it is false on this 10-core M3: 256-thread threadgroups
+     * with 32 KB of static threadgroup memory ran 3-4.6 per core concurrently
+     * (24 KB: 4-6). Apple publishes no per-core threadgroup capacity, so there
+     * is no number to divide by; and the only effect of the static term was to
+     * cut stage-2 ECM's lane budget 2-4x and disable cofac's co-resident
+     * mixed-width schedule (can_cores needs nbk >= 2) on the DEFAULT path -- a
+     * schedule change, not a fix. Whether either answer is faster is a 6.5
+     * measurement. The trivial probe kernel says nothing about register
+     * pressure in the real ECM kernels. */
+    if ((long)pso.maxTotalThreadsPerThreadgroup < (long)block_threads) {
+        *nblocks = 0;
+        return mtlSuccess;
+    }
+    long n = (long)g_dev.maxThreadsPerThreadgroup.width / block_threads;
     if (dyn_smem > 0) {
         const long by_smem = (long)g_dev.maxThreadgroupMemoryLength / (long)dyn_smem;
         if (by_smem < n) n = by_smem;
@@ -1080,7 +1138,8 @@ extern "C" mtlError_t mtl_launch_begin(const char *kernel, mtlStream_t s,
 {
     g_lock.lock();
     if (ensure_init_locked() != mtlSuccess) { g_lock.unlock(); return fail(mtlErrorInitialization); }
-    id<MTLComputePipelineState> pso = pso_for(kernel, nilmask);
+    uint32_t used = 0;
+    id<MTLComputePipelineState> pso = pso_for(kernel, nilmask, &used);
     if (pso && !g_width_checked) {
         g_width_checked = true;
         if (pso.threadExecutionWidth != 32) {
@@ -1095,6 +1154,34 @@ extern "C" mtlError_t mtl_launch_begin(const char *kernel, mtlStream_t s,
         fprintf(stderr, "metal_rt: no kernel named '%s' in the shader library\n", kernel);
         g_lock.unlock();
         return fail(mtlErrorKernelNotFound);
+    }
+    /* A nil argument the kernel USES is refused, fail closed. Metal has no
+     * unbound argument, so such a read is undefined and the validation layer
+     * aborts on it. Measured on this M3 (fourth review), an explicit nil
+     * binding read as NULL -- CUDA's semantics -- even after the same slot had
+     * held a buffer earlier in the encoder; but that is one device family of
+     * an undefined behaviour, and this port's field failures have been on the
+     * families it never measured. So a used argument receiving nil is treated
+     * as what it is: a host path passing null where the generator's table says
+     * it never does. Those tables are derived from the CUDA sources and checked
+     * both ways at generation time (portlib.derive_optional_buffers), so this
+     * fires only where that derivation missed something.
+     *
+     * Covered: buffer arguments 0..MTL_TAIL_INDEX-1 of every mtl_launch. Not
+     * covered, by construction: tail arguments, which are struct FIELDS where
+     * null is address 0 and reads exactly as CUDA's null; and direct
+     * mtl_launch_begin callers that pass a nilmask of 0 (two test programs).
+     * Cost: the used mask comes back with the pipeline from the same cache
+     * lookup; reflection is asked for once per pipeline and shares the shader
+     * cache (no recompile, measured). */
+    if (const uint32_t bad = nilmask & used) {
+        fprintf(stderr, "metal_rt: %s: argument(s)", kernel);
+        for (int i = 0; i < 32; i++)
+            if (bad >> i & 1u) fprintf(stderr, " %d", i);
+        fprintf(stderr, " passed null, but the kernel reads them; a nullable"
+                " parameter must be declared optional by its generator\n");
+        g_lock.unlock();
+        return fail(mtlErrorInvalidValue);
     }
     if (tracing() && block > pso.maxTotalThreadsPerThreadgroup)
         fprintf(stderr, "metal_rt: [trace] %s: %u threads requested, pipeline"

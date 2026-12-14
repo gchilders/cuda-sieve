@@ -83,12 +83,25 @@ static inline int cu_syncthreads_or(threadgroup uint *flag, bool pred, uint lid)
 }
 #define __syncthreads_or(p) cu_syncthreads_or(_sync_or_flag, (p), _lid)
 
+/* MSL has no <stddef.h>; the ported code uses NULL as a null pointer only.
+ * Here rather than per translation unit (td.metal had the only copy, and
+ * cofac.metal needs it too). */
+#ifndef NULL
+#define NULL nullptr
+#endif
+
 /* ---- warp intrinsics --------------------------------------------------- */
 
-/* The mask argument is CUDA's; Metal has no partial-mask form, and every
- * call site in this tree passes full-mask. */
+/* Metal has no partial-mask vote, so the MASK IS APPLIED TO THE RESULT. CUDA's
+ * ballot sets bit i only for a lane i that is in the mask (and must then be
+ * active), so `simd_ballot(pred) & mask` is exact for any mask, and for the
+ * full-mask literal the AND folds away. It used to drop the mask outright on
+ * the grounds that "every call site passes full-mask"; the unified tree's
+ * k_td_scan_subwarp* ballots over its width-G group (`__ballot_sync(gmask,
+ * mn > 8u)`), where dropping the mask let ANOTHER group's overflow mark this
+ * group's hits as overflowed. */
 #define __ballot_sync(mask, pred) \
-    ((uint)((simd_vote::vote_t)simd_ballot((pred))))
+    (((uint)((simd_vote::vote_t)simd_ballot((bool)(pred)))) & (uint)(mask))
 #define __shfl_sync(mask, v, lane)   simd_shuffle((v), (ushort)(lane))
 #define __shfl_up_sync(mask, v, d)   simd_shuffle_up((v), (ushort)(d))
 /* simd_shuffle_down leaves the upper `d` lanes holding their own value, which
@@ -98,7 +111,59 @@ static inline int cu_syncthreads_or(threadgroup uint *flag, bool pred, uint lid)
  * is below the width, so the XOR partner stays inside the lane's own aligned
  * width-group -- true of every call in the tree (masks 1/2/4 at width 8). A
  * mask >= width would wrap within the group on CUDA and leave it here. */
-#define __shfl_xor_sync(mask, v, m, ...) simd_shuffle_xor((v), (ushort)(m))
+#define __shfl_xor_sync(mask, v, m, ...) cu_shfl_xor((v), (ushort)(m))
+/* Metal's simd_shuffle_* accept 8-, 16- and 32-bit lanes only (metal_simdgroup:
+ * __is_valid_simdgroup_type has no long/ulong), and k_cofac_ecm XOR-reduces a
+ * uint64_t work count across its group. A 64-bit value is shuffled as the
+ * uint2 of its two words -- both from the same source lane, so the result is
+ * the source lane's value exactly. Every other type goes straight through. */
+template <typename T>
+static inline T cu_shfl_xor(T v, ushort m) { return simd_shuffle_xor(v, m); }
+static inline ulong cu_shfl_xor(ulong v, ushort m)
+{ return as_type<ulong>(simd_shuffle_xor(as_type<uint2>(v), m)); }
+static inline long cu_shfl_xor(long v, ushort m)
+{ return as_type<long>(simd_shuffle_xor(as_type<uint2>(v), m)); }
+/* WIDTH-limited shuffles, reached only through portlib.width_shuffles, which
+ * rewrites CUDA's four-argument forms and supplies the lane (threadIdx.x & 31u;
+ * MSL has the lane only as a kernel attribute). CUDA's rules, for a power-of-two
+ * width w: lanes form aligned groups of w; up-shuffle leaves a lane whose
+ * in-group index is below d holding its own value; an indexed shuffle reads
+ * in-group lane (src mod w). Both read only inside the caller's own group, so
+ * they are defined exactly when that whole group is converged at the call --
+ * CUDA's own requirement for the group's mask. */
+/* PTX reads only bits 4:0 of the delta (and of the source lane), so CUDA
+ * shifts by d mod 32: __shfl_up_sync(m, v, 33, 8) shifts by ONE. Taking
+ * `d & 31u` here reproduces that, and keeps simd_shuffle_up's own delta inside
+ * the SIMD width, where its behaviour is defined. Checked exhaustively against
+ * an emulation of the PTX pseudocode: every lane, every width 1-32, every
+ * delta from -40 to 69, zero mismatches for both helpers. */
+template <typename T>
+static inline T cu_shfl_up_w(T v, uint d, uint w, uint lane)
+{
+    d &= 31u;
+    const T r = simd_shuffle_up(v, (ushort)d);
+    return ((lane & (w - 1u)) >= d) ? r : v;
+}
+template <typename T>
+static inline T cu_shfl_idx_w(T v, uint src, uint w, uint lane)
+{
+    return simd_shuffle(v, (ushort)((lane & ~(w - 1u)) + (src & (w - 1u))));
+}
+/* CUDA's __all_sync / __any_sync over the lanes in MASK, built on the masked
+ * ballot above so a partial mask means what it means on CUDA (`wm`, `gmask`).
+ * Functions, not macros, so MASK and PRED are each evaluated exactly once --
+ * __all_sync needs the mask twice. A SIMD vote inside a helper function is
+ * still a vote over the lanes that reach it, exactly as at the call site.
+ * `int pred`, CUDA's own prototype, so a wider predicate truncates exactly as
+ * it does there (`bool` would turn 1ull<<40 true where CUDA sees 0). */
+static inline int __all_sync(uint mask, int pred)
+{
+    return (int)(__ballot_sync(mask, pred != 0) == __ballot_sync(mask, true));
+}
+static inline int __any_sync(uint mask, int pred)
+{
+    return (int)(__ballot_sync(mask, pred != 0) != 0u);
+}
 /* L1-bypassing global load: a cache hint on CUDA, an ordinary load here. */
 #define __ldcg(p) (*(p))
 /* round-to-nearest-even, as CUDA's _rn; rint honours the default mode */
@@ -113,6 +178,7 @@ static inline int __ffs(uint x) { return x ? (int)ctz(x) + 1 : 0; }
 /* CUDA's vector constructors. A function rather than a macro, so the element
  * conversion is explicit at one place instead of at every call site. */
 static inline uint2 make_uint2(uint x, uint y) { return uint2(x, y); }
+static inline uint4 make_uint4(uint x, uint y, uint z, uint w) { return uint4(x, y, z, w); }
 
 /* CUDA's __trap(): end the kernel, now, with an error. MSL has no trap
  * instruction and no abort, so this takes the one fault macOS reports BY
@@ -131,9 +197,10 @@ static inline void __trap()
  * value as this one. Metal has no such instruction at any family, so this is
  * the standard ballot/shuffle emulation -- O(distinct values), not O(32).
  *
- * THE MASK ARGUMENT IS IGNORED, as it is for __ballot_sync above, and for the
- * same reason: Metal's SIMD operations act on the ACTIVE lanes. That is also
- * what makes this correct at the one call site -- k_fill_rows calls it inside
+ * THE MASK ARGUMENT IS IGNORED. (__ballot_sync above used to ignore its mask
+ * too; it now applies it, which this function does not need to.) Metal's SIMD
+ * operations act on the ACTIVE lanes, and that is what makes this correct at
+ * the one call site -- k_fill_rows calls it inside
  * `if (hit)`, having passed exactly the ballot of hit lanes, so CUDA's
  * participating set and Metal's active set are the same lanes.
  *

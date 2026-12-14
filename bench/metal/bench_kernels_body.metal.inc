@@ -57,7 +57,9 @@ constant bool mtl_bound_11 = (mtl_bound_mask & (1u << 11)) != 0;
 constant bool mtl_bound_12 = (mtl_bound_mask & (1u << 12)) != 0;
 constant bool mtl_bound_13 = (mtl_bound_mask & (1u << 13)) != 0;
 constant bool mtl_bound_14 = (mtl_bound_mask & (1u << 14)) != 0;
+constant bool mtl_bound_15 = (mtl_bound_mask & (1u << 15)) != 0;
 constant bool mtl_bound_16 = (mtl_bound_mask & (1u << 16)) != 0;
+constant bool mtl_bound_18 = (mtl_bound_mask & (1u << 18)) != 0;
 constant bool mtl_bound_25 = (mtl_bound_mask & (1u << 25)) != 0;
 constant bool mtl_bound_26 = (mtl_bound_mask & (1u << 26)) != 0;
 
@@ -1314,7 +1316,7 @@ kernel void k_fill_merged_0(
     constant bklay_t &lay [[buffer(13)]],
     device uint32_t * overflow [[buffer(14)]],
     constant int &sieve_skip [[buffer(15)]],
-    device const uint32_t * gate [[buffer(16)]],
+    device const uint32_t * gate [[buffer(16), function_constant(mtl_bound_16)]],
     constant int &gate_shift [[buffer(17)]],
     device uint32_t * index [[buffer(18)]],
     constant uint32_t &icap [[buffer(19)]],
@@ -1329,7 +1331,9 @@ kernel void k_fill_merged_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_fill_merged_body<false>(primes, rts, logp, plat, nrow, nwalk, nbands, rows, xmax, logI, log_region, cursor, out, lay, overflow, sieve_skip, gate, gate_shift, index, icap, index_ovf, rblocks, nwalkblk, skip57, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * gate_opt = nullptr;
+    if (mtl_bound_16) gate_opt = gate;
+    k_fill_merged_body<false>(primes, rts, logp, plat, nrow, nwalk, nbands, rows, xmax, logI, log_region, cursor, out, lay, overflow, sieve_skip, gate_opt, gate_shift, index, icap, index_ovf, rblocks, nwalkblk, skip57, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_fill_merged_1(
@@ -1349,7 +1353,7 @@ kernel void k_fill_merged_1(
     constant bklay_t &lay [[buffer(13)]],
     device uint32_t * overflow [[buffer(14)]],
     constant int &sieve_skip [[buffer(15)]],
-    device const uint32_t * gate [[buffer(16)]],
+    device const uint32_t * gate [[buffer(16), function_constant(mtl_bound_16)]],
     constant int &gate_shift [[buffer(17)]],
     device uint32_t * index [[buffer(18)]],
     constant uint32_t &icap [[buffer(19)]],
@@ -1364,7 +1368,9 @@ kernel void k_fill_merged_1(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_fill_merged_body<true>(primes, rts, logp, plat, nrow, nwalk, nbands, rows, xmax, logI, log_region, cursor, out, lay, overflow, sieve_skip, gate, gate_shift, index, icap, index_ovf, rblocks, nwalkblk, skip57, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * gate_opt = nullptr;
+    if (mtl_bound_16) gate_opt = gate;
+    k_fill_merged_body<true>(primes, rts, logp, plat, nrow, nwalk, nbands, rows, xmax, logI, log_region, cursor, out, lay, overflow, sieve_skip, gate_opt, gate_shift, index, icap, index_ovf, rblocks, nwalkblk, skip57, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -6772,7 +6778,7 @@ kernel void k_apply_sparse_1_9728_0_0(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -6801,7 +6807,9 @@ kernel void k_apply_sparse_1_9728_0_0(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, false, false> s_buf;
-    k_apply_sparse_body<1, 9728, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<1, 9728, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_1_9728_0_1(
@@ -6818,7 +6826,7 @@ kernel void k_apply_sparse_1_9728_0_1(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -6847,7 +6855,9 @@ kernel void k_apply_sparse_1_9728_0_1(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, false, true> s_buf;
-    k_apply_sparse_body<1, 9728, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<1, 9728, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_1_9728_1_0(
@@ -6864,7 +6874,7 @@ kernel void k_apply_sparse_1_9728_1_0(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -6893,7 +6903,9 @@ kernel void k_apply_sparse_1_9728_1_0(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, true, false> s_buf;
-    k_apply_sparse_body<1, 9728, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<1, 9728, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_1_9728_1_1(
@@ -6910,7 +6922,7 @@ kernel void k_apply_sparse_1_9728_1_1(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -6939,7 +6951,9 @@ kernel void k_apply_sparse_1_9728_1_1(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, true, true> s_buf;
-    k_apply_sparse_body<1, 9728, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<1, 9728, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_0_0(
@@ -6956,7 +6970,7 @@ kernel void k_apply_sparse_2_3328_0_0(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -6985,7 +6999,9 @@ kernel void k_apply_sparse_2_3328_0_0(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, false, false> s_buf;
-    k_apply_sparse_body<2, 3328, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<2, 3328, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_0_1(
@@ -7002,7 +7018,7 @@ kernel void k_apply_sparse_2_3328_0_1(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -7031,7 +7047,9 @@ kernel void k_apply_sparse_2_3328_0_1(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, false, true> s_buf;
-    k_apply_sparse_body<2, 3328, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<2, 3328, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_1_0(
@@ -7048,7 +7066,7 @@ kernel void k_apply_sparse_2_3328_1_0(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -7077,7 +7095,9 @@ kernel void k_apply_sparse_2_3328_1_0(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, true, false> s_buf;
-    k_apply_sparse_body<2, 3328, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<2, 3328, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_1_1(
@@ -7094,7 +7114,7 @@ kernel void k_apply_sparse_2_3328_1_1(
     device const uint32_t * srt [[buffer(10)]],
     device const uint32_t * sg [[buffer(11)]],
     device const uint16_t * slp [[buffer(12)]],
-    device const uint32_t * smag [[buffer(13)]],
+    device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
     constant uint32_t &nwrp [[buffer(16)]],
@@ -7123,7 +7143,9 @@ kernel void k_apply_sparse_2_3328_1_1(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, true, true> s_buf;
-    k_apply_sparse_body<2, 3328, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_13) smag_opt = smag;
+    k_apply_sparse_body<2, 3328, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -7877,10 +7899,10 @@ kernel void k_intersect_compact_1_0(
     constant uint32_t &cap [[buffer(12)]],
     device uint32_t * nout [[buffer(13)]],
     device uint32_t * npre [[buffer(14)]],
-    device uint32_t * twosided [[buffer(15)]],
+    device uint32_t * twosided [[buffer(15), function_constant(mtl_bound_15)]],
     device uint32_t * nqb [[buffer(16), function_constant(mtl_bound_16)]],
     constant uint32_t &j_base [[buffer(17)]],
-    device uint32_t * nrow0 [[buffer(18)]],
+    device uint32_t * nrow0 [[buffer(18), function_constant(mtl_bound_18)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -7894,9 +7916,13 @@ kernel void k_intersect_compact_1_0(
     if (mtl_bound_10) out_a_opt = out_a;
     device int64_t  * out_b_opt = nullptr;
     if (mtl_bound_11) out_b_opt = out_b;
+    device uint32_t * twosided_opt = nullptr;
+    if (mtl_bound_15) twosided_opt = twosided;
     device uint32_t * nqb_opt = nullptr;
     if (mtl_bound_16) nqb_opt = nqb;
-    k_intersect_compact_body<1, false>(A, B, nword, logI, a0, a1, b0, b1, q, out_x_opt, out_a_opt, out_b_opt, cap, nout, npre, twosided, nqb_opt, j_base, nrow0, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device uint32_t * nrow0_opt = nullptr;
+    if (mtl_bound_18) nrow0_opt = nrow0;
+    k_intersect_compact_body<1, false>(A, B, nword, logI, a0, a1, b0, b1, q, out_x_opt, out_a_opt, out_b_opt, cap, nout, npre, twosided_opt, nqb_opt, j_base, nrow0_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_intersect_compact_1_1(
@@ -7915,10 +7941,10 @@ kernel void k_intersect_compact_1_1(
     constant uint32_t &cap [[buffer(12)]],
     device uint32_t * nout [[buffer(13)]],
     device uint32_t * npre [[buffer(14)]],
-    device uint32_t * twosided [[buffer(15)]],
+    device uint32_t * twosided [[buffer(15), function_constant(mtl_bound_15)]],
     device uint32_t * nqb [[buffer(16), function_constant(mtl_bound_16)]],
     constant uint32_t &j_base [[buffer(17)]],
-    device uint32_t * nrow0 [[buffer(18)]],
+    device uint32_t * nrow0 [[buffer(18), function_constant(mtl_bound_18)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -7932,9 +7958,13 @@ kernel void k_intersect_compact_1_1(
     if (mtl_bound_10) out_a_opt = out_a;
     device int64_t  * out_b_opt = nullptr;
     if (mtl_bound_11) out_b_opt = out_b;
+    device uint32_t * twosided_opt = nullptr;
+    if (mtl_bound_15) twosided_opt = twosided;
     device uint32_t * nqb_opt = nullptr;
     if (mtl_bound_16) nqb_opt = nqb;
-    k_intersect_compact_body<1, true>(A, B, nword, logI, a0, a1, b0, b1, q, out_x_opt, out_a_opt, out_b_opt, cap, nout, npre, twosided, nqb_opt, j_base, nrow0, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device uint32_t * nrow0_opt = nullptr;
+    if (mtl_bound_18) nrow0_opt = nrow0;
+    k_intersect_compact_body<1, true>(A, B, nword, logI, a0, a1, b0, b1, q, out_x_opt, out_a_opt, out_b_opt, cap, nout, npre, twosided_opt, nqb_opt, j_base, nrow0_opt, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -8086,7 +8116,7 @@ kernel void k_intersect_bitmap_0(
     device uint32_t * nout [[buffer(7)]],
     device uint32_t * twosided [[buffer(8)]],
     constant uint32_t &j_base [[buffer(9)]],
-    device uint32_t * nrow0 [[buffer(10)]],
+    device uint32_t * nrow0 [[buffer(10), function_constant(mtl_bound_10)]],
     device uint32_t * d_cnt [[buffer(11)]],
     device uint32_t * d_sum [[buffer(12)]],
     uint _tid [[thread_position_in_grid]],
@@ -8097,7 +8127,9 @@ kernel void k_intersect_bitmap_0(
     uint _gdim [[threadgroups_per_grid]])
 {
     threadgroup uint32_t s_wsum[8];
-    k_intersect_bitmap_body<false>(A, B, nword, logI, a1, b1, q, nout, twosided, j_base, nrow0, d_cnt, d_sum, s_wsum, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device uint32_t * nrow0_opt = nullptr;
+    if (mtl_bound_10) nrow0_opt = nrow0;
+    k_intersect_bitmap_body<false>(A, B, nword, logI, a1, b1, q, nout, twosided, j_base, nrow0_opt, d_cnt, d_sum, s_wsum, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_intersect_bitmap_1(
@@ -8111,7 +8143,7 @@ kernel void k_intersect_bitmap_1(
     device uint32_t * nout [[buffer(7)]],
     device uint32_t * twosided [[buffer(8)]],
     constant uint32_t &j_base [[buffer(9)]],
-    device uint32_t * nrow0 [[buffer(10)]],
+    device uint32_t * nrow0 [[buffer(10), function_constant(mtl_bound_10)]],
     device uint32_t * d_cnt [[buffer(11)]],
     device uint32_t * d_sum [[buffer(12)]],
     uint _tid [[thread_position_in_grid]],
@@ -8122,7 +8154,9 @@ kernel void k_intersect_bitmap_1(
     uint _gdim [[threadgroups_per_grid]])
 {
     threadgroup uint32_t s_wsum[8];
-    k_intersect_bitmap_body<true>(A, B, nword, logI, a1, b1, q, nout, twosided, j_base, nrow0, d_cnt, d_sum, s_wsum, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device uint32_t * nrow0_opt = nullptr;
+    if (mtl_bound_10) nrow0_opt = nrow0;
+    k_intersect_bitmap_body<true>(A, B, nword, logI, a1, b1, q, nout, twosided, j_base, nrow0_opt, d_cnt, d_sum, s_wsum, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 

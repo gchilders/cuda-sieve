@@ -6,12 +6,18 @@
 /* Optional buffer arguments: see metal/portlib.py, emit_kernels.
  * metal_rt supplies bit i = "kernel argument i is bound". */
 constant uint mtl_bound_mask [[function_constant(0)]];
+constant bool mtl_bound_1 = (mtl_bound_mask & (1u << 1)) != 0;
 constant bool mtl_bound_2 = (mtl_bound_mask & (1u << 2)) != 0;
 constant bool mtl_bound_3 = (mtl_bound_mask & (1u << 3)) != 0;
+constant bool mtl_bound_6 = (mtl_bound_mask & (1u << 6)) != 0;
+constant bool mtl_bound_7 = (mtl_bound_mask & (1u << 7)) != 0;
+constant bool mtl_bound_9 = (mtl_bound_mask & (1u << 9)) != 0;
+constant bool mtl_bound_11 = (mtl_bound_mask & (1u << 11)) != 0;
 constant bool mtl_bound_14 = (mtl_bound_mask & (1u << 14)) != 0;
 constant bool mtl_bound_16 = (mtl_bound_mask & (1u << 16)) != 0;
 constant bool mtl_bound_17 = (mtl_bound_mask & (1u << 17)) != 0;
 constant bool mtl_bound_18 = (mtl_bound_mask & (1u << 18)) != 0;
+constant bool mtl_bound_22 = (mtl_bound_mask & (1u << 22)) != 0;
 
 
 /* td_inv_odd32: host code, see the CUDA source */
@@ -28,7 +34,7 @@ static_assert(TD_SMHIT_K >= 1u && TD_SMHIT_K < 255u,
  * original 32-bit multiply/high-multiply sequence. */
 kernel void k_tdsmall_advance(
     device tdsmall_t * sm [[buffer(0)]],
-    device uint4 * sm_fast [[buffer(1)]],
+    device uint4 * sm_fast_arg [[buffer(1), function_constant(mtl_bound_1)]],
     constant uint32_t &n [[buffer(2)]],
     constant uint32_t &nfast [[buffer(3)]],
     constant uint32_t &delta_j [[buffer(4)]],
@@ -40,6 +46,8 @@ kernel void k_tdsmall_advance(
     uint _gdim [[threadgroups_per_grid]])
 {
     CUDA_KERNEL_IDS
+    device uint4 * sm_fast = nullptr;
+    if (mtl_bound_1) sm_fast = sm_fast_arg;
 
     const uint64_t stride = bench_grid_stride_x();
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
@@ -98,7 +106,7 @@ static inline void td_divide_out(thread bn_t *N, uint32_t p, uint64_t recip,
  *          would leave the norm undivided with nothing downstream to notice.
  */
 kernel void k_cand_stats(
-    constant uint32_t &n [[buffer(0)]],
+    constant uint32_t &n_arg [[buffer(0)]],
     device const uint8_t * bits0 [[buffer(1)]],
     device const uint8_t * bits1 [[buffer(2)]],
     device const uint32_t * fn0 [[buffer(3)]],
@@ -107,7 +115,7 @@ kernel void k_cand_stats(
     constant uint32_t &lpb1 [[buffer(6)]],
     constant uint32_t &fmax [[buffer(7)]],
     device uint32_t * out [[buffer(8)]],
-    device const uint32_t * dn [[buffer(9)]],
+    device const uint32_t * dn_arg [[buffer(9), function_constant(mtl_bound_9)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -116,6 +124,9 @@ kernel void k_cand_stats(
     uint _gdim [[threadgroups_per_grid]])
 {
     CUDA_KERNEL_IDS
+    uint32_t n = n_arg;
+    device const uint32_t * dn = nullptr;
+    if (mtl_bound_9) dn = dn_arg;
 
     const uint64_t stride = bench_grid_stride_x();
     if (dn) n = min(n, *dn);
@@ -297,7 +308,7 @@ kernel void k_scan_pass1_v4(
 
     uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
     if (i0 + 4u <= n) {
-        const uint4 q = reinterpret_cast<const uint4 *>(in)[qidx];
+        const uint4 q = reinterpret_cast<device const uint4 *>(in)[qidx];
         v0 = q.x; v1 = q.y; v2 = q.z; v3 = q.w;
     } else {
         if (i0 + 0u < n) v0 = in[i0 + 0u];
@@ -335,7 +346,7 @@ kernel void k_scan_pass1_v4(
 
     const uint32_t base_t = s_warp[warp] + (wscan - tot);
     if (i0 + 4u <= n) {
-        reinterpret_cast<uint4 *>(out)[qidx] =
+        reinterpret_cast<device uint4 *>(out)[qidx] =
             make_uint4(base_t, base_t + s0, base_t + s1, base_t + s2);
     } else {
         if (i0 + 0u < n) out[i0 + 0u] = base_t;
@@ -364,9 +375,9 @@ kernel void k_scan_pass3_v4(
     const uint32_t qidx = blockIdx.x * 256u + threadIdx.x;
     const uint32_t i0   = qidx << 2;
     if (i0 + 4u <= n) {
-        uint4 q = reinterpret_cast<uint4 *>(out)[qidx];
+        uint4 q = reinterpret_cast<device uint4 *>(out)[qidx];
         q.x += add; q.y += add; q.z += add; q.w += add;
-        reinterpret_cast<uint4 *>(out)[qidx] = q;
+        reinterpret_cast<device uint4 *>(out)[qidx] = q;
     } else {
         if (i0 + 0u < n) out[i0 + 0u] += add;
         if (i0 + 1u < n) out[i0 + 1u] += add;
@@ -958,7 +969,7 @@ static inline void k_resieve_scatter_coarse_body(
     constant uint32_t &ncoarse,
     constant int &cshift,
     device uint32_t * d_next,
-    constant uint32_t &chunk_warps,
+    uint32_t chunk_warps,
     threadgroup uint32_t *s_coarse,
     uint _tid,
     uint _ntid,
@@ -1006,7 +1017,7 @@ static inline void k_resieve_scatter_coarse_body(
 kernel void k_resieve_scatter_coarse_4_0(
     device const plat_t * plat [[buffer(0)]],
     device const uint32_t * primes [[buffer(1)]],
-    device const uint8_t * ispow [[buffer(2)]],
+    device const uint8_t * ispow [[buffer(2), function_constant(mtl_bound_2)]],
     constant uint32_t &n [[buffer(3)]],
     constant uint32_t &xmax [[buffer(4)]],
     constant int &logI [[buffer(5)]],
@@ -1032,13 +1043,15 @@ kernel void k_resieve_scatter_coarse_4_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_resieve_scatter_coarse_body<4, false>(plat, primes, ispow, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur, coarse, ncoarse, cshift, d_next, chunk_warps, s_coarse, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint8_t * ispow_opt = nullptr;
+    if (mtl_bound_2) ispow_opt = ispow;
+    k_resieve_scatter_coarse_body<4, false>(plat, primes, ispow_opt, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur, coarse, ncoarse, cshift, d_next, chunk_warps, s_coarse, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_resieve_scatter_coarse_4_1(
     device const plat_t * plat [[buffer(0)]],
     device const uint32_t * primes [[buffer(1)]],
-    device const uint8_t * ispow [[buffer(2)]],
+    device const uint8_t * ispow [[buffer(2), function_constant(mtl_bound_2)]],
     constant uint32_t &n [[buffer(3)]],
     constant uint32_t &xmax [[buffer(4)]],
     constant int &logI [[buffer(5)]],
@@ -1064,7 +1077,9 @@ kernel void k_resieve_scatter_coarse_4_1(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_resieve_scatter_coarse_body<4, true>(plat, primes, ispow, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur, coarse, ncoarse, cshift, d_next, chunk_warps, s_coarse, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint8_t * ispow_opt = nullptr;
+    if (mtl_bound_2) ispow_opt = ispow;
+    k_resieve_scatter_coarse_body<4, true>(plat, primes, ispow_opt, n, xmax, logI, summary, bits, gbase, plist, pcnt, K, noverflow, log_gran, walk_cur, coarse, ncoarse, cshift, d_next, chunk_warps, s_coarse, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -1604,7 +1619,7 @@ kernel void k_td_0_0_0_0(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
     device bn_t * cof [[buffer(13)]],
     device uint8_t * cofbits [[buffer(14)]],
@@ -1624,13 +1639,15 @@ kernel void k_td_0_0_0_0(
     threadgroup tdsmall_t tile[TD_TILE];
     device const uint32_t * sel_opt = nullptr;
     if (mtl_bound_3) sel_opt = sel;
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
     device uint32_t * nhit_opt = nullptr;
     if (mtl_bound_16) nhit_opt = nhit;
     device uint32_t * fac_opt = nullptr;
     if (mtl_bound_17) fac_opt = fac;
     device uint32_t * faccnt_opt = nullptr;
     if (mtl_bound_18) faccnt_opt = faccnt;
-    k_td_body<0, 0, 0, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_body<0, 0, 0, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_1_0_0_0(
@@ -1645,7 +1662,7 @@ kernel void k_td_1_0_0_0(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
     device bn_t * cof [[buffer(13)]],
     device uint8_t * cofbits [[buffer(14)]],
@@ -1665,13 +1682,15 @@ kernel void k_td_1_0_0_0(
     threadgroup tdsmall_t tile[TD_TILE];
     device const uint32_t * sel_opt = nullptr;
     if (mtl_bound_3) sel_opt = sel;
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
     device uint32_t * nhit_opt = nullptr;
     if (mtl_bound_16) nhit_opt = nhit;
     device uint32_t * fac_opt = nullptr;
     if (mtl_bound_17) fac_opt = fac;
     device uint32_t * faccnt_opt = nullptr;
     if (mtl_bound_18) faccnt_opt = faccnt;
-    k_td_body<1, 0, 0, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_body<1, 0, 0, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_1_0_0_1(
@@ -1686,7 +1705,7 @@ kernel void k_td_1_0_0_1(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
     device bn_t * cof [[buffer(13)]],
     device uint8_t * cofbits [[buffer(14)]],
@@ -1706,13 +1725,15 @@ kernel void k_td_1_0_0_1(
     threadgroup tdsmall_t tile[TD_TILE];
     device const uint32_t * sel_opt = nullptr;
     if (mtl_bound_3) sel_opt = sel;
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
     device uint32_t * nhit_opt = nullptr;
     if (mtl_bound_16) nhit_opt = nhit;
     device uint32_t * fac_opt = nullptr;
     if (mtl_bound_17) fac_opt = fac;
     device uint32_t * faccnt_opt = nullptr;
     if (mtl_bound_18) faccnt_opt = faccnt;
-    k_td_body<1, 0, 0, true>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_body<1, 0, 0, true>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_1_1_0_0(
@@ -1727,7 +1748,7 @@ kernel void k_td_1_1_0_0(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
     device bn_t * cof [[buffer(13)]],
     device uint8_t * cofbits [[buffer(14)]],
@@ -1747,13 +1768,15 @@ kernel void k_td_1_1_0_0(
     threadgroup tdsmall_t tile[TD_TILE];
     device const uint32_t * sel_opt = nullptr;
     if (mtl_bound_3) sel_opt = sel;
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
     device uint32_t * nhit_opt = nullptr;
     if (mtl_bound_16) nhit_opt = nhit;
     device uint32_t * fac_opt = nullptr;
     if (mtl_bound_17) fac_opt = fac;
     device uint32_t * faccnt_opt = nullptr;
     if (mtl_bound_18) faccnt_opt = faccnt;
-    k_td_body<1, 1, 0, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_body<1, 1, 0, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_1_1_0_1(
@@ -1768,7 +1791,7 @@ kernel void k_td_1_1_0_1(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
     device bn_t * cof [[buffer(13)]],
     device uint8_t * cofbits [[buffer(14)]],
@@ -1788,13 +1811,15 @@ kernel void k_td_1_1_0_1(
     threadgroup tdsmall_t tile[TD_TILE];
     device const uint32_t * sel_opt = nullptr;
     if (mtl_bound_3) sel_opt = sel;
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
     device uint32_t * nhit_opt = nullptr;
     if (mtl_bound_16) nhit_opt = nhit;
     device uint32_t * fac_opt = nullptr;
     if (mtl_bound_17) fac_opt = fac;
     device uint32_t * faccnt_opt = nullptr;
     if (mtl_bound_18) faccnt_opt = faccnt;
-    k_td_body<1, 1, 0, true>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_body<1, 1, 0, true>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_1_1_1_0(
@@ -1809,7 +1834,7 @@ kernel void k_td_1_1_1_0(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
     device bn_t * cof [[buffer(13)]],
     device uint8_t * cofbits [[buffer(14)]],
@@ -1829,13 +1854,15 @@ kernel void k_td_1_1_1_0(
     threadgroup tdsmall_t tile[TD_TILE];
     device const uint32_t * sel_opt = nullptr;
     if (mtl_bound_3) sel_opt = sel;
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
     device uint32_t * nhit_opt = nullptr;
     if (mtl_bound_16) nhit_opt = nhit;
     device uint32_t * fac_opt = nullptr;
     if (mtl_bound_17) fac_opt = fac;
     device uint32_t * faccnt_opt = nullptr;
     if (mtl_bound_18) faccnt_opt = faccnt;
-    k_td_body<1, 1, 1, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_body<1, 1, 1, false>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_1_1_1_1(
@@ -1850,7 +1877,7 @@ kernel void k_td_1_1_1_1(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
     device bn_t * cof [[buffer(13)]],
     device uint8_t * cofbits [[buffer(14)]],
@@ -1870,13 +1897,15 @@ kernel void k_td_1_1_1_1(
     threadgroup tdsmall_t tile[TD_TILE];
     device const uint32_t * sel_opt = nullptr;
     if (mtl_bound_3) sel_opt = sel;
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
     device uint32_t * nhit_opt = nullptr;
     if (mtl_bound_16) nhit_opt = nhit;
     device uint32_t * fac_opt = nullptr;
     if (mtl_bound_17) fac_opt = fac;
     device uint32_t * faccnt_opt = nullptr;
     if (mtl_bound_18) faccnt_opt = faccnt;
-    k_td_body<1, 1, 1, true>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_body<1, 1, 1, true>(A, B, X, sel_opt, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, cof, cofbits, flags, nhit_opt, fac_opt, faccnt_opt, fmax, j_base, tile, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -2114,7 +2143,8 @@ static inline void k_td_scan_2x_body(
             }
         }
     }
-    auto do_slow = [&](uint32_t t, uint32_t jl, uint32_t hi, uint32_t nh) {
+    /* do_slow: inlined at each call (portlib.inline_lambdas) */
+    if (a0) do { /* do_slow(t0, j0, h0, nh0) */ uint32_t t = (t0); uint32_t jl = (j0); uint32_t hi = (h0); uint32_t nh = (nh0);
         const uint32_t jg = SLABBED ? (jl + j_base) : jl;
         for (uint32_t e = 0; e < nslow; e++) {
             const tdsmall_t s = sm_slow[e];
@@ -2127,9 +2157,21 @@ static inline void k_td_scan_2x_body(
             nh++;
         }
         hit_cnt[t] = (nh > TD_SMHIT_K) ? 255u : (uint8_t)nh;
-    };
-    if (a0) do_slow(t0, j0, h0, nh0);
-    if (a1) do_slow(t1, j1, h1, nh1);
+    } while (0);
+    if (a1) do { /* do_slow(t1, j1, h1, nh1) */ uint32_t t = (t1); uint32_t jl = (j1); uint32_t hi = (h1); uint32_t nh = (nh1);
+        const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+        for (uint32_t e = 0; e < nslow; e++) {
+            const tdsmall_t s = sm_slow[e];
+            uint32_t jp = jl;
+            if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+            if (s.magic) {
+                if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+            }
+            if (nh < TD_SMHIT_K) hit_idx[(size_t)t * TD_SMHIT_K + nh] = (uint16_t)(nfast + e);
+            nh++;
+        }
+        hit_cnt[t] = (nh > TD_SMHIT_K) ? 255u : (uint8_t)nh;
+    } while (0);
 }
 
 kernel void k_td_scan_2x_0(
@@ -2286,8 +2328,8 @@ static inline void k_td_scan_subwarp_2x_body(
     if (!a0) return;
 
     if (sub == 0u) {
-        auto do_slow = [&](uint32_t jl, uint32_t hi, uint32_t &mn,
-                           uint64_t &lo, uint64_t &hi64) {
+        /* do_slow: inlined at each call (portlib.inline_lambdas) */
+        do { /* do_slow(j0, h0, n0, b00, b01) */ uint32_t jl = (j0); uint32_t hi = (h0); thread uint32_t &mn = (n0); thread uint64_t &lo = (b00); thread uint64_t &hi64 = (b01);
             const uint32_t jg = SLABBED ? (jl + j_base) : jl;
             for (uint32_t e = 0; e < nslow; e++) {
                 const tdsmall_t s = sm_slow[e];
@@ -2301,19 +2343,33 @@ static inline void k_td_scan_subwarp_2x_body(
                 else if (mn < 8u) hi64 |= v << ((mn - 4u) * 16u);
                 mn++;
             }
-        };
-        do_slow(j0, h0, n0, b00, b01);
-        if (a1) do_slow(j1, h1, n1, b10, b11);
+        } while (0);
+        if (a1) do { /* do_slow(j1, h1, n1, b10, b11) */ uint32_t jl = (j1); uint32_t hi = (h1); thread uint32_t &mn = (n1); thread uint64_t &lo = (b10); thread uint64_t &hi64 = (b11);
+            const uint32_t jg = SLABBED ? (jl + j_base) : jl;
+            for (uint32_t e = 0; e < nslow; e++) {
+                const tdsmall_t s = sm_slow[e];
+                uint32_t jp = jl;
+                if (s.g > 1u) { if (jg % s.g) continue; jp = jg / s.g; }
+                if (s.magic) {
+                    if (td_mod_magic(s.rt * jp + hi, s.m, s.magic, s.sh) != s.cst) continue;
+                }
+                const uint64_t v = (uint64_t)(nfast + e);
+                if (mn < 4u) lo |= v << (mn * 16u);
+                else if (mn < 8u) hi64 |= v << ((mn - 4u) * 16u);
+                mn++;
+            }
+        } while (0);
     }
 
-    auto flush = [&](uint32_t t, uint32_t mn, uint64_t lo, uint64_t hi64) {
+    /* flush: inlined at each call (portlib.inline_lambdas) */
+    do { /* flush(t0, n0, b00, b01) */ uint32_t t = (t0); uint32_t mn = (n0); uint64_t lo = (b00); uint64_t hi64 = (b01);
         uint32_t sc = mn;
         #pragma unroll
         for (int off = 1; off < G; off <<= 1) {
-            const uint32_t v = __shfl_up_sync(gmask, sc, off, G);
+            const uint32_t v = cu_shfl_up_w(sc, off, G, threadIdx.x & 31u);
             if (sub >= (uint32_t)off) sc += v;
         }
-        const uint32_t tot = __shfl_sync(gmask, sc, G - 1, G);
+        const uint32_t tot = cu_shfl_idx_w(sc, G - 1, G, threadIdx.x & 31u);
         const uint32_t ovf = __ballot_sync(gmask, mn > 8u);
         if (tot <= TD_SMHIT_K && ovf == 0u) {
             device uint16_t *out = hit_idx + (size_t)t * TD_SMHIT_K + (sc - mn);
@@ -2324,9 +2380,26 @@ static inline void k_td_scan_subwarp_2x_body(
         } else if (sub == 0u) {
             hit_cnt[t] = 255u;
         }
-    };
-    flush(t0, n0, b00, b01);
-    if (a1) flush(t1, n1, b10, b11);
+    } while (0);
+    if (a1) do { /* flush(t1, n1, b10, b11) */ uint32_t t = (t1); uint32_t mn = (n1); uint64_t lo = (b10); uint64_t hi64 = (b11);
+        uint32_t sc = mn;
+        #pragma unroll
+        for (int off = 1; off < G; off <<= 1) {
+            const uint32_t v = cu_shfl_up_w(sc, off, G, threadIdx.x & 31u);
+            if (sub >= (uint32_t)off) sc += v;
+        }
+        const uint32_t tot = cu_shfl_idx_w(sc, G - 1, G, threadIdx.x & 31u);
+        const uint32_t ovf = __ballot_sync(gmask, mn > 8u);
+        if (tot <= TD_SMHIT_K && ovf == 0u) {
+            device uint16_t *out = hit_idx + (size_t)t * TD_SMHIT_K + (sc - mn);
+            const uint32_t c0 = min(mn, 4u);
+            for (uint32_t k = 0; k < c0; k++) { out[k] = (uint16_t)lo; lo >>= 16; }
+            for (uint32_t k = 4u; k < mn; k++) { out[k] = (uint16_t)hi64; hi64 >>= 16; }
+            if (sub == 0u) hit_cnt[t] = (uint8_t)tot;
+        } else if (sub == 0u) {
+            hit_cnt[t] = 255u;
+        }
+    } while (0);
 }
 
 kernel void k_td_scan_subwarp_2x_8_0(
@@ -2606,7 +2679,7 @@ static inline void k_td_record_warp_body(
     device const int64_t * B,
     device const uint32_t * X,
     device const uint32_t * sel,
-    constant uint32_t &n,
+    uint32_t n,
     constant int &logI,
     device const tdpoly_t * P,
     constant uint32_t &sq,
@@ -2799,7 +2872,7 @@ kernel void k_td_record_warp_0(
     device uint32_t * faccnt [[buffer(19)]],
     constant uint32_t &fmax [[buffer(20)]],
     constant uint32_t &j_base [[buffer(21)]],
-    device const uint32_t * dn [[buffer(22)]],
+    device const uint32_t * dn [[buffer(22), function_constant(mtl_bound_22)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -2808,7 +2881,9 @@ kernel void k_td_record_warp_0(
     uint _gdim [[threadgroups_per_grid]])
 {
     threadgroup uint4 tile_f[TD_TILE];
-    k_td_record_warp_body<false>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_22) dn_opt = dn;
+    k_td_record_warp_body<false>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn_opt, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_record_warp_1(
@@ -2834,7 +2909,7 @@ kernel void k_td_record_warp_1(
     device uint32_t * faccnt [[buffer(19)]],
     constant uint32_t &fmax [[buffer(20)]],
     constant uint32_t &j_base [[buffer(21)]],
-    device const uint32_t * dn [[buffer(22)]],
+    device const uint32_t * dn [[buffer(22), function_constant(mtl_bound_22)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -2843,7 +2918,9 @@ kernel void k_td_record_warp_1(
     uint _gdim [[threadgroups_per_grid]])
 {
     threadgroup uint4 tile_f[TD_TILE];
-    k_td_record_warp_body<true>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * dn_opt = nullptr;
+    if (mtl_bound_22) dn_opt = dn;
+    k_td_record_warp_body<true>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn_opt, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -2935,8 +3012,8 @@ kernel void k_scatter_sel(
     device uint32_t * sel [[buffer(3)]],
     constant uint32_t &cap [[buffer(4)]],
     device uint32_t * nacc [[buffer(5)]],
-    device const uint32_t * tdflags [[buffer(6)]],
-    device uint32_t * spec [[buffer(7)]],
+    device const uint32_t * tdflags_arg [[buffer(6), function_constant(mtl_bound_6)]],
+    device uint32_t * spec_arg [[buffer(7), function_constant(mtl_bound_7)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -2945,6 +3022,10 @@ kernel void k_scatter_sel(
     uint _gdim [[threadgroups_per_grid]])
 {
     CUDA_KERNEL_IDS
+    device const uint32_t * tdflags = nullptr;
+    if (mtl_bound_6) tdflags = tdflags_arg;
+    device uint32_t * spec = nullptr;
+    if (mtl_bound_7) spec = spec_arg;
 
     const uint64_t stride = bench_grid_stride_x();
     for (uint64_t tt = bench_grid_thread_x(); tt < n; tt += stride) {
@@ -2967,10 +3048,10 @@ kernel void k_gather_ab(
     device const int64_t * A [[buffer(0)]],
     device const int64_t * B [[buffer(1)]],
     device const uint32_t * sel [[buffer(2)]],
-    constant uint32_t &n [[buffer(3)]],
+    constant uint32_t &n_arg [[buffer(3)]],
     device int64_t * oa [[buffer(4)]],
     device int64_t * ob [[buffer(5)]],
-    device const uint32_t * dn [[buffer(6)]],
+    device const uint32_t * dn_arg [[buffer(6), function_constant(mtl_bound_6)]],
     uint _tid [[thread_position_in_grid]],
     uint _ntid [[threads_per_grid]],
     uint _bid [[threadgroup_position_in_grid]],
@@ -2979,6 +3060,9 @@ kernel void k_gather_ab(
     uint _gdim [[threadgroups_per_grid]])
 {
     CUDA_KERNEL_IDS
+    uint32_t n = n_arg;
+    device const uint32_t * dn = nullptr;
+    if (mtl_bound_6) dn = dn_arg;
 
     const uint64_t stride = bench_grid_stride_x();
     if (dn) n = min(n, *dn);

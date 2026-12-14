@@ -88,14 +88,47 @@ body = body.replace('unsigned long long', 'ulong').replace('long long', 'long')
 body = body.replace('__umulhi(', 'mulhi(').replace('__umul64hi(', 'mulhi(')
 body = re.sub(r'__global__\s+__launch_bounds__\([^)]*\)\s*\n?', '__global__ ', body)
 
-# Parameters the host sometimes passes nullptr for, BY NAME (see
-# portlib.emit_kernels and CLAUDE.md's seventh review: k_resieve_rows' `ispow`
-# was missing from an index table and nothing ran the kernel to notice).
+# Parameters the host may pass nullptr for, BY NAME, checked BOTH ways against
+# the CUDA sources by portlib.derive_optional_buffers -- every one listed must
+# be either tested for null in the kernel body or possibly passed null by some
+# launch, and every such one must be listed.
+#
+# This table was hand-written until the fourth review (2026-12-13) and had gone
+# stale: unified main's verify q calls queue_record(nacc, NULL), which reaches
+# k_gather_ab, k_td_record_warp and k_cand_stats as a null `dn` through a lambda
+# and a function parameter, and k_scatter_sel's tdflags/spec are padded in as
+# nullptr defaults. None was listed, and metal_rt now REFUSES a null for an
+# argument the kernel reads, so q 1 of every band would have died. Some entries
+# are over-approximations the static scan cannot rule out (k_record_scan's
+# buffers are null only when rs_on is off, which also skips the launch); an
+# extra entry costs one function constant and no correctness.
 OPTIONAL_BUFFERS = {
-    'k_td':              ['sel', 'nhit', 'fac', 'faccnt'],
-    'k_resieve_scatter': ['ispow', 'walk_cur'],
-    'k_resieve_rows':    ['ispow'],
+    'k_cand_stats':             ['dn'],
+    'k_gather_ab':              ['dn'],
+    'k_resieve_rows':           ['ispow'],
+    'k_resieve_scatter':        ['ispow', 'walk_cur'],
+    'k_resieve_scatter_coarse': ['ispow'],
+    'k_scatter_sel':            ['spec', 'tdflags'],
+    'k_td':                     ['fac', 'faccnt', 'nhit', 'sel', 'sm'],
+    'k_td_record_warp':         ['dn'],
+    'k_tdsmall_advance':        ['sm_fast'],
 }
+# Derived-nullable but NOT optional: see portlib.check_optional_buffers. Each
+# reason was classified by reading the kernel and every launch, then
+# adversarially re-verified (2026-12-13). Making any of these optional was
+# measured to crash Apple's compiler service for the record scans.
+_RS = ('GUARDED: launched only under `if (rs_on)` (pipeline.cuh, the scan'
+       ' launch), and rs_on is set only after d_ridx/d_rsc/rp_x/rp_p all'
+       ' allocate and is cleared where they are freed')
+NOT_OPTIONAL = {
+    'k_record_scan':    {'index': _RS, 'npair': _RS, 'pp': _RS, 'px': _RS},
+    'k_record_scan_u2': {'npair': _RS, 'pp': _RS, 'px': _RS},
+    'k_resieve_scatter_coarse': {
+        'walk_cur': 'UNREAD: read only under `if constexpr (SLABBED)` in'
+                    ' rs_walk_one; the host passes null only to SLABBED=false'},
+}
+print('  ' + portlib.derive_optional_buffers(OPTIONAL_BUFFERS, _declared,
+                                             not_optional=NOT_OPTIONAL))
 body, OPT_INDICES, _ = portlib.emit_kernels(body, K, TPARAMS, OPTIONAL_BUFFERS)
 
 # Address spaces inferred from call sites; these hand entries are CROSS-CHECKS.
@@ -154,6 +187,18 @@ while True:
 assert _nte >= 1, 'k_td congruence-test tile read shape changed'
 print('  tile[e] loaded once per prime, not field by field (%d site(s))' % _nte)
 
+# MSL has no lambdas: k_td_scan_subwarp*'s void [&] helpers (two `do_slow`s
+# and `flush`) are inlined at each call -- BEFORE qualify_locals, so the local
+# pointers inside the copies are qualified in their new home. Pinned, so a new
+# lambda upstream is reported here rather than as an MSL syntax error.
+body, _lam = portlib.inline_lambdas(body)
+assert _lam == {'do_slow': 4, 'flush': 2}, _lam
+print('  inlined void lambdas at their calls: %s' % _lam)
+# width-limited shuffles -> compat helpers taking the lane; BEFORE
+# thread_ids_to_helpers, which then carries threadIdx wherever they landed
+body, _ws = portlib.width_shuffles(body)
+assert _ws == {'__shfl_up_sync': 2, '__shfl_sync': 2}, _ws   # one each, in flush, inlined twice
+print('  width-limited shuffles rewritten: %s' % _ws)
 body = portlib.qualify_locals(body)
 body, _rr = portlib.rename_msl_reserved(body)
 if _rr: print('  renamed MSL-reserved identifiers: %s' % _rr)

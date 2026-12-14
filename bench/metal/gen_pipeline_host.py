@@ -20,6 +20,26 @@ SRC = 'bench/pipeline.cuh'
 OUT = 'bench/metal/pipeline_host.inc'
 src = open(SRC).read()
 
+# ---- upstream's slab calibration (main 101cbfc) ---------------------------
+# pipeline.cuh #includes slabcal.cuh between pipe_impl_any and run_pipeline.
+# It is host code, but it names cudaPeekAtLastError/cudaGetErrorString, so it
+# must pass through the same rename table as the rest of this file rather than
+# be #included as CUDA source. Inlined here, BEFORE rewrite_launches and
+# apply_renames, so it is transformed exactly as the code around it is.
+#
+# This REPLACES the Metal port's own calibrator (plan 8g, metal/slab_calib.inc,
+# deleted). Upstream's is the same idea measured better: a directional walk
+# down the whole slab ladder, best of two per rung, ranked on wall with the
+# cofactoriser off, where 8g timed three fixed sizes once each and was gated
+# off below the performance trigger. Its probes are silenced with upstream's
+# own runlog_quiet / bench_stdout_mute / bench_boinc_progress_suspend, which
+# retires the g_runlog_quiet drift-ledger row.
+_SLABCAL_INC = '#include "slabcal.cuh"'
+assert src.count(_SLABCAL_INC) == 1, 'pipeline.cuh: slabcal.cuh include not unique'
+src = src.replace(_SLABCAL_INC,
+                  '/* ---- inlined from bench/slabcal.cuh by gen_pipeline_host.py ---- */\n'
+                  + open('bench/slabcal.cuh').read(), 1)
+
 src, nl = rewrite_launches(src)
 
 # The apply threadgroup width.
@@ -131,58 +151,6 @@ assert _smem_old in src, 'pipeline apply smem shape changed'
 src = src.replace(_smem_old, _smem_new, 1)
 print('  apply threadgroup length via mtl_apply_smem')
 
-# Slab auto-calibration, ported from the HIP port. The FUNCTION is hand-written
-# in metal/slab_calib.inc -- splicing a hundred lines of new logic in by regex
-# is how this port broke a header once already -- so the generator only has to
-# include it and rewrite the one call site.
-_inc_anchor = 'extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,'
-assert _inc_anchor in src, 'run_pipeline signature changed'
-src = src.replace(_inc_anchor,
-                  '#include "slab_calib.inc"\n\n' + _inc_anchor, 1)
-
-_call_old = """    if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
-                       cfg->slab_j, &plan)) {"""
-_call_new = """    /* Auto-calibration returns 0 when it did not run or was inconclusive, in
-     * which case the caller's own --slab-j (itself usually 0, meaning the
-     * static default) is what the planner sees -- exactly as before. */
-    const uint32_t calibrated_j = calibrate_slab_rows(fb1, fbs1, fb0, fbs0,
-                                                      qlist, nq, POLY, cfg,
-                                                      pmax);
-    const uint32_t forced_j = calibrated_j ? calibrated_j : cfg->slab_j;
-
-    if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
-                       forced_j, &plan)) {"""
-assert _call_old in src, 'run_pipeline slab_make_plan call shape changed'
-src = src.replace(_call_old, _call_new, 1)
-print('  slab auto-calibration spliced in')
-
-# The error message below it still names --slab-j; say which number the
-# planner was actually given, or a calibrated run reports a request the
-# caller never made.
-_err_old = """                cfg->logI, cfg->J, pmax, cfg->slab_j);"""
-assert src.count(_err_old) == 1, 'slab plan failure message shape changed'
-src = src.replace(_err_old, """                cfg->logI, cfg->J, pmax, forced_j);""", 1)
-
-# ---- upstream's VRAM-modelled slab target --------------------------------
-# main 74fcba0 picks the largest of 4x / 2x / the default SLAB_PERF_REGIONS
-# whose MODELLED footprint fits free VRAM. This port decides the same question
-# by MEASUREMENT -- calibrate_slab_rows times the run's own first special-q
-# against three slab sizes and keeps the fastest (plan 8g) -- so when the
-# calibration fires it owns the decision and the model must not overwrite the
-# plan underneath it. The model still runs when calibration did not (below the
-# trigger geometry, or --slab-j), which is where it is the only evidence there
-# is.
-#
-# Not a judgement that the model is wrong: on UMA `free VRAM` is free system
-# memory and mtlMemGetInfo reports recommendedMaxWorkingSetSize, so the model
-# would happily up-size here. Whether that beats the measured 2^26 is a tuning
-# question with a measurement attached to it, not something to adopt silently.
-_vram_old = "    if (!cfg->slab_j && !cfg->slab_fixed) {"
-assert src.count(_vram_old) == 1, 'VRAM slab chooser guard shape changed'
-src = src.replace(_vram_old,
-                  "    if (!calibrated_j && !cfg->slab_j && !cfg->slab_fixed) {", 1)
-print('  VRAM slab model yields to the measured calibration')
-
 # ---- --instances auto never picks 2 on Metal -----------------------------
 # upstream 00e2c8a makes `auto` the default, and auto can choose two whole
 # pipelines on two host threads. NOTHING in this port has ever run that: the
@@ -219,34 +187,19 @@ assert src.count(_warn_old) == 1, 'instances dispatch shape changed'
 src = src.replace(_warn_old, _warn_new, 1)
 print('  --instances auto resolves to 1; an explicit N warns')
 
-# The j-slabbing status line reports the STATIC target, which becomes a lie the
-# moment calibration overrides it -- the plan printed would not be the one the
-# named target implies. Say which decided.
-_msg_old = """        if (!cfg->slab_j && perf_jmax != 0xffffffffu)"""
-_msg_new = """        if (calibrated_j) {
-            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
-                   " (auto-calibrated against this run's first special-q,"
-                   " not the static target)\\n",
-                   P.nslab, P.nslab == 1 ? "" : "s", P.jmax);
-        } else if (!cfg->slab_j && perf_jmax != 0xffffffffu)"""
-assert src.count(_msg_old) == 1, 'j-slabbing status message shape changed'
-src = src.replace(_msg_old, _msg_new, 1)
-
 # HIP's fleet-aggregation line, ported. stderr, because stderr.txt is the only
-# per-task output a real BOINC client keeps -- the point is to learn, across
-# many volunteers' actual Apple GPUs, whether this 10-core M3's 2^26 optimum
-# generalises or whether an M3 Max picks something else, without having to
-# reproduce every machine by hand. Gated on there having BEEN a slab decision
-# worth reporting, so the below-trigger majority does not dilute the aggregate.
+# per-task output a real BOINC client keeps (upstream's "slab-calib:" line is
+# stdout and its runlog note needs --log) -- the point is to learn, across many
+# volunteers' actual Apple GPUs, which plan each one's calibration picks,
+# without having to reproduce every machine by hand. Unconditional now:
+# upstream's calibrator runs at every geometry, so every task has a decision.
 _boinc_marker = "    /* The A/B record path leaves no other trace"
-assert _boinc_marker in src, 'run_pipeline body shape changed'
+assert src.count(_boinc_marker) == 1, 'run_pipeline body shape changed'
 src = src.replace(_boinc_marker, """#ifdef HAVE_BOINC
-    if (cfg->slab_j ||
-        slab_perf_jmax(cfg->logI, cfg->log_region, cfg->J) != 0xffffffffu)
-        fprintf(stderr, "BOINC: slab plan: %u rows/slab, %u slab%s%s\\n",
-                plan.jmax, plan.nslab, plan.nslab == 1 ? "" : "s",
-                calibrated_j ? " (auto-calibrated)"
-                : cfg->slab_j ? " (--slab-j forced)" : " (static default)");
+    fprintf(stderr, "BOINC: slab plan: %u rows/slab, %u slab%s%s\\n",
+            plan.jmax, plan.nslab, plan.nslab == 1 ? "" : "s",
+            calib_rows ? " (calibrated on this GPU)"
+            : cfg->slab_j ? " (--slab-j forced)" : " (built-in default)");
 #endif
 """ + _boinc_marker, 1)
 print('  status line reports who decided; BOINC slab-plan line added')
