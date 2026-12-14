@@ -255,10 +255,12 @@ print('  --fill-rows logI 16 message says GPU cores, and that the threshold is N
 # 48-SM RTX 5070, positive on a 128-SM 4090, and ten Apple cores is far below
 # the smaller card.
 #
-# THAT MEASUREMENT PREDATES THE UNIFIED TREE, where the row tier also drives
-# --resieve-rows and --fill-merge (fill_rows_dependents). Plan 6.5 re-measures
-# it; until then the decision stands. Output-identical either way, so this is
-# policy about speed, not about relations.
+# RE-MEASURED ON THE UNIFIED TREE (plan 6.5, 2026-12-14), where the row tier
+# also drives --resieve-rows and --fill-merge (fill_rows_dependents): on
+# upstream's A1 band (input.job, 288 q, --slab-j 2048) --fill-rows 4 cost
+# 19.7 ms/q, 5.4% of wall, fill +20 ms/q, relations identical. The decision
+# stands. Output-identical either way, so this is policy about speed, not
+# about relations.
 #
 # Consequences, all deliberate: resieve_rows resolves to 0 (it requires
 # fill_rows > 0), and --resieve-rows, --fill-merge or --fill-row-bands given
@@ -275,8 +277,8 @@ _fr_old = chr(10).join([
     "                      : cfg.logI == 16 ? FILL_ROWS_CARD : 0;"])
 _fr_new = chr(10).join([
     "        /* 0 at every geometry, not upstream's 4 below logI 16: the row",
-    "         * tier cost 3.7% of wall on a 10-core M3 (pre-unification,",
-    "         * being re-measured). `--fill-rows N` turns it back on. See",
+    "         * tier cost 5.4% of wall on a 10-core M3 (re-measured on the",
+    "         * unified tree). `--fill-rows N` turns it back on. See",
     "         * metal/gen_bench_main.py. */",
     "        cfg.fill_rows = 0;"])
 assert src.count(_fr_old) == 1, 'fill_rows default resolution shape changed'
@@ -289,7 +291,7 @@ _h2_old = chr(10).join([
     '"                   0 above logI 16]\\n"'])
 _h2_new = chr(10).join([
     '"                   [0 in this build at EVERY geometry: the tier cost\\n"',
-    '"                   3.7%% of wall on a 10-core M3. Upstream: 4 at logI <= 15,\\n"',
+    '"                   5.4%% of wall on a 10-core M3. Upstream: 4 at logI <= 15,\\n"',
     '"                   the card decides at 16, 0 above]\\n"'])
 assert src.count(_h2_old) == 1, 'fill-rows help shape changed'
 src = src.replace(_h2_old, _h2_new, 1)
@@ -311,6 +313,68 @@ _frd_new = ('" (--fill-rows is 0, which is this build\'s default at every"\n'
 assert src.count(_frd_old) == 2, 'fill_rows_dependents refusal shape changed (want 2)'
 src = src.replace(_frd_old, _frd_new)
 print('  --fill-merge / --fill-row-bands refusals name this build\'s default')
+
+# ---- --fill-s0-dyn defaults OFF on Metal -----------------------------------
+# A user decision on record (2026-12-14, plan 6.5 of the unification port),
+# from a measurement on this 10-core M3, upstream's A1 band (input.job, 288 q,
+# --slab-j 2048): with side 0's gated fill on k_fill_atomic instead of
+# k_fill_s0_dyn, fill is 12 ms/q (11%) faster in all four runs and the band
+# 11.4 ms/q (3.1%) faster in the clean ones, every run emitting the identical
+# relation file. Output-identical either way, so this is policy about speed.
+#
+# Why it loses here (read from the code, not instrumented): upstream sizes
+# k_fill_s0_dyn's "confined 1-wave" grid as nsm * (maxthr >= 1536 ? 8 : 4)
+# blocks of FILL_S0_THREADS. metal_rt answers MaxThreadsPerMultiProcessor
+# with maxThreadsPerThreadgroup (1024) -- a per-threadgroup limit, not a
+# residency figure -- so it takes the 4-block branch: 40 x 128 = 5,120
+# threads, against k_fill_atomic's 4608 x 32 = 147,456. A latency-bound fill
+# with ~29x fewer chains in flight starves, and the stream-0 TD co-residence
+# the confinement exists to buy is not established on Metal. Upstream's own
+# sm_86/logI-16 exception (an RTX 3060, finding 179/186) is the same trade.
+#
+# Upstream's s0_grid_timed guard keeps side 0 off an UNTIMED fill grid when a
+# tuned entry or a flag moves --fill-blocks/--fill-threads. Dropped here: this
+# build's default IS k_fill_atomic, so those flags now move side 0 as well as
+# side 1 (speed only). `--fill-s0-dyn` still sets 1 at parse time, skips this
+# block, and turns the kernel back on; validationcheck runs that arm, since no
+# default path reaches k_fill_s0_dyn any more. fill_s0_dyn_default stays 1 so
+# the banner can say the choice was a default, not a flag.
+_s0_old = chr(10).join([
+    "        if (cfg.fill_s0_dyn < 0) {",
+    "            const int s0_grid_timed =",
+    "                fill_blocks_auto(&cfg) == TUNED_CARD_FILL_BLOCKS &&",
+    "                (cfg.fill_threads ? cfg.fill_threads : FILL_THREADS_DEFAULT) ==",
+    "                    FILL_THREADS_DEFAULT;",
+    "            cfg.fill_s0_dyn_default = 1;",
+    "            cfg.fill_s0_dyn = (cfg.pipeline && card_def.fill_s0_atomic &&",
+    "                               s0_grid_timed) ? 0 : 1;",
+    "        }"])
+_s0_new = chr(10).join([
+    "        if (cfg.fill_s0_dyn < 0) {",
+    "            /* Metal: side 0's gated fill runs k_fill_atomic at every",
+    "             * geometry, not upstream's per-card k_fill_s0_dyn: its 40 x 128",
+    "             * grid lost 3.1% of wall on a 10-core M3. `--fill-s0-dyn` turns",
+    "             * it back on. See metal/gen_bench_main.py. */",
+    "            cfg.fill_s0_dyn_default = 1;",
+    "            cfg.fill_s0_dyn = 0;",
+    "        }"])
+assert src.count(_s0_old) == 1, 'fill_s0_dyn default resolution shape changed'
+src = src.replace(_s0_old, _s0_new, 1)
+
+# ...and the help states what this build does. Printf text, so %% doubled;
+# msgcheck forbids naming the other vendor here, so sm_86 stays a bare arch.
+_hs0_old = chr(10).join([
+    '"                   stream-0 TD co-resides inside it [on, but off on sm_86\\n"',
+    '"                   at logI 16 when k_fill_atomic runs the card\'s 589824 x 32\\n"',
+    '"                   grid, which wins there; --no-fill-s0-dyn restores\\n"',
+    '"                   k_fill_atomic]\\n"'])
+_hs0_new = chr(10).join([
+    '"                   stream-0 TD co-resides inside it [off in this build:\\n"',
+    '"                   k_fill_atomic\'s wider grid was 3.1%% faster on a 10-core\\n"',
+    '"                   M3. Upstream: on, but off on sm_86 at logI 16]\\n"'])
+assert src.count(_hs0_old) == 1, 'fill-s0-dyn help shape changed'
+src = src.replace(_hs0_old, _hs0_new, 1)
+print('  --fill-s0-dyn defaults OFF, and the help says so')
 
 _ab_old = "            const uint64_t ab = (uint64_t)prop.multiProcessorCount * 6u;"
 _ab_new = (

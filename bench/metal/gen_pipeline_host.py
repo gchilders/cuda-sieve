@@ -287,6 +287,16 @@ assert _md_old in src, 'memory-diagnostic warning shape changed'
 src = src.replace(_md_old, _md_new, 1)
 print('  memory-diagnostic warning names Metal')
 
+# --fill-s0-dyn is off by THIS BUILD's policy (gen_bench_main.py), not by
+# upstream's per-card choice, so the banner's reason says so. Only the
+# fill_s0_dyn branch: the other "this card's default" reasons are still
+# upstream's per-card decisions and stay as they are.
+_s0b_old = '(cfg->fill_s0_dyn_default ? "this card\'s default"'
+_s0b_new = '(cfg->fill_s0_dyn_default ? "this build\'s default"'
+assert src.count(_s0b_old) == 1, 'fill-s0-dyn banner reason shape changed'
+src = src.replace(_s0b_old, _s0b_new, 1)
+print('  --fill-s0-dyn banner names this build\'s default')
+
 # The resume fix for pipe_progress_fraction used to live here, as a Metal-only
 # rewrite. It is now in pipeline.cuh itself (plan 9z-n) because the bug was
 # reported against the CUDA build and belongs to every port, so there is

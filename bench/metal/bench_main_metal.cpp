@@ -340,7 +340,7 @@ static void usage(void)
 "  --fill-rows N    --pipeline only; fill bucketed q < N*I row by row in\n"
 "                   bands rather than one thread per q. 0 = off\n"
 "                   [0 in this build at EVERY geometry: the tier cost\n"
-"                   3.7%% of wall on a 10-core M3. Upstream: 4 at logI <= 15,\n"
+"                   5.4%% of wall on a 10-core M3. Upstream: 4 at logI <= 15,\n"
 "                   the card decides at 16, 0 above]\n"
 "  --fill-row-bands N  row bands per slab for --fill-rows; 0 = auto  [0]\n"
 "  --fill-merge / --no-fill-merge  one slab per q: the row tier and the walk\n"
@@ -385,10 +385,9 @@ static void usage(void)
 "  --fill-s0-dyn / --no-fill-s0-dyn  --pipeline only; on slabbed gated runs,\n"
 "                   run side 0's fill in k_fill_s0_dyn on its own confined\n"
 "                   1-wave grid (ignoring --fill-blocks/--fill-threads) so\n"
-"                   stream-0 TD co-resides inside it [on, but off on sm_86\n"
-"                   at logI 16 when k_fill_atomic runs the card's 589824 x 32\n"
-"                   grid, which wins there; --no-fill-s0-dyn restores\n"
-"                   k_fill_atomic]\n"
+"                   stream-0 TD co-resides inside it [off in this build:\n"
+"                   k_fill_atomic's wider grid was 3.1%% faster on a 10-core\n"
+"                   M3. Upstream: on, but off on sm_86 at logI 16]\n"
 "  --fill-u2 / --no-fill-u2  --pipeline only; on slabbed runs, store side 0's\n"
 "                   records and resieve index interleaved (uint2, 2x the index\n"
 "                   VRAM) when free VRAM allows, under k_fill_s0_dyn or k_fill_atomic\n"
@@ -2734,8 +2733,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
     if (!cfg.pipeline) cfg.instances = 1;
     if (cfg.fill_rows < 0)
         /* 0 at every geometry, not upstream's 4 below logI 16: the row
-         * tier cost 3.7% of wall on a 10-core M3 (pre-unification,
-         * being re-measured). `--fill-rows N` turns it back on. See
+         * tier cost 5.4% of wall on a 10-core M3 (re-measured on the
+         * unified tree). `--fill-rows N` turns it back on. See
          * metal/gen_bench_main.py. */
         cfg.fill_rows = 0;
     if (cfg.resieve_rows < 0)
@@ -3465,13 +3464,12 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * onto an untimed grid. A --fill-s0-dyn flag still wins. tune.sh
          * cannot time this choice (--fill-s0-dyn is not a tuned family). */
         if (cfg.fill_s0_dyn < 0) {
-            const int s0_grid_timed =
-                fill_blocks_auto(&cfg) == TUNED_CARD_FILL_BLOCKS &&
-                (cfg.fill_threads ? cfg.fill_threads : FILL_THREADS_DEFAULT) ==
-                    FILL_THREADS_DEFAULT;
+            /* Metal: side 0's gated fill runs k_fill_atomic at every
+             * geometry, not upstream's per-card k_fill_s0_dyn: its 40 x 128
+             * grid lost 3.1% of wall on a 10-core M3. `--fill-s0-dyn` turns
+             * it back on. See metal/gen_bench_main.py. */
             cfg.fill_s0_dyn_default = 1;
-            cfg.fill_s0_dyn = (cfg.pipeline && card_def.fill_s0_atomic &&
-                               s0_grid_timed) ? 0 : 1;
+            cfg.fill_s0_dyn = 0;
         }
 
         /* --slab-fill-ahead's default, which needs the card: on only on the

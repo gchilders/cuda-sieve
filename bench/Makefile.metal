@@ -604,15 +604,27 @@ cbtimecheck:
 # so `exit 0 with the expected relation count` is the whole check.
 .PHONY: validationcheck
 validationcheck: $(BUILD)/bench ../oracle/c183.fb1
+	@rm -f $(BUILD)/validation*.rel $(BUILD)/validation*.rel.*
 	@echo "== the pipeline under MTL_DEBUG_LAYER=1 =="
 	@MTL_DEBUG_LAYER=1 CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib \
 	    $(BUILD)/bench --pipeline --cadofb ../oracle/c183.fb1 \
 	    --poly ../oracle/c183.poly --qrange 120000053:120000053 \
-	    --allowance 101.6 --allowance0 68.1 --cofactor 2>&1 \
+	    --allowance 101.6 --allowance0 68.1 --cofactor \
+	    --relations $(BUILD)/validation.rel 2>&1 \
 	  | tee $(BUILD)/validation.log | grep -E "total relations" | tail -1
 	@grep "total relations" $(BUILD)/validation.log | tail -1 | grep -q "total relations *37$$" \
 	  || { echo "METAL VALIDATION GATE: FAIL (default arm)"; \
 	       grep -iE "assertion|missing Buffer" $(BUILD)/validation.log | head -3; exit 1; }
+# The default arm must be on k_fill_atomic BY THIS BUILD'S DEFAULT (plan 6.5
+# turned --fill-s0-dyn off) and on its uint2 form, k_fill_atomic_4_1_1_1 --
+# the production side-0 kernel. uint2 is granted only when free memory allows
+# (pipeline_host.inc, can_s0_u2), so under memory pressure this arm would
+# quietly run 4_1_1_0 instead, which the row arm already covers; this assertion
+# turns that into a visible failure rather than a gate that stopped covering
+# the kernel production runs.
+	@grep -q "fill-s0-dyn: off (this build's default); side-0 fill runs k_fill_atomic (.*interleaved uint2 records" $(BUILD)/validation.log \
+	  || { echo "METAL VALIDATION GATE: FAIL (default arm did not run uint2 k_fill_atomic by this build's default)"; \
+	       grep "fill-s0-dyn:" $(BUILD)/validation.log | head -2; exit 1; }
 # The default arm does not launch every kernel. --resieve-rows derives from
 # --fill-rows, which this build defaults to 0, so k_fill_rows and
 # k_resieve_rows never ran here -- and k_resieve_rows was launched with a null
@@ -629,10 +641,49 @@ validationcheck: $(BUILD)/bench ../oracle/c183.fb1
 	    $(BUILD)/bench --pipeline --cadofb ../oracle/c183.fb1 \
 	    --poly ../oracle/c183.poly --qrange 120000053:120000500 --nq 2 \
 	    --allowance 101.6 --allowance0 68.1 --cofactor \
-	    --fill-rows 4 --resieve-rows 2>&1 \
+	    --fill-rows 4 --resieve-rows --relations $(BUILD)/validation_rows.rel 2>&1 \
 	  | tee $(BUILD)/validation_rows.log | grep -E "total relations" | tail -1
 	@grep "total relations" $(BUILD)/validation_rows.log | tail -1 | grep -q "total relations *83$$" \
 	  || { echo "METAL VALIDATION GATE: FAIL (row arm relations)"; exit 1; }
+# k_fill_s0_dyn is OFF by default in this build (gen_bench_main.py, plan 6.5:
+# k_fill_atomic's wider grid was 3.1% faster on a 10-core M3), so neither arm
+# above reaches it -- and before the flip the default paths of fillcheck,
+# cofcheck.sh and this gate were where all of its coverage came from. These
+# two arms keep the opt-in kernel honest, Metal-side, in both forms the
+# pipeline launches:
+#   k_fill_s0_dyn_1_1  (uint2 records)       -- same job and q as the default arm
+#   k_fill_s0_dyn_1_0  (separate index, with the row tier's plat+nrow offset;
+#                       a non-zero nrow refuses uint2) -- same as the row arm
+# Each is asserted to have RUN that kernel (its banner), passed the debug
+# layer (the assertion loop below), and produced a relation file BYTE-
+# IDENTICAL to its k_fill_atomic twin above -- the identity fillcheck used to
+# certify for this kernel on every gated arm.
+	@echo "== --fill-s0-dyn under MTL_DEBUG_LAYER=1 =="
+	@MTL_DEBUG_LAYER=1 CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib \
+	    $(BUILD)/bench --pipeline --cadofb ../oracle/c183.fb1 \
+	    --poly ../oracle/c183.poly --qrange 120000053:120000053 \
+	    --allowance 101.6 --allowance0 68.1 --cofactor --fill-s0-dyn \
+	    --relations $(BUILD)/validation_s0dyn.rel 2>&1 \
+	  | tee $(BUILD)/validation_s0dyn.log | grep -E "total relations" | tail -1
+	@grep -q "fill-s0-dyn: slabbed gated side-0 fill runs k_fill_s0_dyn (.*interleaved uint2 records" $(BUILD)/validation_s0dyn.log \
+	  || { echo "METAL VALIDATION GATE: FAIL (--fill-s0-dyn arm never ran k_fill_s0_dyn_1_1)"; \
+	       grep "fill-s0-dyn:" $(BUILD)/validation_s0dyn.log | head -2; exit 1; }
+	@cmp -s $(BUILD)/validation.rel $(BUILD)/validation_s0dyn.rel \
+	  || { echo "METAL VALIDATION GATE: FAIL (k_fill_s0_dyn_1_1 relations differ from k_fill_atomic's)"; exit 1; }
+	@echo "== --fill-s0-dyn with the row tier under MTL_DEBUG_LAYER=1 =="
+	@MTL_DEBUG_LAYER=1 CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib \
+	    $(BUILD)/bench --pipeline --cadofb ../oracle/c183.fb1 \
+	    --poly ../oracle/c183.poly --qrange 120000053:120000500 --nq 2 \
+	    --allowance 101.6 --allowance0 68.1 --cofactor \
+	    --fill-rows 4 --resieve-rows --fill-s0-dyn \
+	    --relations $(BUILD)/validation_rows_s0dyn.rel 2>&1 \
+	  | tee $(BUILD)/validation_rows_s0dyn.log | grep -E "total relations" | tail -1
+	@grep "fill-s0-dyn: slabbed gated side-0 fill runs k_fill_s0_dyn" $(BUILD)/validation_rows_s0dyn.log \
+	  | grep -qv "interleaved uint2 records" \
+	  || { echo "METAL VALIDATION GATE: FAIL (row --fill-s0-dyn arm never ran k_fill_s0_dyn_1_0)"; \
+	       grep "fill-s0-dyn:" $(BUILD)/validation_rows_s0dyn.log | head -2; exit 1; }
+	@cmp -s $(BUILD)/validation_rows.rel $(BUILD)/validation_rows_s0dyn.rel \
+	  || { echo "METAL VALIDATION GATE: FAIL (k_fill_s0_dyn_1_0 relations differ from k_fill_atomic's)"; exit 1; }
 # --no-smallsieve leaves the five small-sieve tables NULL in both the pipeline
 # and the harness (members of memset-0 structs, allocated only with the small
 # sieve), and the optional-buffer derivation cannot see a null that travels
@@ -661,12 +712,13 @@ validationcheck: $(BUILD)/bench ../oracle/c183.fb1
 # with an unset pointer behaved like the nullptr the host meant -- so a gate
 # that only counts relations passes the very bug it is named for.
 	@for f in $(BUILD)/validation.log $(BUILD)/validation_rows.log \
+	          $(BUILD)/validation_s0dyn.log $(BUILD)/validation_rows_s0dyn.log \
 	          $(BUILD)/validation_nss.log $(BUILD)/validation_nssh.log; do \
 	    if grep -qiE "failed assertion|missing Buffer" $$f; then \
 	        echo "METAL VALIDATION GATE: FAIL -- validation complained in $$f"; \
 	        grep -iE "failed assertion|missing Buffer" $$f | head -3; exit 1; \
 	    fi; done
-	@echo "METAL VALIDATION GATE: PASS (default + row tier + --no-smallsieve, no assertions)"
+	@echo "METAL VALIDATION GATE: PASS (default + row tier + both --fill-s0-dyn forms, byte-identical, + --no-smallsieve, no assertions)"
 
 # ---- Phase 5 gate: the sieve against the tree's own CPU ground truth -----
 
