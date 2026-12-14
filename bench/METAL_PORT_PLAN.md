@@ -8,7 +8,7 @@ Branched from `main` at `3e15fec`. Note that `hip-port` is 23 commits behind
 `main`, so it is a **reference for method, not a base to build on**.
 
 **Since 2026-12-13/14 the port is rebased onto upstream's unified `main`
-(branch `metal-unify`). Read §11 (near the end, before §9) before trusting
+(built as `metal-unify`, which became `metal-port` on 2026-12-14). Read §11 (near the end, before §9) before trusting
 band hashes (now `51d61b75` for A1, `72c34e5f` for the historical band, in
 place of `8e79762c`), 8g, 8n, the handover-barrier fix, or any stage time or
 CUDA ratio below.**
@@ -4456,10 +4456,12 @@ cost now gets steered down instead of parking at 400-600 ms per submission.
 
 ## 11. The unified-`main` port (2026-12-13/14)
 
-`metal-unify` is the 101 Metal-port commits rebased onto upstream's unified
+`metal-port` (built as the local branch `metal-unify`, force-pushed over
+`origin/metal-port` on 2026-12-14) is the 101 Metal-port commits rebased onto upstream's unified
 `main` (`42d7a52`, then `101cbfc`). The write-up -- what failed loudly and
 silently, the new generator mechanisms, the gates, the benchmark against
-`metal-port` (`e44b2cc`) -- is CLAUDE.md's "Rebase onto the unified `main`,
+the pre-unification port (`e44b2cc`, now local branch
+`metal-port-pre-20261210`) -- is CLAUDE.md's "Rebase onto the unified `main`,
 2026-12-13/14". The numbers a reader of this plan needs:
 
 - **Reference band A1** (`--pipeline --cofactor --poly ../oracle/input.job
@@ -4467,7 +4469,7 @@ silently, the new generator mechanisms, the gates, the benchmark against
   `51d61b757026636766e789985c042f177b7c3ae522ad14d3051e214881f8bcf4`**, equal
   to upstream's Tesla T4 result. The historical band (c183.poly, allowances
   101.6/68.1) is **13,473 / `72c34e5f…`**, Metal-only, no CUDA counterpart.
-- **Versus `metal-port`, A1, `--slab-j 2048` pinned, alternated 3+3 on a
+- **Versus the pre-unification port (`e44b2cc`), A1, `--slab-j 2048` pinned, alternated 3+3 on a
   10-core M3:** wall/q **512.1 -> 365.4 ms (-28.6%)**, relations/s **+40%**.
   About 30% of that gain is upstream's cheaper cofactor science (device time
   76.8 -> 32.2 ms/q), which also drops 12 relations; the unified set is a

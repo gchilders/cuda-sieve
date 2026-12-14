@@ -4,10 +4,13 @@ Porting the CUDA NFS lattice sieve in `bench/` to Metal Shading Language for
 Apple Silicon. The plan of record is **`bench/METAL_PORT_PLAN.md`** — read it
 first; it also carries the drift ledger. This file carries the rules.
 
-**The unified-`main` port lives on `metal-unify`, rebased onto `main` at
-`101cbfc` on 2026-12-13** (the 101 Metal-port commits replayed onto
-`42d7a52`, then onto `101cbfc`). `metal-port` (`e44b2cc`) is the
-pre-unification port, untouched, and was the benchmark baseline. Read
+**`metal-port` IS the unified-`main` port, rebased onto `main` at `101cbfc`
+on 2026-12-13** (the 101 Metal-port commits replayed onto `42d7a52`, then
+onto `101cbfc`). It was built on a local branch `metal-unify`, which on
+2026-12-14 was force-pushed over `origin/metal-port` (`a061bb1` ->
+`a48700a`) and then deleted; new work goes on `metal-port`. The
+pre-unification port (`e44b2cc`, the benchmark baseline) survives only in
+the LOCAL branch `metal-port-pre-20261210`, not on origin. Read
 "Rebase onto the unified `main`, 2026-12-13/14" below before trusting
 anything older in this file about cofactor defaults, band hashes or the
 handover barrier: unification changed all three.
@@ -3278,8 +3281,10 @@ one commit that landed meanwhile). About 12,000 inserted lines across every
 generator input: records carry `offset | logp << 16` (so `k_apply` has no
 LUT), row-class bucket addressing (`bklay_t`), per-side ECM configuration, a
 new `cofac_arith.cuh` with CUDA-only PTX specialisations, `tuned.c`,
-`vram_model.h`, `sym.c`, and 63 kernels, 25 of them templated. Branch
-`metal-unify`; `metal-port` was left untouched as the baseline.
+`vram_model.h`, `sym.c`, and 63 kernels, 25 of them templated. Built on a
+local branch `metal-unify` with the old `metal-port` untouched as the
+baseline; `metal-unify` has since become `metal-port` (see "Branches and
+refs").
 
 ### What failed loudly
 
@@ -3472,11 +3477,11 @@ Both: zero command buffers over 400 ms.
 `validationcheck` regenerated `oracle/c183.fb1` through its make rule along
 the way; it hashed `b4534cb6…`, the manifest hash.
 
-### Benchmark against `metal-port` (10-core M3, fanless, Xcode 27.2)
+### Benchmark against the pre-unification port, `e44b2cc` (10-core M3, fanless, Xcode 27.2)
 
 A1, `--slab-j 2048` pinned on both, alternated B U B U B U:
 
-| ms/q | `metal-port` e44b2cc | unified |
+| ms/q | pre-unification e44b2cc | unified |
 |---|---|---|
 | wall/q | 512.09 [510.7-513.8] | **365.40** [363.5-367.3], **-28.6%** |
 | fill | 95.0 | 112.0 (+18%) |
@@ -3621,10 +3626,16 @@ per-card rule; the inserted comment corrects it.
   an ancestor of `origin/main`, and the replay was `git rebase --onto
   origin/main dae6cca`. `693f3eb` (degenerate-q pass-over) was skipped as
   already on `main` (`b122f15`).
-- `metal-port` (`e44b2cc`) is 2 commits ahead of `origin/metal-port`
-  (`a061bb1`), unpushed: `693f3eb` and `e44b2cc`.
-- Backups: `metal-port-pre-20261210` (= `e44b2cc`), `metal-unify-pre-101cbfc`
-  (the pre-rebase WIP).
+- **2026-12-14: `metal-unify` became `metal-port`.** `origin/metal-port` was
+  `a061bb1`, with the old local `metal-port` two unpushed commits ahead
+  (`693f3eb`, `e44b2cc`), both already on the unified branch (`b122f15` via
+  `main`, `b8c4838`). It was force-pushed with a lease on `a061bb1` to
+  `a48700a`, and the local `metal-unify` deleted. A clone holding the old
+  `metal-port` needs `git reset --hard origin/metal-port` after fetching.
+- Backups, LOCAL only: `metal-port-pre-20261210` (= `e44b2cc`, the old port
+  and the benchmark baseline; contains `a061bb1`), `metal-unify-pre-101cbfc`
+  (the pre-rebase WIP). The `~/code/cuda-sieve-interim` worktree, which the
+  staged interim release was built from, is detached at `e44b2cc`.
 - An untracked `MERGE_PLAN.md` and `merge-plan-tools/` were moved, not
   deleted, to `~/code/cuda-sieve-untracked-20261210/`; `main` has its own
   `MERGE_PLAN.md`.
