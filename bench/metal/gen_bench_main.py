@@ -7,7 +7,7 @@
 # calls this rewrites.
 import re, sys
 sys.path.insert(0, 'bench/metal')
-from portlib import apply_renames
+from portlib import apply_renames, retune_apply_threads, _code_mask
 
 SRC = 'bench/bench_main.cu'
 OUT = 'bench/metal/bench_main_metal.cpp'
@@ -40,37 +40,72 @@ src = src[:i0] + '''        /* CUDA needs cudaInitDevice/cudaSetDeviceFlags here
 ''' + src[j0:]
 
 # ---- version reporting ---------------------------------------------------
-# There is no driver/runtime version pair to report. Name the GPU instead,
-# which is the thing a run log actually wants to identify.
-src = src.replace(
-    '            const int drv_ok = cudaDriverGetVersion(&drv) == cudaSuccess;\n'
-    '            const int rt_ok = cudaRuntimeGetVersion(&rt) == cudaSuccess;',
-    '            /* Metal publishes no driver/runtime version pair. The GPU\n'
-    '             * name is what identifies the machine in a run log. */\n'
-    '            mtlDeviceProp _vp;\n'
-    '            const int drv_ok = 0, rt_ok = 0;\n'
-    '            (void)drv_ok; (void)rt_ok; (void)drv; (void)rt;\n'
-    '            if (mtlGetDeviceProperties(&_vp, 0) == mtlSuccess)\n'
-    '                runlog_note("device", "%s", _vp.name);')
+# Metal publishes no driver/runtime version pair. This used to add a
+# runlog_note naming the GPU -- placed BEFORE runlog_open, so it never wrote
+# anything (runlog_note returns at once with no log open), and upstream's own
+# device record a few lines on already carries the name. What remains is the
+# fallback text, which read "driver/runtime version unavailable": a failed
+# query, to anyone reading a task's log, about a query that does not exist.
+_vr_old = ('            const int drv_ok = cudaDriverGetVersion(&drv) == cudaSuccess;\n'
+           '            const int rt_ok = cudaRuntimeGetVersion(&rt) == cudaSuccess;')
+assert src.count(_vr_old) == 1, 'version query shape changed'
+src = src.replace(_vr_old,
+    '            /* Metal publishes no driver/runtime version pair. Not const:\n'
+    '             * upstream tests `drv_ok && rt_ok`, which warns on constants. */\n'
+    '            int drv_ok = 0, rt_ok = 0;\n'
+    '            (void)drv; (void)rt;', 1)
+_vu_old = '                snprintf(ver, sizeof ver, "driver/runtime version unavailable");'
+assert src.count(_vu_old) == 1, 'version fallback text changed'
+src = src.replace(_vu_old,
+    '                snprintf(ver, sizeof ver, "Metal (no driver/runtime version)");', 1)
 
-# THE THREADGROUP-MEMORY DEFAULT.
+# THE DEFAULT BUCKET REGION: 13, not CUDA's 14.
 #
-# k_apply wants (1 << log_region) * 2 bytes for the region plus 2 per padded
-# slice. At CUDA's default log_region = 14 that is 32,896 B on the c183 job --
-# 128 bytes over Apple's HARD 32,768 B threadgroup ceiling, which has no
-# opt-in tier the way CUDA's ~100 KB does. The run fails closed with a clear
-# message (pipeline.cuh's own check), but failing closed on the default
-# geometry is not a usable default.
+# Originally forced: k_apply at region 14 wanted 32,896 B against Apple's hard
+# 32,768 B threadgroup ceiling. Plan 8e/8f removed the slice-log copy, after
+# which region 14 needed exactly 32,768 B and ran -- SLOWER (apply ~393 ms
+# against ~342 at 13, 10-core M3), because one 32 KB threadgroup per core is
+# an occupancy cliff that costs more than halving the region count saves.
 #
-# 13 is the largest value that fits, exactly as planned in section 5.1. This
-# is a Metal-side default only; the CUDA build is untouched, and --region
-# still overrides.
-old = 'cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.log_region = 14;'
-new = ('cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.log_region = 13;'
-       '  /* 13, not CUDA\'s 14: Apple\'s threadgroup ceiling is a hard'
-       ' 32 KB */')
-assert old in src, 'bench_main.cu default geometry line changed'
-src = src.replace(old, new)
+# IN THE UNIFIED TREE 14 IS A LIMIT AGAIN at default settings. Upstream's
+# k_apply_smem adds --tiny-table's two tables (SS_TAB_WORDS * 4 = 208 B) to
+# the cells whenever the small sieve is on, and both are on by default: region
+# 14 asks for 32,976 B, and pipe_side_init refuses it ("apply needs 32976 B of
+# shared memory; selected device supports at most 32768 B"). It runs only with
+# --no-tiny-table, which is not the configuration 8e/8f measured. Plan 6.5
+# re-measures 13 against 14 that way. --region overrides; 14 fails closed.
+_geo_old = '    cfg.log_region = 14;\n'
+assert src.count(_geo_old) == 1, 'bench_main.cu default region line changed'
+src = src.replace(_geo_old,
+    '    cfg.log_region = 13;  /* 13, not CUDA\'s 14: the measured optimum on a'
+    ' 10-core M3, and 14 overflows Apple\'s 32 KB threadgroup limit with'
+    ' --tiny-table on (metal/gen_bench_main.py) */\n', 1)
+# The claim above rests on these two numbers; recompute rather than trust.
+_bk = open('bench/bench_kernels.cu').read()
+_tw = lambda n: int(re.search(r'#define ' + n + r'\s+(\d+)', _bk).group(1))
+assert re.search(r'#define SS_TAB_WORDS\s+\(SS_TAB_A_WORDS \+ SS_TAB_B_WORDS\)', _bk), \
+    'SS_TAB_WORDS is no longer A + B: re-derive the region-14 note'
+# Evaluate k_apply_smem's OWN body, not a hand copy of it: a recomputation
+# from the constants alone stays green if upstream drops the table term or
+# changes the cell width, while the note keeps saying 14 overflows.
+_ks = re.search(r'static inline size_t k_apply_smem\(int log_region, int cellbits, int tables\)'
+                r'\s*\{\s*return\s+(.*?);\s*\}', _bk, re.S)
+assert _ks, 'k_apply_smem changed shape: re-derive the region-14 note'
+_pl = open('bench/pipeline.cuh').read()
+_cb = int(re.search(r'#define PIPE_CELLBITS\s+(\d+)', _pl).group(1))
+_expr = re.sub(r'\(size_t\)', '', ' '.join(_ks.group(1).split()))
+_expr = re.sub(r'(\d+)u\b', r'\1', _expr)
+_expr = re.sub(r'(\w+)\s*\?\s*([^:]+?)\s*:\s*([^)]+)', r'(\2 if \1 else \3)', _expr)
+_need14 = eval(_expr, {'log_region': 14, 'cellbits': _cb, 'tables': 1,
+                      'SS_TAB_WORDS': _tw('SS_TAB_A_WORDS') + _tw('SS_TAB_B_WORDS')})
+assert _need14 > 32768, \
+    'region 14 with --tiny-table now needs %d B and FITS 32 KB: the region-14 note is wrong' % _need14
+_rh_old = ('"  --region N       log2 bucket region size    [14]'
+           '  (16384 16-bit cells, 32 KB)\\n"')
+assert src.count(_rh_old) == 1, '--region help line changed'
+src = src.replace(_rh_old,
+    '"  --region N       log2 bucket region size    [13 in this build, the measured\\n"\n'
+    '"                   optimum on a 10-core M3; upstream\'s is 14]  (8192 16-bit cells)\\n"', 1)
 
 # --mode twolevel FAILS CLOSED on Metal.
 #
@@ -102,11 +137,63 @@ src = src.replace(old_mode, new_mode)
 
 src = apply_renames(src)
 
-# names with no Metal analogue
-src = src.replace('CUDA_VISIBLE_DEVICES', 'CUDA_SIEVE_METAL_DEVICE')
-src = src.replace('#include <cuda_runtime.h>', '#include "metal/metal_rt.h"')
-if '#include "metal/metal_rt.h"' not in src:
-    src = src.replace('#include "bench.h"', '#include "bench.h"\n#include "metal/metal_rt.h"', 1)
+# ---- names with no Metal analogue ---------------------------------------
+# CUDA_VISIBLE_DEVICES renumbers CUDA devices, and upstream's out-of-range
+# message explains that when it is set. This used to rename it to
+# CUDA_SIEVE_METAL_DEVICE -- a variable NOTHING reads, so the message told an
+# operator about an environment setting with no effect. Metal has one device
+# and no visibility mask; there is nothing to explain, so the clause goes.
+_vis_old = chr(10).join([
+    '                    getenv("CUDA_VISIBLE_DEVICES")',
+    '                        ? " CUDA_VISIBLE_DEVICES is set, which renumbers"',
+    '                          " devices from 0."',
+    '                        : "");'])
+assert src.count(_vis_old) == 1, 'device-ordinal message shape changed'
+src = src.replace(_vis_old, '                    "");', 1)
+_cm_vis = _code_mask(src)
+assert not [m for m in re.finditer('CUDA_VISIBLE_DEVICES', src) if _cm_vis[m.start()]], \
+    'CUDA_VISIBLE_DEVICES still read in code'
+
+# nvcc supplies cuda_runtime.h implicitly; upstream includes only bench.h.
+_inc = '#include "bench.h"\n'
+assert src.count(_inc) == 1, 'bench.h include changed'
+src = src.replace(_inc, _inc + '#include "metal/metal_rt.h"\n', 1)
+
+# ---- help lines that describe NVIDIA behaviour this build does not have ---
+for _o, _n, _why in [
+    ('"  --blocks N       0 = auto (6 per SM)        [0]\\n"',
+     '"  --blocks N       0 = auto: the larger of 6 per GPU core and one thread\\n"\n'
+     '"                   per record of a full cofactor flush  [0]\\n"',
+     'the auto grid is sized from CQ_FLUSH here (below)'),
+    ('"  --apply-threads N  threads per apply block  [512] (max 512)\\n"',
+     '"  --apply-threads N  threads per apply block  [192 in this build, the\\n"\n'
+     '"                   measured optimum on a 10-core M3; upstream\'s is 512] (max 512)\\n"',
+     'portlib.APPLY_THREADS_METAL'),
+    ('"                   in q order at the end -- the same file. auto: two when two\\n"'
+     '\n"                   fit in VRAM at the slab one would get alone and the band\\n"'
+     '\n"                   holds >= " BENCH_STR(PIPE_INST_AUTO_MIN_Q) " special-q, else one. A band under way\\n"',
+     '"                   in q order at the end -- the same file. auto: ONE in this\\n"\n'
+     '"                   build -- several host threads driving the Metal shim at\\n"\n'
+     '"                   once are untested here; an explicit N warns. A band under way\\n"',
+     'gen_pipeline_host.py resolves auto to 1'),
+    ('printf("grid: %d blocks on %d SMs (dev %d: %s, %d MB L2)  [--blocks;"',
+     'printf("grid: %d blocks on %d GPU cores (dev %d: %s, %d MB L2)  [--blocks;"',
+     'an Apple GPU core is not an SM'),
+]:
+    assert src.count(_o) == 1, 'help/report shape changed (%s): %s' % (_why, _o[:60])
+    src = src.replace(_o, _n, 1)
+print('  --blocks, --apply-threads, --instances help and the grid line describe this build')
+
+# ---- k_apply's width: 192 at every site that spells the default ----------
+# Not only cosmetics. bench_main computes the default three times -- the norm
+# interp shape test, the sparse-apply shape test and the --norm default -- and
+# each tests `athr == 512`. Left at 512, an explicit --sparse-apply or
+# --norm interp would PASS those tests and then run dense / Horner at the 192
+# the launch actually uses, while the banner and run log claimed otherwise.
+# At 192 the tests are honest: those modes are refused with upstream's message.
+src, _na = retune_apply_threads(src, 'bench_main.cu')
+assert _na == 3, 'expected 3 apply-threads defaults in bench_main.cu, got %d' % _na
+print('  k_apply default width %d at all %d sites' % (192, _na))
 
 # ---- cofactor grid: size it from the WORK, not from the core count --------
 # multiProcessorCount * 6 is an NVIDIA-shaped rule. It works there because SM
@@ -123,7 +210,13 @@ if '#include "metal/metal_rt.h"' not in src:
 #
 # max(), not replacement: the core-count rule stays as a floor and takes over
 # on a hypothetical very large Apple GPU. Uses the live cfg.threads, since
-# --threads moves and a literal 256 would silently mis-size the grid with it.
+# --threads moves and a literal 256 would silently mis-size the grid with it --
+# clamped to COFAC_THREADS_MAX exactly as cf_run_rounds clamps the launch, or
+# --threads 512 sizes a grid for 512-thread blocks the kernel never runs.
+_kth = re.search(r'const int kth = \((\w+) < COFAC_THREADS_MAX\) \? \1 : COFAC_THREADS_MAX;',
+                 open('bench/cofac.cuh').read())
+assert _kth, 'cf_run_rounds no longer clamps threads to COFAC_THREADS_MAX: re-derive ab_kth'
+
 # ---- --fill-rows at logI 16: the threshold is an NVIDIA SM count ----------
 # upstream 2a3dfb0 turns the row tier on at logI 16 when the card has at least
 # FILL_ROWS_I16_MIN_SMS (64) SMs, measured off-side at 48 (RTX 5070) and
@@ -153,90 +246,82 @@ assert _fr_old in src, 'the --fill-rows logI 16 message shape changed'
 src = src.replace(_fr_old, _fr_new, 1)
 print('  --fill-rows logI 16 message says GPU cores, and that the threshold is NVIDIA\'s')
 
-# ---- two upstream defaults that COST on Apple silicon ---------------------
-# Measured on this 10-core M3 against the pre-rebase build, 144 q, alternated
-# and repeated, every arm emitting the identical relation file: upstream's
-# defaults are +6.8% of wall, and turning these two off puts the rebased build
-# within 0.1% of where it started (595.70 -> 636.22 -> 596.46 ms/q).
+# ---- --fill-rows defaults OFF on Metal -------------------------------------
+# A user decision on record (2026-10-16), from a measurement on this 10-core
+# M3: the row tier cost 3.7% of wall and 15.3% of fill, interleaved and
+# repeated, every arm emitting the identical relation file. Upstream's own
+# account of why (2a3dfb0): the tier removes a fixed single-thread tail, which
+# pays off the MORE cores finish the rest early -- neutral-to-negative on a
+# 48-SM RTX 5070, positive on a 128-SM 4090, and ten Apple cores is far below
+# the smaller card.
 #
-#   --fill-rows     -3.7% wall, -15.3% fill
-#   --bucket-resieve -4.5% wall (resieve + scatter 72.9 -> 55.8 ms)
+# THAT MEASUREMENT PREDATES THE UNIFIED TREE, where the row tier also drives
+# --resieve-rows and --fill-merge (fill_rows_dependents). Plan 6.5 re-measures
+# it; until then the decision stands. Output-identical either way, so this is
+# policy about speed, not about relations.
 #
-# Both are upstream WINS on a wide card and both lose here, for the reason
-# 2a3dfb0 gives itself: the row tier removes a fixed single-thread tail, which
-# pays off the MORE cores finish the rest early. Upstream measured it
-# neutral-to-negative on a 48-SM RTX 5070 and positive on a 128-SM 4090; ten
-# Apple cores is far below their smaller card.
-#
-# CHANGED ONLY IN THE METAL BUILD, and reversible: `--fill-rows N` already
-# turns the tier back on, and `--bucket-resieve` is added below as the
-# positive form, which upstream has no need for and therefore does not have.
-# --dual-bucket is left alone: pipeline.cuh only allocates the second bucket
-# array when bucket_resieve is on, so it is inert here rather than wrong.
-#
-# THE CAVEAT, and it is the reason these stay options rather than becoming a
-# compiled-in truth: this is ONE Apple GPU at the small end of the range. An
-# M3/M4 Max has forty cores, which is the direction that made the row tier win
-# on the 4090, so the sign could flip there. Re-measure before assuming.
-_br_old = "    cfg.bucket_resieve = 1;"
-_br_new = chr(10).join([
-    "    /* 0, not upstream's 1: the bucket resieve costs 4.5% of wall on a",
-    "     * 10-core M3 (resieve + scatter 72.9 ms against 55.8). `--bucket-resieve`",
-    "     * turns it back on. See metal/gen_bench_main.py. */",
-    "    cfg.bucket_resieve = 0;"])
-assert src.count(_br_old) == 1, 'bucket_resieve default shape changed'
-src = src.replace(_br_old, _br_new, 1)
-
+# Consequences, all deliberate: resieve_rows resolves to 0 (it requires
+# fill_rows > 0), and --resieve-rows, --fill-merge or --fill-row-bands given
+# ALONE is refused by fill_rows_dependents. Upstream's refusals for the last
+# two list the causes upstream can have -- "--fill-rows 0, logI > 16, or logI
+# 16 on a card with fewer than 64 SMs" -- none of which is this build's
+# default, so the reader is sent hunting for a flag they never passed. Both
+# are rewritten (below) to name the real cause and the fix. `--fill-rows N`
+# turns the tier back on, and the dependents with it. (The bucket resieve this
+# block also used to turn off no longer exists upstream.)
 _fr_old = chr(10).join([
-    "        cfg.fill_rows = !cfg.pipeline ? 0 : cfg.logI <= 15 ? 4",
-    "                      : cfg.logI == 16 ? FILL_ROWS_BY_DEVICE : 0;"])
+    "        cfg.fill_rows = !cfg.pipeline ? 0",
+    "                      : cfg.logI <= 15 ? 4",
+    "                      : cfg.logI == 16 ? FILL_ROWS_CARD : 0;"])
 _fr_new = chr(10).join([
     "        /* 0 at every geometry, not upstream's 4 below logI 16: the row",
-    "         * tier costs 3.7% of wall and 15.3% of fill here. `--fill-rows N`",
-    "         * turns it back on. See metal/gen_bench_main.py. */",
+    "         * tier cost 3.7% of wall on a 10-core M3 (pre-unification,",
+    "         * being re-measured). `--fill-rows N` turns it back on. See",
+    "         * metal/gen_bench_main.py. */",
     "        cfg.fill_rows = 0;"])
 assert src.count(_fr_old) == 1, 'fill_rows default resolution shape changed'
 src = src.replace(_fr_old, _fr_new, 1)
 
-# The positive form, so a Metal default of OFF stays overridable.
-_opt_old = '        else if (!strcmp(argv[i], "--no-bucket-resieve")) { cfg.bucket_resieve = 0; }'
-_opt_new = chr(10).join([
-    _opt_old,
-    '        else if (!strcmp(argv[i], "--bucket-resieve")) { cfg.bucket_resieve = 1; }'])
-assert src.count(_opt_old) == 1, 'bucket-resieve option shape changed'
-src = src.replace(_opt_old, _opt_new, 1)
-
-# ...and the help has to state what this build actually does. Replaced as ONE
-# block: upstream's entry is three lines describing only the negative flag.
-_h1_old = chr(10).join([
-    '"  --no-bucket-resieve  pipeline: re-walk every bucketed lattice to find the\\n"',
-    '"                   primes at survivors, instead of reading them back from the\\n"',
-    '"                   bucket records that are still resident. Same relations\\n"'])
-_h1_new = chr(10).join([
-    '"  --bucket-resieve / --no-bucket-resieve  pipeline: read the primes at\\n"',
-    '"                   survivors back from the bucket records instead of\\n"',
-    '"                   re-walking every bucketed lattice. Same relations.\\n"',
-    '"                   OFF in this build: -4.5%% of wall on a 10-core M3,\\n"',
-    '"                   where upstream measures it a win on a wide card  [off]\\n"'])
-assert src.count(_h1_old) == 1, 'bucket-resieve help block shape changed'
-src = src.replace(_h1_old, _h1_new, 1)
-
-_h2_old = '"                   [4 at logI <= 15, and at logI 16 on a card with\\n"'
+# ...and the help states what this build does. Printf text, so %% doubled.
+_h2_old = chr(10).join([
+    '"                   [4 at logI <= 15; at logI 16 the card decides, 4 from\\n"',
+    '"                   " BENCH_STR(FILL_ROWS_I16_MIN_SMS) " SMs and 0 below;\\n"',
+    '"                   0 above logI 16]\\n"'])
 _h2_new = chr(10).join([
-    '"                   [0 in this build at EVERY geometry -- the row tier\\n"',
-    '"                   costs 3.7%% of wall and 15.3%% of fill on a 10-core M3;\\n"',
-    '"                   upstream defaults to 4 at logI <= 15, and at logI 16\\n"',
-    '"                   on a card with\\n"'])
+    '"                   [0 in this build at EVERY geometry: the tier cost\\n"',
+    '"                   3.7%% of wall on a 10-core M3. Upstream: 4 at logI <= 15,\\n"',
+    '"                   the card decides at 16, 0 above]\\n"'])
 assert src.count(_h2_old) == 1, 'fill-rows help shape changed'
 src = src.replace(_h2_old, _h2_new, 1)
-print('  --fill-rows and --bucket-resieve default OFF (measured: +0.1% vs pre-rebase)')
+_rr_old = ('"                   row too         [on at logI <= " BENCH_STR(RESIEVE_ROWS_LOGI_MAX)'
+           ' ", else off]\\n"')
+_rr_new = chr(10).join([
+    '"                   row too         [off in this build unless --fill-rows N\\n"',
+    '"                   is given; then on at logI <= " BENCH_STR(RESIEVE_ROWS_LOGI_MAX) "]\\n"'])
+assert src.count(_rr_old) == 1, 'resieve-rows help shape changed'
+src = src.replace(_rr_old, _rr_new, 1)
+print('  --fill-rows defaults OFF, and the help says so (and for --resieve-rows)')
+
+_frd_old = ('" (--fill-rows 0, logI > 16, or logI 16 on a card with"\n'
+            '                    " fewer than %d SMs)\\n", FILL_ROWS_I16_MIN_SMS);')
+# In this build the tier is off only because --fill-rows is 0, by default or
+# given: the default no longer resolves per logI or per card (see above).
+_frd_new = ('" (--fill-rows is 0, which is this build\'s default at every"\n'
+            '                    " geometry; give --fill-rows N to turn it on)\\n");')
+assert src.count(_frd_old) == 2, 'fill_rows_dependents refusal shape changed (want 2)'
+src = src.replace(_frd_old, _frd_new)
+print('  --fill-merge / --fill-row-bands refusals name this build\'s default')
 
 _ab_old = "            const uint64_t ab = (uint64_t)prop.multiProcessorCount * 6u;"
 _ab_new = (
     "            const uint64_t ab_cores = (uint64_t)prop.multiProcessorCount * 6u;" + chr(10) +
-    "            /* One record per thread for a full CQ_FLUSH batch. */" + chr(10) +
-    "            const uint64_t ab_work = (mtl_cof_flush_capacity() + (uint64_t)cfg.threads - 1)" + chr(10) +
-    "                                     / (uint64_t)cfg.threads;" + chr(10) +
+    "            /* One record per thread for a full CQ_FLUSH batch, at the width the" + chr(10) +
+    "             * cofactor kernels actually launch: cf_run_rounds clamps --threads" + chr(10) +
+    "             * to COFAC_THREADS_MAX, so dividing by the raw value would halve the" + chr(10) +
+    "             * grid at --threads 512. */" + chr(10) +
+    "            const uint64_t ab_kth = (uint64_t)(cfg.threads < COFAC_THREADS_MAX" + chr(10) +
+    "                                               ? cfg.threads : COFAC_THREADS_MAX);" + chr(10) +
+    "            const uint64_t ab_work = (mtl_cof_flush_capacity() + ab_kth - 1) / ab_kth;" + chr(10) +
     "            const uint64_t ab = ab_cores > ab_work ? ab_cores : ab_work;")
 assert _ab_old in src, 'auto_blocks shape changed'
 src = src.replace(_ab_old, _ab_new, 1)
@@ -249,7 +334,9 @@ _pr_new = (
     '            printf("grid: %d blocks = max(%d cores x 6, %u records / %d threads)"' + chr(10) +
     '                   " (dev %d: %s, %d MB L2)' + chr(92) + 'n",' + chr(10) +
     "                   cfg.blocks, prop.multiProcessorCount," + chr(10) +
-    "                   (unsigned)mtl_cof_flush_capacity(), cfg.threads, dev, prop.name," + chr(10) +
+    "                   (unsigned)mtl_cof_flush_capacity()," + chr(10) +
+    "                   cfg.threads < COFAC_THREADS_MAX ? cfg.threads : COFAC_THREADS_MAX," + chr(10) +
+    "                   dev, prop.name," + chr(10) +
     "                   prop.l2CacheSize >> 20);")
 assert _pr_old in src, 'grid report shape changed'
 src = src.replace(_pr_old, _pr_new, 1)
@@ -466,10 +553,13 @@ print('  allowance advisory dropped (Metal-side only)')
 # 0xFFFFFFFF` against the ACTUAL budget, gated on a side actually using rho.
 # That is why `--cof-rho --cof-rounds 20` is refused at the default budget of
 # 65536 while `--cof-rounds 16` is accepted. The blanket 24 adds nothing for
-# rho and costs ECM the only axis that can hold 8k's launch bound: to keep a
-# curve budget while shortening launches you need MORE rounds of FEWER curves,
-# and at B1 8000 one curve is ~370 ms, so 750 ms means 2 curves/round and 192
-# curves would need 96 rounds.
+# rho and costs ECM the only axis that holds the 400 ms interactivity bound
+# (MTL_INTERACTIVITY_BOUND_MS) as B1 grows: a launch runs all of a round's
+# curves back to back per record, so keeping a curve budget in shorter
+# launches needs MORE rounds of FEWER curves. It is also what the
+# gen_cofac_host.py refusal advises when curves x one curve is too long.
+# (The 8n schedule that once derived this automatically is gone: the default
+# follows upstream's COF_AUTO_CURVES x 4 rounds for byte-identity.)
 #
 # 1000 rounds, not unbounded: sigma must stay in uint32 (it would take ~4.3M
 # rounds to break that) and each round costs five small kernels plus its
@@ -487,10 +577,12 @@ _r1_old = chr(10).join([
     "    }"])
 _r1_new = chr(10).join([
     "    {",
-    "        /* 24 is rho's bound, not ECM's -- see metal/gen_cofac_host.py. The",
+    "        /* 24 is rho's bound, not ECM's -- see metal/gen_bench_main.py. The",
     "         * exact `budget << (rounds-1)` test below still gates rho. */",
     "        const int rho_in_use = (cfg->cof_meth0 == COF_METHOD_RHO ||",
     "                                cfg->cof_meth1 == COF_METHOD_RHO);",
+    "        const int ecm_in_use = (cfg->cof_meth0 == COF_METHOD_ECM ||",
+    "                                cfg->cof_meth1 == COF_METHOD_ECM);",
     "        const int rmax = rho_in_use ? 24 : 1000;",
     "        if (cof_rounds < 1 || cof_rounds > rmax) {",
     '            fprintf(stderr, "--cof-rounds %d: must be 1..%d (%s)\\n",',
@@ -506,13 +598,15 @@ _r1_new = chr(10).join([
     "                    cfg->cof_rounds, rmax);",
     "            bad = 1;",
     "        }",
-    "        /* Sigma blocks are 1000 wide and indexed by the round, so more than",
-    "         * 994 curves in a round runs into the NEXT round's sigmas and",
-    "         * repeats them. Harmless arithmetically, but it silently spends",
-    "         * curves that cannot find anything new -- and it matters more now",
-    "         * that many-rounds-of-few-curves is the recommended shape. */",
-    "        if (cfg->ecm_curves > 994) {",
-    '            fprintf(stderr, "--ecm-curves %u: must be <= 994, or a round\'s"',
+    "        /* Sigma is c0*1000 + cv + 6 with c0 = round + 1 and cv < curves",
+    "         * (cofac.cuh, k_cofac_ecm), so round c0 spans c0*1000 + 6 ..",
+    "         * c0*1000 + curves + 5 and the next starts at (c0+1)*1000 + 6:",
+    "         * they first meet at 1001 curves. Past that a round repeats the",
+    "         * next round's sigmas -- harmless arithmetically, but it silently",
+    "         * spends curves that cannot find anything new. Only an ECM side",
+    "         * computes a sigma, so a rho-only run is not refused for it. */",
+    "        if (ecm_in_use && cfg->ecm_curves > 1000) {",
+    '            fprintf(stderr, "--ecm-curves %u: must be <= 1000, or a round\'s"',
     '                    " sigmas (c0*1000 + cv + 6) run into the next round\'s"',
     '                    " and repeat them\\n", cfg->ecm_curves);',
     "            bad = 1;",
@@ -520,7 +614,7 @@ _r1_new = chr(10).join([
     "    }"])
 assert _r1_old in src, 'cof-rounds validation shape changed'
 src = src.replace(_r1_old, _r1_new, 1)
-print('  cof-rounds cap lifted to 1000 for ECM; rho keeps 24; curves bounded to 994')
+print('  cof-rounds cap lifted to 1000 for ECM; rho keeps 24; curves bounded to 1000 on an ECM side')
 
 # ---- two user-facing strings that still named CUDA ------------------------
 # 9z-g scanned fprintf(stderr, ...) and got the port to zero CUDA-named
@@ -551,7 +645,10 @@ for _o, _n in [
     src = src.replace(_o, _n, 1)
 print('  --help and the run log name Metal, not CUDA')
 
+# A live cuda* call fails the generator; comments may still name them.
+_cm = _code_mask(src)
+left = sorted(set(m.group(0) for m in re.finditer(r'\bcuda[A-Z]\w*|CUDART_VERSION', src)
+                  if _cm[m.start()]))
+assert not left, 'UNRENAMED cuda* in code: ' + ' '.join(left)
 open(OUT, 'w').write(src)
 print('wrote %s (%d lines)' % (OUT, src.count('\n')))
-left = sorted(set(re.findall(r'\bcuda[A-Z]\w*|CUDART_VERSION', src)))
-if left: print('  cuda* remaining (check whether comments):', ' '.join(left))

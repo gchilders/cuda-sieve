@@ -13,8 +13,9 @@
 # ternary over the two concrete names, which the compiler folds.
 import re, sys
 sys.path.insert(0, "bench/metal")
-from portlib import (_split_args, rewrite_launches, apply_renames,
-                     kernel_param_defaults, pad_launch_defaults)
+from portlib import (_split_args, rewrite_host, apply_renames,
+                     kernel_param_defaults, kernel_param_types, pad_launch_defaults, KERNEL_SRCS,
+                     COFQ_METAL_FIELDS)
 
 SRC = 'bench/pipeline.cuh'
 OUT = 'bench/metal/pipeline_host.inc'
@@ -40,116 +41,48 @@ src = src.replace(_SLABCAL_INC,
                   '/* ---- inlined from bench/slabcal.cuh by gen_pipeline_host.py ---- */\n'
                   + open('bench/slabcal.cuh').read(), 1)
 
-src, nl = rewrite_launches(src)
+# Every launch, and every kernel template-id used as a value (pipe_apply_kern's
+# returns, cudaFuncSetAttribute and occupancy arguments), becomes a run-time
+# name via mtlKernelName -- the same rewrite the device generators run to
+# decide which instances to BUILD, so the two cannot disagree.
+src, nl, nv = rewrite_host(src)
+print('  %d launches and %d kernel values rewritten' % (nl, nv))
 
-# The apply threadgroup width.
-ATHR_NOTE = "/* 192, not CUDA's 512. MEASURED on this box, bracketed interior minimum,\n * three runs per point at logI 14 / J 8192 / region 13 on oracle/c183:\n *\n *   threads   64      128     192     256     512\n *   apply    83.9    56.2    54.6    57.8    77.4  ms\n *\n * Run-to-run spread is under 1%% at each point, so the 29.5%% gap between 192\n * and CUDA's 512 is far outside the noise. 192 is 6 SIMD groups and keeps\n * (athr & 31) == 0, which k_apply's warp-ballot path requires.\n *\n * THE BOX: a 10-core M3 in a fanless MacBook Air that also drives the\n * display. The shape of the curve should carry to other Apple GPUs; the\n * exact optimum may not, and an M3 Max has four times the cores. Re-measure\n * there rather than trusting this number. */\n"
-n_athr = src.count('cfg->apply_threads ? cfg->apply_threads : 512;')
-# ASSERTED: missing this is silent. The build would simply keep CUDA's 512
-# threads for k_apply, which measured 29.5% slower than 192 on this box -- a
-# performance regression with no compile error and no changed output.
-assert n_athr >= 1, 'the apply-threads default is no longer spelled `: 512;`'
-src = src.replace('cfg->apply_threads ? cfg->apply_threads : 512;',
-                  'cfg->apply_threads ? cfg->apply_threads : 192;')
-if n_athr:
-    src = src.replace('    const int athr =', ATHR_NOTE + '    const int athr =', 1)
-    src = src.replace('            int athr =', ATHR_NOTE + '            int athr =', 1)
-    print('  apply threads default 512 -> 192 (%d site)' % n_athr)
+# The apply threadgroup width: every site, see portlib.retune_apply_threads.
+from portlib import retune_apply_threads
+src, n_athr = retune_apply_threads(src, 'pipeline.cuh')
+print('  apply threads default 512 -> 192 at all %d sites' % n_athr)
 
 src = apply_renames(src)
 
-# ---- pipeline.cuh's one piece of DEVICE code ------------------------------
-# upstream 2a3dfb0 put k_resieve_bucket and its rb_mod helper here, in a file
-# whose whole premise (see the header above) is that it holds no device code.
-# They go to the metallib instead -- gen_td_metal.py appends the same span to
-# td_body.metal.inc, because the kernel calls td_rank -- and are dropped here,
-# since `__global__`, `__shared__` and __ballot_sync have no meaning in the
-# host translation unit. Asserted on both sides: if one generator stops
-# finding the span the other says so.
-def _drop_fn(text, sig, what):
-    assert text.count(sig) == 1, 'pipeline.cuh device code: %s is not unique' % what
-    i = text.index(sig)
-    j = text.index('{', i); d = 0
-    while j < len(text):
-        if text[j] == '{': d += 1
-        elif text[j] == '}':
-            d -= 1
-            if d == 0: break
-        j += 1
-    return text[:i] + ('/* %s: device code, see metal/td.metal */\n' % what) + text[j + 1:]
-
-src = _drop_fn(src, '__device__ __forceinline__ uint32_t rb_mod(', 'rb_mod')
-src = _drop_fn(src, '__global__ void k_resieve_bucket(', 'k_resieve_bucket')
-for _gone in ('__global__', '__shared__', '__ballot_sync(0xffffffffu, hit)'):
-    assert _gone not in src, 'device code survives in the host file: ' + _gone
-print('  k_resieve_bucket and rb_mod dropped (they are in the metallib)')
+# ---- pipeline.cuh holds no device code -----------------------------------
+# upstream 2a3dfb0 once put k_resieve_bucket and rb_mod here; the unified tree
+# (42d7a52) removed both, so the file is host orchestration only again -- the
+# premise in the header above. ASSERTED, on code only (a message quoting
+# __ballot_sync is prose): device code here would be compiled into the host
+# translation unit, where `__global__` and `__shared__` mean nothing.
+from portlib import _code_mask
+_cm = _code_mask(src)
+for _gone in ('__global__', '__device__', '__shared__', '__ballot_sync', '__syncthreads'):
+    _hits = [m.start() for m in re.finditer(re.escape(_gone), src) if _cm[m.start()]]
+    assert not _hits, ('device code in the host file: %s at offset %d -- move it to'
+                       ' a kernel generator' % (_gone, _hits[0]))
 
 
-# cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, n)
-# -> the shim validates the request against the device ceiling instead, which
-# is the check that matters on Apple (32 KB, well under CUDA's opt-in tier).
-src = re.sub(r'cudaFuncSetAttribute\(\s*k_apply<[^>]*>\s*,\s*\n?\s*cudaFuncAttributeMaxDynamicSharedMemorySize,\s*\(int\)(\w+)\)',
-             r'mtlFuncSetMaxThreadgroupMemory(SLABBED ? "k_apply_16_1_1_1" : "k_apply_16_1_1_0", \1)',
-             src)
-src = src.replace('cuda_optin_smem_limit', 'mtl_optin_smem_limit')
-
-# ---- k_apply's SSTAIL instance, chosen at run time -----------------------
-# upstream 2a3dfb0 picks between two specialisations of k_apply with a
-# function POINTER (`auto *const apply_kern = cond ? k_apply<...,true> :
-# k_apply<...,false>`). Metal reaches a kernel by name, so the pointer becomes
-# a name and the launch becomes MTL_LAUNCH_NAMED. SLABBED is a template
-# parameter of the enclosing function, so the name is a nested ternary over
-# both -- which the compiler folds, since SLABBED is a constant there.
-#
-# The four names are spelled out rather than built, so that an instantiation
-# missing from gen_bench_kernels.py's K table fails as a missing kernel with
-# the name in the message instead of as a silently different specialisation.
-_ak_old = """        auto *const apply_kern = ss_needs_tail(S->nsplit, S->nsmall)
-            ? k_apply<16, 1, NORM_HORNER, SLABBED, true>
-            : k_apply<16, 1, NORM_HORNER, SLABBED, false>;"""
-_ak_new = """        const char *const apply_kern = ss_needs_tail(S->nsplit, S->nsmall)
-            ? (SLABBED ? "k_apply_16_1_1_1_1" : "k_apply_16_1_1_0_1")
-            : (SLABBED ? "k_apply_16_1_1_1_0" : "k_apply_16_1_1_0_0");"""
-assert src.count(_ak_old) == 1, 'k_apply instance selection shape changed'
-src = src.replace(_ak_old, _ak_new, 1)
-# rewrite_launches skipped this launch: its callee is a variable, not a
-# k_-prefixed name. Done here, NULL -> nullptr included -- NULL is 0L in C++
-# and would bind eight bytes of zeros as a constant buffer (see metal_rt.h).
-_akl_start = "        apply_kern<<<nregion, athr, S->apply_smem, st>>>("
-assert src.count(_akl_start) == 1, 'k_apply launch shape changed'
-_i = src.index(_akl_start)
-_j = src.index(');', _i) + 2
-_args = ' '.join(src[_i + len(_akl_start):_j - 2].split())
-_args = re.sub(r'\bNULL\b', 'nullptr', _args)
-src = (src[:_i]
-       + "        MTL_LAUNCH_NAMED(apply_kern, nregion, athr, S->apply_smem, st,\n"
-       + "            " + _args + ");"
-       + src[_j:])
-print('  k_apply SSTAIL instance selected by name')
-
-# The two cudaFuncSetAttribute calls name the same two instances and were
-# rewritten by the regex above WITHOUT the SSTAIL suffix, so they asked about
-# kernels that no longer exist. The shim only validates the request against
-# the device ceiling, which is the same answer for both tail instances, so one
-# per SLABBED value is enough -- but it has to name one that EXISTS.
-_fsa_old = 'mtlFuncSetMaxThreadgroupMemory(SLABBED ? "k_apply_16_1_1_1" : "k_apply_16_1_1_0", apply_smem)'
-_nfsa = src.count(_fsa_old)
-assert _nfsa == 2, 'expected 2 k_apply threadgroup-memory requests, found %d' % _nfsa
-src = src.replace(_fsa_old,
-                  'mtlFuncSetMaxThreadgroupMemory(SLABBED ? "k_apply_16_1_1_1_1"'
-                  ' : "k_apply_16_1_1_0_1", apply_smem)')
-
-
-# k_apply no longer keeps the slice-log table in threadgroup memory, so the
-# length the host binds must lose that term too, or the host would reserve
-# 128 bytes the kernel never indexes -- and at region 14 those 128 bytes are
-# the difference between fitting the ceiling and being refused.
-_smem_old = ("        const size_t smem = ((size_t)1 << cfg->log_region) * 2 +\n"
-             "                            (size_t)S->nslice_pow2 * sizeof(*hlogp);")
-_smem_new = "        const size_t smem = mtl_apply_smem(1u << cfg->log_region, 16);"
-assert _smem_old in src, 'pipeline apply smem shape changed'
-src = src.replace(_smem_old, _smem_new, 1)
-print('  apply threadgroup length via mtl_apply_smem')
+# ---- k_apply needs no special case any more -------------------------------
+# This generator used to carry four: a regex turning cudaFuncSetAttribute on
+# k_apply into a hand-spelled name, the SSTAIL instance chosen through a
+# hand-written ternary of four literal names, its launch rewritten by hand
+# because the callee was a variable, and a threadgroup length that dropped
+# the slice-log table. All four are gone:
+#   - pipe_apply_kern / pipe_apply_ovf_kern RETURN kernel template-ids, which
+#     rewrite_host turns into mtlKernelName(...) like every other kernel value,
+#     so the attribute, occupancy and launch sites name exactly the instance
+#     the device generators build -- no name is spelled twice;
+#   - the launch through the `apply_kern` variable is rewritten generically;
+#   - the unified tree's k_apply_smem (bench_kernels.cu) is the ONE definition
+#     of the length and has no slice-log term (the table left shared memory in
+#     main itself, MERGE_PLAN 4.1), so there is nothing to subtract.
 
 # ---- --instances auto never picks 2 on Metal -----------------------------
 # upstream 00e2c8a makes `auto` the default, and auto can choose two whole
@@ -163,14 +96,14 @@ print('  apply threadgroup length via mtl_apply_smem')
 # this is "untested", not "known broken", and the way to test it is to ask for
 # it -- but it warns, because the failure mode demonstrated above is silent
 # wrong relations rather than a crash.
-_inst_old = "                ninst = c2.fits && c2.idx == c1.idx ? 2 : 1;"
+_inst_old = "            ninst = c2.fits && (!want || c2.regions == c1.regions) ? 2 : 1;"
 _inst_new = chr(10).join([
-    "                /* METAL: one. See metal/gen_pipeline_host.py -- two host",
-    "                 * threads against the shim is an untested path whose",
-    "                 * demonstrated failure mode is silently wrong relations,",
-    "                 * and no gate in this tree exercises it. */",
-    "                ninst = 1;",
-    "                (void)c2;"])
+    "            /* METAL: one. See metal/gen_pipeline_host.py -- two host",
+    "             * threads against the shim is an untested path whose",
+    "             * demonstrated failure mode is silently wrong relations,",
+    "             * and no gate in this tree exercises it. */",
+    "            ninst = 1;",
+    "            (void)c2; (void)want;"])
 assert src.count(_inst_old) == 1, '--instances auto choice shape changed'
 src = src.replace(_inst_old, _inst_new, 1)
 
@@ -204,31 +137,18 @@ src = src.replace(_boinc_marker, """#ifdef HAVE_BOINC
 """ + _boinc_marker, 1)
 print('  status line reports who decided; BOINC slab-plan line added')
 
-# cofq_init now derives curves-per-round from the launch bound, so it needs to
-# know whether the caller chose the curve count and what round count to keep
-# the budget against. It reports a derived round count in Q->ecm_rounds, which
-# every flush must then use instead of cfg->cof_rounds -- otherwise the derived
-# curves would run against the caller's rounds and quietly shrink the budget.
-_ci_pairs = [
-    ("""                                   cfg->cof_limbs0, cfg->cof_limbs))""",
-     """                                   cfg->cof_limbs0, cfg->cof_limbs,
-                                   cfg->ecm_curves_set,
-                                   (uint32_t)cfg->cof_rounds))"""),
-    ("""                        cfg->cof_limbs0, cfg->cof_limbs);""",
-     """                        cfg->cof_limbs0, cfg->cof_limbs,
-                        cfg->ecm_curves_set, (uint32_t)cfg->cof_rounds);"""),
-]
-for _a, _b in _ci_pairs:
-    assert src.count(_a) == 1, 'cofq_init call site shape changed: ' + _a.strip()
-    src = src.replace(_a, _b, 1)
-print('  both cofq_init call sites carry the derivation arguments')
+# ---- NO curves-per-round derivation any more (8n is dropped) --------------
+# This port used to pass cofq_init two extra arguments and run every flush on
+# a derived Q->ecm_rounds, aiming at 2 curves per round (plan 8n/8o). That was
+# validated at B1 2000, far past ECM saturation, where WHICH sigmas run cannot
+# change the relation set. The unified tree's defaults (bench.h,
+# COF_AUTO_CURVES 8 x 4 rounds on a low B1 ladder) sit BELOW saturation --
+# upstream's own measurement is that 6 curves instead of 8 costs relations --
+# and CLAUDE.md already records 8n losing 0.18% of relations at B1 200. So the
+# Metal build runs upstream's schedule unchanged, and its relations can be
+# compared byte for byte with the CUDA build's. Any re-shaping is a 6.5
+# measurement against that reference, not a default carried forward.
 
-# The ASYNC flush runs in a std::thread whose capture list is fixed, and `Q`
-# there is a POINTER parameter of cofa_start, not the local the other sites
-# see. Read the derived count before the thread is created and capture it by
-# value: `Q->ecm_rounds` inside the lambda would be an uncaptured variable
-# (it does not compile) and capturing Q itself would hand a second thread a
-# pointer the q loop is still writing through.
 # upstream dae6cca's three new messages name CUDA, and this binary is not
 # CUDA. 9z-g scanned every fprintf(stderr, ...) in the port and got the count
 # to zero; these are the first regression of that since, and they arrived
@@ -237,7 +157,9 @@ print('  both cofq_init call sites carry the derivation arguments')
 # escapes in them: the message is split across source lines and spelling the
 # join needs a backslash-n that has to survive being written BY a generator
 # INTO a generator, which it did not the first time.
-for _o, _n in [("cannot select CUDA\"", "cannot select Metal\""),
+# (The flush thread's own message was reworded upstream, "cannot select the
+# assigned device", and needs nothing.) slabcal.cuh, inlined above, adds one.
+for _o, _n in [("%s; CUDA: %s", "%s; Metal: %s"),
                ("cannot read the current CUDA device",
                 "cannot read the current Metal device"),
                ("instance %d: cannot select CUDA device %d",
@@ -246,106 +168,96 @@ for _o, _n in [("cannot select CUDA\"", "cannot select Metal\""),
     src = src.replace(_o, _n, 1)
 print('  device-selection messages say Metal, not CUDA')
 
-# upstream dae6cca added `dev` to this capture list, which broke the anchor --
-# loudly, which is the point of asserting it. The device handover itself is
-# INERT here and is kept rather than stripped: Apple silicon exposes one Metal
-# device, metal_rt holds it in a process-global set once under g_lock, and
-# mtlGetDevice always answers 0 while mtlSetDevice(0) always succeeds. So the
-# multi-GPU hazard it fixes cannot arise, the generated code costs one lock
-# acquisition per flush thread, and carrying shared code unchanged is worth
-# more than deleting a branch that does nothing.
-_async_old = """    A->th = new std::thread([A, O, cfg, blocks, fr, cs, dev]() {"""
-_async_new = """    const int ecm_rounds = (int)Q->ecm_rounds;
-    A->th = new std::thread([A, O, cfg, blocks, fr, cs, dev, bar_rc, ecm_rounds]() {"""
-assert src.count(_async_old) == 1, 'cofa_start thread shape changed'
-
-# THE HANDOVER NEEDS A BARRIER ON METAL, and nothing in the shared code says
-# so. k_cof_enqueue runs on the q loop's stream and fills exactly the buffers
-# the flush thread is about to read on g_cof_stream. CUDA orders those two
-# through the runtime's own rules for the legacy default stream; two
-# MTLCommandQueues have NO ordering at all, and Metal's hazard tracking is
-# per-queue -- so without this the flush reads whatever the enqueue has
-# managed to write so far. The failure is silent: the records are simply not
-# there, the band exits 0, and only the relation count says anything. Once per
-# flush, i.e. about every 70 special-q.
+# ---- cofa_wait copies back the Metal-only cofq_t fields ------------------
+# Under --cof-async (the default) the flush runs on A->F, a copy of Q, and
+# cofa_wait copies back only the fields upstream names. Every field the Metal
+# build adds to cofq_t (portlib.COFQ_METAL_FIELDS, declared by
+# gen_cofac_host.py from the same list) was therefore reset after every flush:
+# the no-progress park could never latch and the over-bound report's
+# high-water dedupe never held, so the line could repeat every flush into a
+# volunteer's stderr.txt.
 #
-# RETURNED, not left sticky. That sentence used to read "cofa_start is void,
-# and metal_rt's sticky last error survives to the
-# COF_FLUSH_CK(mtlGetLastError()) inside the flush" -- true when g_last_error
-# was one global, FALSE since the 2026-10-15 rebase made it thread_local,
-# because the flush runs on its own thread whenever --cof-async is set, which
-# is the DEFAULT. Measured: a second thread reads mtlSuccess while the raising
-# thread still sees the error.
+# mix_seen too, though it is upstream's: without it the once-per-process
+# "cofactor mixed-width: side N schedule" line prints every flush under async.
+# Upstream has the same omission (and width_prev_valve's, which only its valve
+# reads; this build's valve keeps no such branch). Log noise only -- no
+# relation depends on either -- so carried back here and reported, not fixed
+# in shared code.
+_cw = "    Q->valve_parked = A->F.valve_parked;\n"
+assert src.count(_cw) == 1, 'cofa_wait copy-back shape changed'
+src = src.replace(_cw, _cw
+    + "    /* Metal: see metal/gen_pipeline_host.py and portlib.COFQ_METAL_FIELDS. */\n"
+    + ''.join('    Q->%s = A->F.%s;\n' % (n, n) for _t, n, _c in COFQ_METAL_FIELDS)
+    # cofq_t declares mix_seen only under CF_LMAX >= 4 (cofac.cuh), and
+    # CF_LMAX=3 is a shippable build: guard it exactly as its declaration is.
+    + "#if CF_LMAX >= 4\n"
+    + "    memcpy(Q->mix_seen, A->F.mix_seen, sizeof Q->mix_seen);\n"
+    + "#endif\n", 1)
+_decl = re.search(r'#if CF_LMAX >= 4\n(?:[^#\n]*\n)*?\s*uint8_t\s+mix_seen\[2\];', open('bench/cofac.cuh').read())
+assert _decl, 'cofq_t.mix_seen is no longer declared under #if CF_LMAX >= 4: match the guard above'
+print('  cofa_wait copies back %d Metal-only cofq_t fields and mix_seen'
+      % len(COFQ_METAL_FIELDS))
+
+# ---- pay_e14's inline flush joins an in-flight async flush first ----------
+# The deferred E[14] join (--q-pipeline --td-ahead, multi-slab, --cofactor)
+# grows the candidate capacity mid-q and, when that overfills the queue,
+# flushes it INLINE on the q-loop thread. Every other band-thread flush site
+# joins an in-flight --cof-async flush first ("Every band-thread use of Q.n or
+# Q.nrel joins an in-flight flush first", pipeline.cuh); this one does not.
+# So two flushes could run at once on the same QO -- its device buffers, host
+# readback arrays and relation writer -- the inline one's relations could
+# reach the file AHEAD of the in-flight batch (breaking the byte-identity with
+# the inline path the handover comment promises), and the next cofa_wait would
+# copy the in-flight flush's stale nrel/nseen/steering over what the inline
+# flush had just added, so the checkpoint's relation count would undercount.
+# Rare (capacity growth coinciding with a full queue) and present in the CUDA
+# build too -- reported upstream; fixed here in the generator. The join is a
+# no-op when nothing is in flight.
+_pe_old = """                    if (Q.n + pnacc > Q.cap) {
+                        const double j0 = host_ms();
+                        if (pipe_td_record_join(&C, &tm)) return -1;
+"""
+_pe_new = """                    if (Q.n + pnacc > Q.cap) {
+                        /* Metal: join an in-flight --cof-async flush before
+                         * flushing inline (metal/gen_pipeline_host.py). Under
+                         * the flush's watchdog phase, or a stall here would
+                         * be reported as trial division. */
+                        wd_phase("slab.cofq_flush");
+                        if (cof_async && A.busy && cofa_wait(&A, &Q)) return -1;
+                        const double j0 = host_ms();
+                        if (pipe_td_record_join(&C, &tm)) return -1;
+"""
+assert src.count(_pe_old) == 1, 'pay_e14 inline-flush shape changed'
+src = src.replace(_pe_old, _pe_new, 1)
+print('  pay_e14 joins an in-flight async flush before its inline flush')
+
+# ---- the cofactor HANDOVER BARRIER: upstream's now, and asserted ---------
+# This generator used to insert one inside cofa_start, carry its result to the
+# flush thread (bar_rc) and bail there. Upstream e8480db now runs the same
+# barrier in the q loop, immediately before cofa_wait/cofa_start, and fails
+# the band with `rc = -1; break` BEFORE any flush thread exists -- so there is
+# nothing left to carry, and the insertion, the capture and the bail are gone
+# (with them the PIPE_BARRIER_FORCE_FAIL hook, which no gate referenced).
 #
-# What a failed barrier actually did, measured by forcing one over 80 q: the
-# band DIED -- exit 255, zero relations -- but at mtlGetLastError() in the q
-# loop, because the barrier runs on the MAIN thread and its sticky error stays
-# there. So the consequence was never a wrong answer; it was a failure
-# attributed to an unrelated check two thousand lines away, under a line
-# promising a flush would report it. 9z-i's whole lesson is that the defect is
-# the log being unable to say.
-#
-# And the flush ran anyway, on buffers whose writes may not have landed,
-# between the barrier failing and the q loop noticing. Carrying the result to
-# the thread fixes both: the flush reports it, and does not run.
-_bar_old = """    A->F = *Q;                        /* full buffers, stats, steering   */"""
-_bar_new = """    int bar_rc = 0;                   /* carried to the flush thread     */
-    {   /* Metal only: see metal/gen_pipeline_host.py. The q loop's stream
-         * and g_cof_stream are separate command queues with no ordering
-         * between them, and the enqueue below has just written the buffers
-         * this flush is about to read. */
-        mtlError_t _e = mtlDeviceSynchronize();
-#ifdef PIPE_BARRIER_FORCE_FAIL
-        /* The gate's hook. This path cannot be provoked on demand, and a
-         * recovery path that has never run is not a recovery path. */
-        if (_e == mtlSuccess) _e = mtlErrorLaunchFailure;
-#endif
-        if (_e != mtlSuccess) {
-            fprintf(stderr, "  pipeline: the cofactor handover barrier failed:"
-                    " %s; this flush is abandoned\\n", mtlGetErrorString(_e));
-            bar_rc = -1;
-        }
-    }
-    A->F = *Q;                        /* full buffers, stats, steering   */"""
-assert src.count(_bar_old) == 1, 'cofa_start handover shape changed'
-src = src.replace(_bar_old, _bar_new, 1)
-print('  cofactor handover barrier inserted (Metal has no cross-queue order)')
-
-src = src.replace(_async_old, _async_new, 1)
-_ar_old = """                           cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk,
-                           blocks, cfg->threads, fr);"""
-assert src.count(_ar_old) == 1, 'async cofq_flush rounds argument shape changed'
-src = src.replace(_ar_old, """                           ecm_rounds, cfg->cof_budget, cfg->cof_chunk,
-                           blocks, cfg->threads, fr);""", 1)
-
-_n = src.count("cfg->cof_rounds, cfg->cof_budget")
-assert _n == 4, 'expected 4 inline cofq_flush sites, found %d' % _n
-src = src.replace("cfg->cof_rounds, cfg->cof_budget",
-                  "(int)Q.ecm_rounds, cfg->cof_budget")
-# Two sites wrap the argument onto its own line and the pattern above misses
-# them. Matched separately and ASSERTED, because a flush left on the caller's
-# rounds would run the derived curve count against the wrong round count and
-# silently shrink the curve budget -- the exact failure this is meant to avoid.
-for _wrapped, _fixed in (
-        ("cfg->lim, cfg->lpb, cfg->cof_rounds,",
-         "cfg->lim, cfg->lpb, (int)Q.ecm_rounds,"),):
-    assert src.count(_wrapped) == 1, 'wrapped cofq_flush rounds argument: ' + _wrapped
-    src = src.replace(_wrapped, _fixed, 1)
-    _n += 1
-assert _n == 5, 'expected 5 cofq_flush sites, found %d' % _n
-# Nothing may be left asking cofq_flush for the CALLER's round count.
-assert 'cof_rounds, cfg->cof_budget' not in src, \
-    'a cofq_flush site still passes cfg->cof_rounds'
-print('  %d cofq_flush site(s) use the derived round count' % _n)
-
-# cofq_init has TWO call sites now: the queue itself and the async spare
-# (upstream a025c32). Both take the derivation's two extra arguments, and the
-# spare must agree with the real queue or a flush that runs on it would use a
-# different curve schedule.
-_ci_sites = src.count("""                                   cfg->cof_limbs0, cfg->cof_limbs))""")
-assert _ci_sites == 0, 'cofq_init anchors already applied'
+# On Metal mtlStreamSynchronize(0) is sync(&g_default), the identical
+# operation the insertion performed. But METAL DEPENDS ON THIS BARRIER MORE
+# THAN CUDA DOES: two MTLCommandQueues have no ordering at all and hazard
+# tracking is per queue, so without it the flush thread reads whatever
+# k_cof_enqueue has managed to write -- silently, exit 0, wrong relation
+# count. So its presence is ASSERTED: if upstream ever moves or drops it,
+# this generator fails here rather than the port losing relations.
+_bar = """                    if (cof_async) {
+                        /* THE HAND-OVER BARRIER."""
+assert src.count(_bar) == 1, 'upstream cofactor handover barrier moved or gone'
+_bi = src.index(_bar)
+_bseg = src[_bi:src.index('cofa_start(&A, &Q, &QO, cfg, blocks, fr);', _bi)]
+assert 'if (CUDA_CHECKED(mtlStreamSynchronize(0))) {' in _bseg and \
+       'rc = -1; break;' in _bseg, 'handover barrier no longer syncs stream 0 and fails the band'
+print('  upstream cofactor handover barrier present before cofa_start (asserted)')
 
 
+
+assert 'ecm_rounds' not in src, 'a curves-per-round derivation survives in the host file'
 
 # ---- widen the warm-up launch's integer literals --------------------------
 # k_transform declares a0/a1/b0/b1 as int64_t. CUDA's launch converts the
@@ -393,37 +305,23 @@ print('  memory-diagnostic warning names Metal')
 # than retyped per call site. The assert inside also checks that no launch
 # passes more arguments than the kernel declares -- which is how a kernel
 # gaining a parameter in the middle would be caught.
-_sigs = kernel_param_defaults(['bench/bench_kernels.cu', 'bench/td.cuh',
-                               'bench/pipeline.cuh'])
-src, _npad, _bad = pad_launch_defaults(src, _sigs, allow_unresolved=('apply_kern',))
+_sigs = kernel_param_defaults(KERNEL_SRCS)
+src, _npad, _bad = pad_launch_defaults(src, _sigs, types=kernel_param_types(KERNEL_SRCS))
 assert not _bad, 'launch through a name this cannot resolve: %s' % ', '.join(sorted(_bad))
 print('  %d launch(es) had defaulted arguments filled in' % _npad)
 
-# apply_kern is launched through a VARIABLE, so the padder cannot resolve it;
-# its argument count is checked here instead. k_apply's own default (lut_shift)
-# is passed explicitly at that site by pipeline.cuh itself.
-_ak = src.index('MTL_LAUNCH_NAMED(apply_kern,')
-_ake = src.index(');', _ak)
-assert len(_split_args(src[_ak + len('MTL_LAUNCH_NAMED('):_ake], '([{', ')]}')) - 5 \
-       == len(_sigs['k_apply']), 'the apply_kern launch does not pass every k_apply argument'
+# Launches through a variable (apply_kern, fill_kern, s0_kern, ...) are
+# resolved by the padder from the variable's assignment, and their argument
+# count is checked like any other launch's.
 
-# The bail, in the SAME shape upstream's device-select failure uses so a
-# reader meets one idiom rather than two. It sits after that check, so a run
-# that cannot select a device still reports the device -- the more specific
-# fault of the two.
-_bail_anchor = ("        A->rc = cofq_flush(&A->F, O, cfg->lim0, cfg->lpb0,"
-                " cfg->lim, cfg->lpb,")
-_bail = """        if (bar_rc) {
-            A->rc = -1;
-            A->fin->store(1, std::memory_order_release);
-            return;
-        }
-""" + _bail_anchor
-assert src.count(_bail_anchor) == 1, 'async cofq_flush call shape changed'
-src = src.replace(_bail_anchor, _bail, 1)
-print('  a failed handover barrier is carried to the flush, not left sticky')
+
+# A cuda* identifier left in CODE is an API this port has no mapping for --
+# it would fail to compile, or worse, resolve to something else. Comments may
+# name CUDA freely. Asserted, not printed: a printed warning is a line nobody
+# reads in a generator that otherwise reports success.
+_cm = _code_mask(src)
+left = sorted(set(m.group(0) for m in re.finditer(r'\bcuda[A-Z]\w*', src) if _cm[m.start()]))
+assert not left, 'UNRENAMED cuda* in code: ' + ' '.join(left)
 
 open(OUT, 'w').write(src)
 print('wrote %s (%d lines, %d launches rewritten)' % (OUT, src.count('\n'), nl))
-left = sorted(set(re.findall(r'\bcuda[A-Z]\w*', src)))
-if left: print('  UNRENAMED cuda* remaining:', ' '.join(left))

@@ -72,7 +72,7 @@ BK_SRC_BODY = body
 body, HOST_DROPPED = portlib.strip_host_functions(body)
 print('  dropped %d host functions from the device region: %s'
       % (len(HOST_DROPPED), ', '.join(HOST_DROPPED)))
-_KSRC = ['bench/bench_kernels.cu', 'bench/td.cuh', 'bench/pipeline.cuh', 'bench/cofac.cuh']
+_KSRC = portlib.KERNEL_SRCS          # one list, shared with the host generators
 TPARAMS = portlib.kernel_template_params(_KSRC)
 
 # Kernel heads whose __launch_bounds__ is chosen by #if (k_fill_s0_dyn,
@@ -175,8 +175,10 @@ body = re.sub(r'__global__\s+__launch_bounds__\([^)]*\)\s*\n?', '__global__ ', b
 # along, the mask would simply have described the wrong two buffers, and the
 # only symptom would have been a validation abort on a path that passes null.
 OPTIONAL_BUFFERS = {
-    'k_apply':             ['dbg_cells', 'dump', 'probe_out', 'survbits'],   # ngate: in the tail
-    'k_apply_sparse':      ['smag'],
+    'k_apply':             ['dbg_cells', 'dump', 'probe_out', 'survbits',   # ngate: in the tail
+                            'sp', 'srt', 'sg', 'slp', 'smag'],
+    'k_apply_ovf_dense':   ['sp', 'srt', 'sg', 'slp', 'smag'],
+    'k_apply_sparse':      ['sp', 'srt', 'sg', 'slp', 'smag'],
     'k_fill_atomic':       ['gate', 'walk_cur', 'walk_next'],
     'k_fill_merged':       ['gate'],
     'k_fill_rows':         ['gate'],
@@ -206,6 +208,20 @@ _SP = ('GUARDED: the only launch is under `if (sp_mode)`, which needs'
        ' can_sparse, which needs ngate != NULL (pipeline.cuh)')
 _GF = ('GUARDED: the only launch is under `if (gate_bits && gshift)`, the'
        ' exact condition under which d_gate is allocated and passed')
+# The small-sieve tables under --no-smallsieve. The derivation cannot see
+# these: the launches pass MEMBERS (D.sp in bench_host, S->sp in the
+# pipeline), and portlib._may_be_null follows bare identifiers only. Both
+# structs are memset 0 and the tables are allocated only under
+# `if (cfg->small_sieve && fbs && fbs->n)`, so the flag leaves them null --
+# which metal_rt refused ("argument(s) 13 14 15 16 17 passed null"), so a
+# documented CUDA option did not run here. Optional is right, not merely
+# convenient: every read in all three bodies sits under nsmall, nfold, ntab
+# or `nsplit > nwrp`, and each of those is 0 when the tables are absent.
+# validationcheck's --no-smallsieve arm runs the path.
+_SSWHY = ('NULL under --no-smallsieve (a member of a memset-0 struct, allocated'
+          ' only with the small sieve); read only under nsmall/nfold/ntab/nsplit,'
+          ' all 0 then')
+_SS = {k: _SSWHY for k in ('sp', 'srt', 'sg', 'slp', 'smag')}
 NOT_OPTIONAL = {
     'k_apply_ovf_dense': {'ngate': _SP},
     'k_apply_sparse':    {'ngate': _SP},
@@ -221,7 +237,9 @@ NOT_OPTIONAL = {
 }
 print('  ' + portlib.derive_optional_buffers(
     OPTIONAL_BUFFERS, _declared,
-    allow_extra={'k_apply': {'survbits': 'metal/phase5_test.cpp passes it null'}},
+    allow_extra={'k_apply': dict({'survbits': 'metal/phase5_test.cpp passes it null'}, **_SS),
+                 'k_apply_ovf_dense': _SS,
+                 'k_apply_sparse': {k: v for k, v in _SS.items() if k != 'smag'}},
     not_optional=NOT_OPTIONAL))
 
 body, OPT_INDICES, _opt_seen = portlib.emit_kernels(body, K, TPARAMS, OPTIONAL_BUFFERS)

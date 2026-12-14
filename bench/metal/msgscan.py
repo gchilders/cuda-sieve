@@ -35,16 +35,45 @@ LIT = re.compile(r'"((?:[^"\\]|\\.)*)"')
 BAD = re.compile(r"CUDA|NVIDIA|cuda|nvidia")
 
 # The shared .c/.cpp the METAL binary links (Makefile.metal's BENCH_CPUOBJ,
-# with fbgen_lib.o built from fbgen.c). These live outside metal/ and so were
+# passed on the command line; fbgen_lib.o is built from fbgen.c). These live outside metal/ and so were
 # invisible to a metal/-only scan -- including boinc_support.cpp, which is
 # where 9z-g found one of its nine and which this build compiles with its own
 # -DBENCH_BOINC_METAL_GPU selector. Scoping the gate to metal/ would have
 # dropped exactly the file most likely to regress.
-SHARED = ("fb_load.c", "verify_cpu.c", "poly.c", "primes.c", "rfb.c",
-          "fb_cado.c", "platform.c", "boinc_support.cpp", "runlog.c",
-          "watchdog.c", "fbgen.c")
+#
+# The list is NOT kept here any more. It was, and it drifted: the unified tree
+# added tuned.o and sym.o to BENCH_CPUOBJ, the Makefile's comment said msgcheck
+# scanned every object on that list, and this tuple still named eleven files.
+# `make msgcheck` now passes BENCH_CPUOBJ itself, so the scanned set is the
+# linked set by construction. The objects whose source is not <stem>.c or
+# <stem>.cpp are mapped here, and an object that resolves to no source -- or
+# to two -- FAILS rather than shrinking the scan.
+OBJ_SOURCE = {"fbgen_lib.o": "fbgen.c"}
 
-def scan(root):
+def shared_sources(root, objs):
+    out = []
+    for o in objs:
+        if o in OBJ_SOURCE:
+            cands = [OBJ_SOURCE[o]]
+        else:
+            stem = o[:-2] if o.endswith(".o") else o
+            cands = [stem + ".c", stem + ".cpp"]
+        hit = [c for c in cands if os.path.exists(os.path.join(root, c))]
+        if len(hit) != 1:
+            print("msgscan: linked object %s resolves to %s source(s) %s --"
+                  " map it in OBJ_SOURCE" % (o, len(hit), hit or cands))
+            return None
+        out.append(hit[0])
+    return out
+
+def scan(root, objs):
+    SHARED = shared_sources(root, objs)
+    if SHARED is None:
+        return None
+    if not SHARED:
+        print("msgscan: no linked objects given -- run it through"
+              " `make -f Makefile.metal msgcheck`, which passes BENCH_CPUOBJ")
+        return None
     pats = ("metal/*.cpp", "metal/*.inc", "metal/*.h", "metal/*.mm")
     files = sorted({f for p in pats for f in glob.glob(os.path.join(root, p))})
     if not files:                       # wrong root: say so before blaming
@@ -54,10 +83,6 @@ def scan(root):
         f = os.path.join(root, nm)
         # Named individually, not globbed: bench/ also holds CUDA-only sources
         # this binary never links, and flagging their messages would be wrong.
-        if not os.path.exists(f):
-            print("msgscan: shared source %s is missing -- the object list in"
-                  " Makefile.metal has moved; fix SHARED here" % nm)
-            return None
         files.append(f)
     files = sorted(set(files))
     bad = []
@@ -93,7 +118,7 @@ def scan(root):
 
 if __name__ == "__main__":
     root = sys.argv[1] if len(sys.argv) > 1 else "."
-    r = scan(root)
+    r = scan(root, sys.argv[2:])
     if r is None:
         sys.exit(1)
     bad, nfiles, stale = r

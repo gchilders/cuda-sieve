@@ -59,6 +59,7 @@ constant bool mtl_bound_13 = (mtl_bound_mask & (1u << 13)) != 0;
 constant bool mtl_bound_14 = (mtl_bound_mask & (1u << 14)) != 0;
 constant bool mtl_bound_15 = (mtl_bound_mask & (1u << 15)) != 0;
 constant bool mtl_bound_16 = (mtl_bound_mask & (1u << 16)) != 0;
+constant bool mtl_bound_17 = (mtl_bound_mask & (1u << 17)) != 0;
 constant bool mtl_bound_18 = (mtl_bound_mask & (1u << 18)) != 0;
 constant bool mtl_bound_25 = (mtl_bound_mask & (1u << 25)) != 0;
 constant bool mtl_bound_26 = (mtl_bound_mask & (1u << 26)) != 0;
@@ -5049,11 +5050,11 @@ kernel void k_apply_16_0_0_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5079,11 +5080,21 @@ kernel void k_apply_16_0_0_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 0, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 0, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_0_1_0_1_0(
@@ -5100,11 +5111,11 @@ kernel void k_apply_16_0_1_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5130,11 +5141,21 @@ kernel void k_apply_16_0_1_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 0, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 0, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_0_0_1_0(
@@ -5151,11 +5172,11 @@ kernel void k_apply_16_1_0_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5181,11 +5202,21 @@ kernel void k_apply_16_1_0_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_0_0_0(
@@ -5202,11 +5233,11 @@ kernel void k_apply_16_1_1_0_0_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5232,11 +5263,21 @@ kernel void k_apply_16_1_1_0_0_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, false, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, false, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_0_0_1(
@@ -5253,11 +5294,11 @@ kernel void k_apply_16_1_1_0_0_1(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5283,11 +5324,21 @@ kernel void k_apply_16_1_1_0_0_1(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, false, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, false, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_0_1_0(
@@ -5304,11 +5355,11 @@ kernel void k_apply_16_1_1_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5334,11 +5385,21 @@ kernel void k_apply_16_1_1_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_0_1_1(
@@ -5355,11 +5416,11 @@ kernel void k_apply_16_1_1_0_1_1(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5385,11 +5446,21 @@ kernel void k_apply_16_1_1_0_1_1(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, false, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, false, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_1_0_0(
@@ -5406,11 +5477,11 @@ kernel void k_apply_16_1_1_1_0_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5436,11 +5507,21 @@ kernel void k_apply_16_1_1_1_0_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, true, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, true, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_1_0_1(
@@ -5457,11 +5538,11 @@ kernel void k_apply_16_1_1_1_0_1(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5487,11 +5568,21 @@ kernel void k_apply_16_1_1_1_0_1(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, true, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, true, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_1_1_0(
@@ -5508,11 +5599,11 @@ kernel void k_apply_16_1_1_1_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5538,11 +5629,21 @@ kernel void k_apply_16_1_1_1_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, true, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, true, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_1_1_1_1(
@@ -5559,11 +5660,11 @@ kernel void k_apply_16_1_1_1_1_1(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5589,11 +5690,21 @@ kernel void k_apply_16_1_1_1_1_1(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 1, true, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 1, true, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_2_0_0_0(
@@ -5610,11 +5721,11 @@ kernel void k_apply_16_1_2_0_0_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5640,11 +5751,21 @@ kernel void k_apply_16_1_2_0_0_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 2, false, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 2, false, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_2_0_1_0(
@@ -5661,11 +5782,11 @@ kernel void k_apply_16_1_2_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5691,11 +5812,21 @@ kernel void k_apply_16_1_2_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 2, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 2, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_2_1_0_0(
@@ -5712,11 +5843,11 @@ kernel void k_apply_16_1_2_1_0_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5742,11 +5873,21 @@ kernel void k_apply_16_1_2_1_0_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 2, true, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 2, true, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_16_1_2_1_1_0(
@@ -5763,11 +5904,11 @@ kernel void k_apply_16_1_2_1_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5793,11 +5934,21 @@ kernel void k_apply_16_1_2_1_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<16, 1, 2, true, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<16, 1, 2, true, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_8_0_0_0_1_0(
@@ -5814,11 +5965,11 @@ kernel void k_apply_8_0_0_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5844,11 +5995,21 @@ kernel void k_apply_8_0_0_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<8, 0, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<8, 0, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_8_0_1_0_1_0(
@@ -5865,11 +6026,11 @@ kernel void k_apply_8_0_1_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5895,11 +6056,21 @@ kernel void k_apply_8_0_1_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<8, 0, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<8, 0, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_8_1_0_0_1_0(
@@ -5916,11 +6087,11 @@ kernel void k_apply_8_1_0_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5946,11 +6117,21 @@ kernel void k_apply_8_1_0_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<8, 1, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<8, 1, 0, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_8_1_1_0_1_0(
@@ -5967,11 +6148,11 @@ kernel void k_apply_8_1_1_0_1_0(
     device uint32_t * nsurv [[buffer(10)]],
     device uint16_t * dbg_cells [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &dbg_region [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -5997,11 +6178,21 @@ kernel void k_apply_8_1_1_0_1_0(
     if (mtl_bound_9) dump_opt = dump;
     device uint16_t * dbg_cells_opt = nullptr;
     if (mtl_bound_11) dbg_cells_opt = dbg_cells;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
     device uint32_t * probe_out_opt = nullptr;
     if (mtl_bound_25) probe_out_opt = probe_out;
     device uint32_t * survbits_opt = nullptr;
     if (mtl_bound_26) survbits_opt = survbits;
-    k_apply_body<8, 1, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_body<8, 1, 1, false, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, dump_opt, nsurv, dbg_cells_opt, dbg_region, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, probe_out_opt, survbits_opt, not_both_even, sieve_skip, j_base, _tail.ngate, _tail.rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -6097,11 +6288,11 @@ kernel void k_apply_ovf_dense_0_0(
     constant uint32_t &THRESH [[buffer(10)]],
     constant uint32_t &tconst [[buffer(11)]],
     device uint32_t * nsurv [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -6122,7 +6313,17 @@ kernel void k_apply_ovf_dense_0_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_apply_ovf_dense_body<false, false>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
+    k_apply_ovf_dense_body<false, false>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_ovf_dense_0_1(
@@ -6139,11 +6340,11 @@ kernel void k_apply_ovf_dense_0_1(
     constant uint32_t &THRESH [[buffer(10)]],
     constant uint32_t &tconst [[buffer(11)]],
     device uint32_t * nsurv [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -6164,7 +6365,17 @@ kernel void k_apply_ovf_dense_0_1(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_apply_ovf_dense_body<false, true>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
+    k_apply_ovf_dense_body<false, true>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_ovf_dense_1_0(
@@ -6181,11 +6392,11 @@ kernel void k_apply_ovf_dense_1_0(
     constant uint32_t &THRESH [[buffer(10)]],
     constant uint32_t &tconst [[buffer(11)]],
     device uint32_t * nsurv [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -6206,7 +6417,17 @@ kernel void k_apply_ovf_dense_1_0(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_apply_ovf_dense_body<true, false>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
+    k_apply_ovf_dense_body<true, false>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_ovf_dense_1_1(
@@ -6223,11 +6444,11 @@ kernel void k_apply_ovf_dense_1_1(
     constant uint32_t &THRESH [[buffer(10)]],
     constant uint32_t &tconst [[buffer(11)]],
     device uint32_t * nsurv [[buffer(12)]],
-    device const uint32_t * sp [[buffer(13)]],
-    device const uint32_t * srt [[buffer(14)]],
-    device const uint32_t * sg [[buffer(15)]],
-    device const uint16_t * slp [[buffer(16)]],
-    device const uint32_t * smag [[buffer(17)]],
+    device const uint32_t * sp [[buffer(13), function_constant(mtl_bound_13)]],
+    device const uint32_t * srt [[buffer(14), function_constant(mtl_bound_14)]],
+    device const uint32_t * sg [[buffer(15), function_constant(mtl_bound_15)]],
+    device const uint16_t * slp [[buffer(16), function_constant(mtl_bound_16)]],
+    device const uint32_t * smag [[buffer(17), function_constant(mtl_bound_17)]],
     constant uint32_t &nsmall [[buffer(18)]],
     constant uint32_t &nblk [[buffer(19)]],
     constant uint32_t &nwrp [[buffer(20)]],
@@ -6248,7 +6469,17 @@ kernel void k_apply_ovf_dense_1_1(
     uint _bdim [[threads_per_threadgroup]],
     uint _gdim [[threadgroups_per_grid]])
 {
-    k_apply_ovf_dense_body<true, true>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp, srt, sg, slp, smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_13) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_14) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_15) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_16) slp_opt = slp;
+    device const uint32_t * smag_opt = nullptr;
+    if (mtl_bound_17) smag_opt = smag;
+    k_apply_ovf_dense_body<true, true>(d_novf, d_ovf_rows, nrows_per_blk, buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, tconst, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, nfold, ntab, survbits, not_both_even, sieve_skip, j_base, ngate, rec_shift, sm, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 
@@ -6774,10 +7005,10 @@ kernel void k_apply_sparse_1_9728_0_0(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -6807,9 +7038,17 @@ kernel void k_apply_sparse_1_9728_0_0(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, false, false> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<1, 9728, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<1, 9728, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_1_9728_0_1(
@@ -6822,10 +7061,10 @@ kernel void k_apply_sparse_1_9728_0_1(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -6855,9 +7094,17 @@ kernel void k_apply_sparse_1_9728_0_1(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, false, true> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<1, 9728, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<1, 9728, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_1_9728_1_0(
@@ -6870,10 +7117,10 @@ kernel void k_apply_sparse_1_9728_1_0(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -6903,9 +7150,17 @@ kernel void k_apply_sparse_1_9728_1_0(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, true, false> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<1, 9728, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<1, 9728, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_1_9728_1_1(
@@ -6918,10 +7173,10 @@ kernel void k_apply_sparse_1_9728_1_1(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -6951,9 +7206,17 @@ kernel void k_apply_sparse_1_9728_1_1(
     threadgroup uint32_t s_ntiny[1];
     threadgroup uint32_t s_base_add[1];
     threadgroup k_apply_sparse_s_buf_tg<1, 9728, true, true> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<1, 9728, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<1, 9728, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_0_0(
@@ -6966,10 +7229,10 @@ kernel void k_apply_sparse_2_3328_0_0(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -6999,9 +7262,17 @@ kernel void k_apply_sparse_2_3328_0_0(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, false, false> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<2, 3328, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<2, 3328, false, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_0_1(
@@ -7014,10 +7285,10 @@ kernel void k_apply_sparse_2_3328_0_1(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -7047,9 +7318,17 @@ kernel void k_apply_sparse_2_3328_0_1(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, false, true> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<2, 3328, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<2, 3328, false, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_1_0(
@@ -7062,10 +7341,10 @@ kernel void k_apply_sparse_2_3328_1_0(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -7095,9 +7374,17 @@ kernel void k_apply_sparse_2_3328_1_0(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, true, false> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<2, 3328, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<2, 3328, true, false>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_apply_sparse_2_3328_1_1(
@@ -7110,10 +7397,10 @@ kernel void k_apply_sparse_2_3328_1_1(
     constant uint32_t &CINIT [[buffer(6)]],
     constant uint32_t &THRESH [[buffer(7)]],
     device uint32_t * nsurv [[buffer(8)]],
-    device const uint32_t * sp [[buffer(9)]],
-    device const uint32_t * srt [[buffer(10)]],
-    device const uint32_t * sg [[buffer(11)]],
-    device const uint16_t * slp [[buffer(12)]],
+    device const uint32_t * sp [[buffer(9), function_constant(mtl_bound_9)]],
+    device const uint32_t * srt [[buffer(10), function_constant(mtl_bound_10)]],
+    device const uint32_t * sg [[buffer(11), function_constant(mtl_bound_11)]],
+    device const uint16_t * slp [[buffer(12), function_constant(mtl_bound_12)]],
     device const uint32_t * smag [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nsmall [[buffer(14)]],
     constant uint32_t &nblk [[buffer(15)]],
@@ -7143,9 +7430,17 @@ kernel void k_apply_sparse_2_3328_1_1(
     threadgroup uint32_t s_ntiny[2];
     threadgroup uint32_t s_base_add[2];
     threadgroup k_apply_sparse_s_buf_tg<2, 3328, true, true> s_buf;
+    device const uint32_t * sp_opt = nullptr;
+    if (mtl_bound_9) sp_opt = sp;
+    device const uint32_t * srt_opt = nullptr;
+    if (mtl_bound_10) srt_opt = srt;
+    device const uint32_t * sg_opt = nullptr;
+    if (mtl_bound_11) sg_opt = sg;
+    device const uint16_t * slp_opt = nullptr;
+    if (mtl_bound_12) slp_opt = slp;
     device const uint32_t * smag_opt = nullptr;
     if (mtl_bound_13) smag_opt = smag;
-    k_apply_sparse_body<2, 3328, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp, srt, sg, slp, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_apply_sparse_body<2, 3328, true, true>(buckets, cnt, lay, logI, log_region, N, CINIT, THRESH, nsurv, sp_opt, srt_opt, sg_opt, slp_opt, smag_opt, nsmall, nblk, nwrp, nsplit, survbits, not_both_even, sieve_skip, j_base, ngate, d_novf, d_ovf_rows, rec_shift, s_gate, s_rank, s_warp, s_tiny_c0mm, s_tiny_inv, s_tiny_lp, s_ntiny, s_base_add, s_buf, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 

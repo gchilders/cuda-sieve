@@ -43,6 +43,26 @@ else
     echo "  Metal and harmless on CUDA." >&2
     exit 2
 fi
+# Where the Metal port's DEFAULTS differ from upstream's and an arm depends on
+# upstream's, the arm names the setting it needs. Each is empty on CUDA, so
+# the CUDA build runs exactly the arguments it always did.
+#  - --sparse-apply needs --apply-threads 512, upstream's default; Metal's is
+#    192 (measured there) and refuses sparse rather than run it dense.
+#  - --fill-merge needs the row tier, on by default upstream below logI 16;
+#    Metal's --fill-rows default is 0 (measured there), so it is refused.
+#  - --cof-rounds above 24 is refused upstream for every method; Metal allows
+#    ECM up to 1000 (METAL_PORT_PLAN 8m) and keeps 24 for rho, so the rho
+#    bound is tested by naming rho.
+#  - "Unslabbed" means one slab at upstream's region 14 / 32768-region slab
+#    target. Metal's region 13 / 8192-region target plans this q as 8 slabs,
+#    so the arms that need ONE slab (--fill-merge's one launch, the sparse
+#    shape that pins per-slab counts) name it: J is 16384 at logI 15.
+if [ "$IS_METAL" = "1" ]; then
+    SPARSE_EXTRA='--apply-threads 512'; MERGE_EXTRA='--fill-rows 4'; RHO_EXTRA='--cof-rho'
+    ONE_SLAB='--slab-j 16384'
+else
+    SPARSE_EXTRA=''; MERGE_EXTRA=''; RHO_EXTRA=''; ONE_SLAB=''
+fi
 
 PIN="--allowance 101.6 --allowance0 68.1"
 # --no-slab-calib: bench measures its slab plan at startup (slabcal.cuh), so
@@ -257,14 +277,16 @@ expect_refused "tier cuts with no small sieve" --no-smallsieve --ss-block-cut 40
 # positions k_intersect_compact rejects, so neither may change a relation
 # (RESULTS findings 148, 150). A cut and block that are not the defaults go
 # through the block interleave differently: it once lost the last row block.
-FC="--cofactor --cof-rho --cof-rounds 2 --cof-budget 65536"
+FC="--cofactor --cof-rho --cof-rounds 2 --cof-budget 65536 $ONE_SLAB"
 run $FC --no-fill-merge --no-fill-skip57 --relations $TMP/f0.txt >/dev/null || true
 for arm in "--fill-merge" "--fill-merge --fill-merge-cut 32 --fill-threads 64" \
            "--fill-merge --fill-merge-cut 5 --fill-threads 256" "--fill-skip57" \
            "--fill-merge --fill-skip57"; do
     rm -f $TMP/f1.txt $TMP/f1.txt.*
     name=$(echo "$arm" | sed 's/--fill-//g; s/--//g' | cut -c1-34)
-    if ! run $FC $arm --relations $TMP/f1.txt >$TMP/fo; then
+    case "$arm" in *--fill-merge*) aextra=$MERGE_EXTRA ;; *) aextra= ;; esac
+    # shellcheck disable=SC2086
+    if ! run $FC $arm $aextra --relations $TMP/f1.txt >$TMP/fo; then
         printf 'FAIL   %-34s exited nonzero\n' "$name"; fail=1
     elif ! { [ -s $TMP/f0.txt ] && cmp -s $TMP/f0.txt $TMP/f1.txt; }; then
         printf 'FAIL   %-34s relations differ\n' "$name"; fail=1
@@ -428,12 +450,12 @@ else
 fi
 # Guarded: under set -e a sort of a file a refused run never wrote would end
 # the suite here with no FAIL line.
-n0=$(wc -l < $TMP/ab0.txt 2>/dev/null || echo 0)
-n1=$(wc -l < $TMP/ab1.txt 2>/dev/null || echo 0)
+n0=$(wc -l < $TMP/ab0.txt 2>/dev/null | tr -d ' ' || echo 0)   # BSD wc pads
+n1=$(wc -l < $TMP/ab1.txt 2>/dev/null | tr -d ' ' || echo 0)
 extra=missing
 if [ -s $TMP/ab0.txt ] && [ -s $TMP/ab1.txt ]; then
     sort $TMP/ab0.txt > $TMP/ab0.s; sort $TMP/ab1.txt > $TMP/ab1.s
-    extra=$(comm -23 $TMP/ab1.s $TMP/ab0.s | wc -l)
+    extra=$(comm -23 $TMP/ab1.s $TMP/ab0.s | wc -l | tr -d ' ')
 fi
 abn=$(printf '%s\n' "$out" | grep -c 'left by the abort rule *1507 ' || true)
 if [ "$n0" = "23" ] && [ "$n1" = "13" ] && [ "$extra" = "0" ] && [ "$abn" = "1" ]; then
@@ -680,7 +702,8 @@ fi
 # --cof-rho: the budget is validated only when a side runs rho, and since
 # finding 125 AUTO runs ECM on both.
 expect_refused "zero rho budget"              --cofactor --cof-rho --cof-budget 0
-expect_refused "rho rounds overflowing shift" --cofactor --cof-rounds 40
+# shellcheck disable=SC2086
+expect_refused "rho rounds overflowing shift" --cofactor $RHO_EXTRA --cof-rounds 40
 expect_refused "lambda in the typo window"    --cofactor --lambda1 0.01
 expect_refused "lambda absurdly large"        --cofactor --lambda1 99
 # 0 is the documented "use CADO's automatic" sentinel and must stay legal.
@@ -851,10 +874,11 @@ for shape_spec in \
     IFS='|' read -r shape sjarg want want_a want_1 want_2 <<EOF
 $shape_spec
 EOF
+    [ -z "$sjarg" ] && sjarg=$ONE_SLAB   # the "unslabbed" shape: one slab
     run --cofactor $sjarg --no-sparse-apply                     --relations $TMP/sp0.txt > $TMP/sp0.out || true
-    run --cofactor $sjarg --sparse-apply                        --relations $TMP/spa.txt > $TMP/spa.out || true
-    run --cofactor $sjarg --sparse-apply --sparse-apply-rows 1  --relations $TMP/sp1.txt > $TMP/sp1.out || true
-    run --cofactor $sjarg --sparse-apply --sparse-apply-rows 2  --relations $TMP/sp2.txt > $TMP/sp2.out || true
+    run --cofactor $sjarg --sparse-apply $SPARSE_EXTRA                        --relations $TMP/spa.txt > $TMP/spa.out || true
+    run --cofactor $sjarg --sparse-apply $SPARSE_EXTRA --sparse-apply-rows 1  --relations $TMP/sp1.txt > $TMP/sp1.out || true
+    run --cofactor $sjarg --sparse-apply $SPARSE_EXTRA --sparse-apply-rows 2  --relations $TMP/sp2.txt > $TMP/sp2.out || true
     n0=$(grep 'total relations' $TMP/sp0.out | tail -1 | awk '{print $NF}') || true
     na=$(grep 'total relations' $TMP/spa.out | tail -1 | awk '{print $NF}') || true
     n1=$(grep 'total relations' $TMP/sp1.out | tail -1 | awk '{print $NF}') || true
@@ -884,9 +908,9 @@ done
 ./bench --pipeline --cadofb $FB --poly $POLY $Q --J 512 --allowance 128 --allowance0 68.1 \
     --no-sparse-apply                    --candidates $TMP/ov0.cand --relations $TMP/ov0.txt > $TMP/ov0.out 2>&1 || true
 ./bench --pipeline --cadofb $FB --poly $POLY $Q --J 512 --allowance 128 --allowance0 68.1 \
-    --sparse-apply --sparse-apply-rows 1 --candidates $TMP/ov1.cand --relations $TMP/ov1.txt > $TMP/ov1.out 2>&1 || true
+    --sparse-apply $SPARSE_EXTRA --sparse-apply-rows 1 --candidates $TMP/ov1.cand --relations $TMP/ov1.txt > $TMP/ov1.out 2>&1 || true
 ./bench --pipeline --cadofb $FB --poly $POLY $Q --J 512 --allowance 128 --allowance0 68.1 \
-    --sparse-apply --sparse-apply-rows 2 --candidates $TMP/ov2.cand --relations $TMP/ov2.txt > $TMP/ov2.out 2>&1 || true
+    --sparse-apply $SPARSE_EXTRA --sparse-apply-rows 2 --candidates $TMP/ov2.cand --relations $TMP/ov2.txt > $TMP/ov2.out 2>&1 || true
 ov1=$(grep -- '--sparse-apply used' $TMP/ov1.out | sed -n 's/.*dense fallback: \([0-9]*\) block.*/\1/p') || true
 ov2=$(grep -- '--sparse-apply used' $TMP/ov2.out | sed -n 's/.*dense fallback: \([0-9]*\) block.*/\1/p') || true
 if [ -s $TMP/ov0.cand ] && [ -s $TMP/ov0.txt ] &&
@@ -1045,7 +1069,7 @@ C135="--pipeline --cofactor --poly ../oracle/c135.job --logI 13 --J 4096 --regio
 if ./bench $C135 --relations $TMP/row0.txt > $TMP/row0.out 2>&1; then
     got=$(grep -vc '^#' $TMP/row0.txt || true)
     nab=$(grep -c '^43551,2:' $TMP/row0.txt || true)
-    ndup=$(grep -v '^#' $TMP/row0.txt | sort | uniq -d | wc -l)
+    ndup=$(grep -v '^#' $TMP/row0.txt | sort | uniq -d | wc -l | tr -d ' ')   # BSD wc pads
     if ./bench --poly ../oracle/c135.job --check-relations $TMP/row0.txt > $TMP/row0.chk 2>&1; then chk=ok; else chk=FAIL; fi
     if [ "$got" = "$ROW0_WANT" ] && [ "$nab" = 0 ] && [ "$ndup" = 0 ] && [ $chk = ok ]; then
         printf 'PASS   %-34s %s relations, none on row 0, all prime\n' "row 0 dropped (c135, finding 156)" "$got"
@@ -1102,7 +1126,19 @@ fi
 # --norm interp on unsupported shapes is refused), with --norm horner restoring
 # exact Horner. Explicit --norm interp arms exercise the kernel on untimed
 # cards too; the bare default arm checks whichever default this card takes.
-out=$(run --cofactor --relations $TMP/interp_def.txt || true)
+# The launch shapes these arms need are upstream's geometry (region 14,
+# --apply-threads 512). The Metal port's are region 13 and 192, where 192 is
+# NOT an interp shape (8192 cells over 6 warps) and 256 IS one. So on Metal
+# the bare-default arm names 512, to reach "this card's default"; the
+# fallback arm runs at the port's own default, which is the unsupported
+# shape; and explicit interp names 512 rather than be refused.
+if [ "$IS_METAL" = "1" ]; then
+    NORM_DEF='--apply-threads 512'; NORM_FB=''; NORM_EXP='--apply-threads 512'
+else
+    NORM_DEF=''; NORM_FB='--apply-threads 256'; NORM_EXP=''
+fi
+# shellcheck disable=SC2086
+out=$(run --cofactor $NORM_DEF --relations $TMP/interp_def.txt || true)
 ni_rel=$(grep -vc '^#' $TMP/interp_def.txt 2>/dev/null || true)
 if [ -s $TMP/interp_def.txt ] && [ "$ni_rel" = "37" ] &&
    printf '%s\n' "$out" | grep -qE -- "--norm (interp:.*; this card's default\)|horner:.*this card's default)" &&
@@ -1111,7 +1147,8 @@ if [ -s $TMP/interp_def.txt ] && [ "$ni_rel" = "37" ] &&
 else
     printf 'FAIL   %-34s rels=%s\n' "--norm default (unslabbed)" "${ni_rel:-0}"; fail=1
 fi
-out=$(run --cofactor --norm interp --slab-j 4096 --relations $TMP/interp_sl.txt || true)
+# shellcheck disable=SC2086
+out=$(run --cofactor --norm interp --slab-j 4096 $NORM_EXP --relations $TMP/interp_sl.txt || true)
 ni_sl=$(grep -vc '^#' $TMP/interp_sl.txt 2>/dev/null || true)
 if [ -s $TMP/interp_sl.txt ] && [ "$ni_sl" = "37" ] &&
    printf '%s\n' "$out" | grep -q -- '--norm interp:' &&
@@ -1129,7 +1166,8 @@ if [ -s $TMP/horner.txt ] && [ "$nh_rel" = "37" ] &&
 else
     printf 'FAIL   %-34s rels=%s\n' "--norm horner (explicit opt-out)" "${nh_rel:-0}"; fail=1
 fi
-out=$(run --cofactor --apply-threads 256 --relations $TMP/interp_fb.txt || true)
+# shellcheck disable=SC2086
+out=$(run --cofactor $NORM_FB --relations $TMP/interp_fb.txt || true)
 nfb_rel=$(grep -vc '^#' $TMP/interp_fb.txt 2>/dev/null || true)
 if [ -s $TMP/interp_fb.txt ] && [ "$nfb_rel" = "37" ] &&
    printf '%s\n' "$out" | grep -q -- '--norm horner:.*default interp needs' &&

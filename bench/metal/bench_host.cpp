@@ -18,16 +18,6 @@
 #include "td.cuh"
 #include "metal/metal_rt.h"
 #include "metal/td_host.h"
-
-/* Launch-shape constants defined inside the device region above, which
- * the host half reads. Lifted by name from bench_kernels.cu. */
-#define SS_BLOCK_CUT   64u
-#define SS_WARP_CUT  1024u
-#define L1_NBUF   128
-#define L1_CAP     64        /* uint32 slots = 256 B; 128*64*4 = 32 KB static smem */
-#define L2_NBUF 128
-#define L2_CAP   64
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,28 +32,6 @@
 static double host_ms(void)
 {
     return bench_monotonic_ms();
-}
-
-static void report_slice_build_error(void)
-{
-    if (errno == EOVERFLOW)
-        fprintf(stderr, "fb_build_slices: factor base requires more than"
-                " 65,536 slices; bucket records carry only a 16-bit slice ID\n");
-    else if (errno == EINVAL)
-        fprintf(stderr, "fb_build_slices: empty factor base or missing log table\n");
-    else
-        perror("fb_build_slices");
-}
-
-/* CUDA asks the driver for cudaDevAttrMaxGridDimX. Metal publishes no grid
- * ceiling of its own -- dispatchThreadgroups takes an NSUInteger -- so the
- * shim reports an honest 32-bit-safe bound through mtlGetDeviceProperties. */
-static int mtl_grid_dim_x(int *out)
-{
-    mtlDeviceProp p;
-    if (mtlGetDeviceProperties(&p, 0) != mtlSuccess) return -1;
-    *out = p.maxGridSize[0];
-    return 0;
 }
 
 static int mtl_check_impl(mtlError_t err, const char *expr,
@@ -81,48 +49,380 @@ static int mtl_check_impl(mtlError_t err, const char *expr,
 /* The maximum opt-in dynamic shared memory is a property of the selected
  * device, not of a CUDA architecture family.  Query it at runtime so cards
  * such as A100/H100 can use larger legal regions while cards with a smaller
- * limit are rejected before cudaFuncSetAttribute()/launch. */
-static int mtl_optin_smem_limit(size_t *out)
+ * limit are rejected before mtlFuncSetAttribute()/launch. */
+static int cuda_optin_smem_limit(size_t *out)
 {
-    /* CUDA asks for cudaDevAttrMaxSharedMemoryPerBlockOptin. Metal's
-     * equivalent is maxThreadgroupMemoryLength, and there is no separate
-     * opt-in tier: 32 KB on Apple silicon against CUDA's ~100 KB, which is
-     * what forces log_region <= 13 (plan section 5.1). */
-    mtlDeviceProp p;
-    if (mtlGetDeviceProperties(&p, 0) != mtlSuccess) return -1;
-    *out = p.sharedMemPerBlock;
+    int dev = 0, lim = 0;
+    if (!out) return -1;
+    if (CUDA_CHECKED(mtlGetDevice(&dev))) return -1;
+    if (CUDA_CHECKED(mtlDeviceGetAttribute(
+            &lim, mtlDevAttrMaxSharedMemoryPerBlockOptin, dev))) return -1;
+    if (lim <= 0) {
+        fprintf(stderr,
+                "Metal device %d reported an invalid threadgroup-memory limit"
+                " of %d B\n", dev, lim);
+        return -1;
+    }
+    *out = (size_t)lim;
     return 0;
 }
 
-/* ---- stage T: root transform + plattice reduction --------------------- */
+/* device code: see the metallib */
 
-/* The transform runs through pl_transform_enc, not pl_transform, for three
- * reasons that all bite on CADO's factor base and none of which bite on
- * GGNFS's:
- *   - a projective entry (root >= q) must keep its reciprocal, and the affine
- *     formula would reduce it to a bogus affine root instead;
- *   - q = 2^15 sits exactly at the default bkthresh, so an EVEN modulus
- *     reaches this kernel, and binary-Euclid pl_invmod cannot invert mod 2^k;
- *   - raising -maxbits puts odd prime powers here, where a non-invertible
- *     denominator makes binary Euclid spin forever ON THE DEVICE.
- * pl_transform_enc handles all three; the first two are wrong answers and the
- * third is a hang, so none of them would have shown up as a failed gate.
- *
- * What is still not expressible is g > 1: hits confined to every g-th row,
- * which is not a plat_t walk. Those emit an empty walk, and the kernel
- * accumulates the number of positions thereby dropped so the loss is a printed
- * number rather than a silence. With the default bkthresh = I >= J it is
- * exactly zero: g > 1 needs q | (rows), and every bucketed q exceeds J. */
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#else
+#endif
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* The tier split, for BOTH callers (the pipeline and run_bench). hsp must be
+ * sorted by modulus; the counts are the leading runs below each cut, which is
+ * what sieve_small's packing relies on: every e < nblk has m < the block cut
+ * <= SS_BLOCK_CUT_MAX and every e < nwrp has m < the warp cut <=
+ * SS_WARP_CUT_MAX (bench_main checks the flags against those limits). One
+ * copy, so the two callers cannot drift apart and hand the block tier a
+ * modulus its 8-bit fields cannot hold. */
 static inline void ss_tiers(const uint32_t *hsp, uint32_t n,
+                            const bench_cfg_t *cfg,
                             uint32_t *nblk, uint32_t *nwrp)
 {
+    const uint32_t bcut = ss_block_cut(cfg), wcut = ss_warp_cut(cfg);
     uint32_t b = 0, w = 0;
-    while (b < n && hsp[b] < SS_BLOCK_CUT) b++;
+    while (b < n && hsp[b] < bcut) b++;
     w = b;
-    while (w < n && hsp[w] < SS_WARP_CUT) w++;
+    while (w < n && hsp[w] < wcut) w++;
     *nblk = b; *nwrp = w;
 }
+static_assert(SS_BLOCK_CUT_MIN <= SS_BLOCK_CUT_DEFAULT && SS_BLOCK_CUT_DEFAULT <= SS_BLOCK_CUT_MAX
+              && SS_BLOCK_CUT_DEFAULT < SS_WARP_CUT_DEFAULT && SS_WARP_CUT_DEFAULT <= SS_WARP_CUT_MAX,
+              "the default cuts must pass bench_main's checks on the flags: a 0 in cfg"
+              " resolves to them unchecked, and ss_tiers trusts what it gets");
 
+/* --tiny-fold (STATUS 8b stage A, finding 129): the moduli whose hits are one constant
+ * word per thread. In k_apply's init loop thread tid writes the cells
+ * CPW*tid + c + k*CPW*nth, so an entry whose step in a row divides CPW*nth
+ * meets the same cells of every word that thread writes. A power of two up to
+ * 32 has step m in every row (an even modulus keeps its step under
+ * --sieve-skip), and m == 1 has step 1, or 2 in a skipped even row; nth is a
+ * multiple of 32 and CPW >= 2, so 64 divides CPW*nth and every such step does. */
+#define SS_FOLD_MAX 32u
+static_assert(SS_FOLD_MAX < SS_BLOCK_CUT_MIN,
+              "every folded modulus must sit in the block tier's leading run, or"
+              " the warp tier walks entries k_apply already added (nfold > nblk)");
+static inline int ss_folds(uint32_t m)
+{
+    return m <= SS_FOLD_MAX && !(m & (m - 1u));
+}
+
+/* --tiny-table (STATUS 8b stage B, finding 131): moduli 3, 5, 9 and 7, whose
+ * hits k_apply's init adds from two periodic tables of 32-bit words it builds
+ * per region beside the cells: table A (45 words) for m in {3, 5, 9}, table B
+ * (7 words) for m == 7. Every step such an entry can have in a row -- m, or
+ * 2m in a --sieve-skip even row: 3, 5, 9, 6, 10, 18 and 7, 14 -- divides
+ * CPW*45 or CPW*7, so init's word w meets the cells of table words w % 45 and
+ * w % 7. 208 B of the 256 B the cells leave at --region 14, so 48 B remain
+ * (k_apply's comment); 9 is in because it fits, 25, 27 and 49 would not. */
+#define SS_TAB_A_WORDS 45u
+#define SS_TAB_B_WORDS 7u
+#define SS_TAB_WORDS   (SS_TAB_A_WORDS + SS_TAB_B_WORDS)
+
+/* Which table a modulus goes to: 0 = A, 1 = B, -1 = not tabled. The one
+ * definition both the host's ss_tabled and the device's build read. */
+constexpr int ss_tab_of(uint32_t m)
+{
+    return (m == 3u || m == 5u || m == 9u) ? 0 : (m == 7u) ? 1 : -1;
+}
+/* Every tabled m must sit in the block tier's leading run, and its table's
+ * period must cover every step it can take -- m, or 2m in a --sieve-skip even
+ * row. CPW >= 2, so 2 * words cells is the smallest period; larger CPW are
+ * multiples. Checked over every m below 2 * SS_BLOCK_CUT_MAX, far past any
+ * modulus a table could hold, so adding one to ss_tab_of that its table
+ * cannot hold (25, 27, 49: finding 131's review) fails to compile. The bound
+ * stays small on purpose: build_windows.bat compiles this file with cl.exe
+ * as nvcc's host compiler, and MSVC stops constexpr evaluation at 100,000
+ * steps by default, which a loop to SS_WARP_CUT_MAX would pass. */
+constexpr bool ss_tab_set_ok()
+{
+    for (uint32_t m = 1; m < 2u * SS_BLOCK_CUT_MAX; m++) {
+        const int t = ss_tab_of(m);
+        if (t < 0) continue;
+        if (m >= SS_BLOCK_CUT_MIN) return false;
+        if ((2u * (t ? SS_TAB_B_WORDS : SS_TAB_A_WORDS)) % (2u * m) != 0u) return false;
+    }
+    return true;
+}
+static_assert(ss_tab_set_ok(), "a tabled modulus is outside the block tier, or its"
+              " step (m or 2m) does not divide its table's period");
+static inline int ss_tabled(uint32_t m)
+{
+    return ss_tab_of(m) >= 0;
+}
+
+/* k_apply's dynamic shared memory: the cells, plus --tiny-table's two tables
+ * whenever the caller may hand it ntab > 0. One definition for both callers
+ * (run_bench and pipe_side_init), so they cannot size it differently. */
+static inline size_t k_apply_smem(int log_region, int cellbits, int tables)
+{
+    return ((size_t)1 << log_region) * (size_t)cellbits / 8u +
+           (tables ? (size_t)SS_TAB_WORDS * 4u : 0u);
+}
+
+/* The small-sieve table's order, for BOTH callers' stable sort: by modulus,
+ * with --tiny-fold's entries (ss_folds) first and --tiny-table's (ss_tabled)
+ * next, so k_apply can skip both as leading runs [0, nfold) and
+ * [nfold, nfold + ntab). The rest stay sorted, so ss_tiers' leading runs and
+ * ss_two_step_from see what they saw before (every folded or tabled m is
+ * below SS_BLOCK_CUT_MIN), and the reciprocals are built afterwards by index as
+ * always. Without either it is the plain modulus order. One definition, so
+ * the two callers cannot drift. */
+static inline int ss_group(uint32_t m, int fold, int tab)
+{
+    return (fold && ss_folds(m)) ? 0 : (tab && ss_tabled(m)) ? 1 : 2;
+}
+static inline bool ss_order_before(uint32_t ma, uint32_t mb, int fold, int tab)
+{
+    const int ga = ss_group(ma, fold, tab), gb = ss_group(mb, fold, tab);
+    return ga != gb ? ga < gb : ma < mb;
+}
+
+/* nfold and ntab: the lengths of those leading runs (0 when off). */
+static inline uint32_t ss_fold_count(const uint32_t *hsp, uint32_t n, int fold)
+{
+    uint32_t f = 0;
+    if (fold) while (f < n && ss_folds(hsp[f])) f++;
+    return f;
+}
+/* ntab is 0 unless the tabled entries are worth their cost: init reads two
+ * table words per word whatever they hold, so the tables pay only where the
+ * walk they replace is heavier. Expected hits per position must reach
+ * SS_TAB_MIN_HITS: sum of 1/(m g), times 3/4 under --sieve-skip, which halves
+ * an odd modulus's hits in even rows (every tabled m is odd, and so is its g,
+ * a power of 3, 5 or 7). One root each of 3, 5, 7 and 9 is 0.79 before that
+ * factor -- a rational side, or 2,1147+'s x^7 + 2, where tabling every side
+ * cost apply 2.9% -- so in practice the tables go to algebraic sides with
+ * several roots (c183's side 1: 16 entries, about 1.9 hits per position).
+ * Below it the entries stay where the sort put them and the block tier walks
+ * them like the rest. The tolerance keeps a sum that is exactly the bar from
+ * rounding below it. */
+#define SS_TAB_MIN_HITS 1.0
+static inline uint32_t ss_tab_count(const uint32_t *hsp, const uint32_t *hsg,
+                                    uint32_t n, uint32_t nfold, int tab,
+                                    int sieve_skip)
+{
+    uint32_t t = nfold;
+    double hits = 0;
+    if (tab) while (t < n && ss_tabled(hsp[t])) { hits += 1.0 / ((double)hsp[t] * hsg[t]); t++; }
+    if (sieve_skip) hits *= 0.75;
+    return hits >= SS_TAB_MIN_HITS - 1e-9 ? t - nfold : 0u;
+}
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* Whether k_apply's threshold scan takes its store path, which writes EVERY
+ * survbits word of the regions it covers with a plain store, so a caller
+ * whose launch covers the whole bitmap need not clear it first. One
+ * definition, read by the kernel to pick its path and by the pipeline to
+ * skip the clear, so the two cannot disagree. 16-bit cells take 64 positions
+ * per warp step (two survbits words), 8-bit cells 32. The logI test is the
+ * packed scan's: it computes one row per 64 positions, which is exact only
+ * when 64 aligned positions never straddle a row. */
+template <int CELLBITS>
+inline bool apply_scan_stores(int logI, int log_region,
+                                                           uint32_t nth)
+{
+    const int min_region = (CELLBITS == 16) ? 6 : 5;
+    return log_region >= min_region && (CELLBITS != 16 || logI >= 6)
+        && nth >= 32u && (nth & 31u) == 0u;
+}
+
+/* device code: see the metallib */
+
+
+/* One block owns one bucket region for its entire life: it initialises the
+ * cells to the log-norm bound in shared memory, accumulates every log p that
+ * landed in the region, scans for survivors, and writes only the survivors
+ * back. The region itself never touches global memory in either direction.
+ * That is the structural advantage over CPU las, which must stream the region
+ * through cache.
+ *
+ * Sign convention. GPU atomics are add-only, and a 16-bit half-word subtract
+ * would borrow into its neighbour. So instead of "start at the norm and
+ * subtract logs until small", we start at CINIT - T(x) and add, where
+ * T(x) = log2|F(a,b)| - log2(q) - allowance. A position is a survivor exactly
+ * when its cell reaches CINIT. Identical test, no borrow, no CAS.
+ *
+ * CELLBITS 16 is the doc's recommendation and is exactly correct: an
+ * accumulated log cannot reach 65536. CELLBITS 8 packs four cells per word,
+ * halving the shared memory a region needs -- it is measured here only to
+ * price what correctness costs, since a byte cell overflows into its
+ * neighbour (accumulated logs do exceed 255) and cannot be used for real.
+ */
+/* A polynomial degree as a type, for k_apply's init (finding 144). */
+template <int D> struct deg_c { static constexpr int value = D; };
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* Row 61: sparse warp-tier cutoff shift (wcut = I >> SPARSE_WRP_SHIFT, e.g.
+ * 1024 at I16 -> >=64 hits/row = >=2 iters/lane in warp tier, balancing the
+ * serpentine warp tier against the stripe-0-reversed thread tier with zero
+ * atomics). Clamped to [nwrp, nsplit]. */
+#ifndef SPARSE_WRP_SHIFT
+#define SPARSE_WRP_SHIFT 6
+#endif
+static_assert(SPARSE_WRP_SHIFT >= 1 && SPARSE_WRP_SHIFT <= 16,
+              "SPARSE_WRP_SHIFT must be in [1, 16]");
+
+#ifndef PIPE_TEST_SPARSE_MAX_NS
+#define PIPE_TEST_SPARSE_MAX_NS 0
+#endif
+/* device code: see the metallib */
+
+
+#define L1_NBUF   128
+#define L1_CAP     64        /* uint32 slots = 256 B; 128*64*4 = 32 KB static smem */
+#define L1_RUNMAX   8        /* max positions aggregated per reservation   */
+#define L1_FLUSH  (L1_CAP - L1_RUNMAX)
+/* device code: see the metallib */
+
+
+#define L2_NBUF 128
+#define L2_CAP   64
+/* device code: see the metallib */
+
+
+/* ---- host driver ------------------------------------------------------ */
+
+struct dev_bufs {
+    uint32_t *primes, *roots, *cursor, *overflow, *nproj, *l1, *l1cnt;
+    unsigned long long *nlost;
+    plat_t   *plat;
+    uint8_t  *out;
+    uint8_t  *logp;          /* each entry's log, written into its bucket records */
+    uint32_t *nsurv, *probe;
+    uint16_t *dbg;
+    uint32_t *sp, *srt, *sg;
+    uint32_t *smag;
+    uint16_t *slp;
+    uint8_t  *dumpbuf;
+    uint32_t *survbits;
+};
+
+static float time_kernel(mtlEvent_t a, mtlEvent_t b)
+{ float ms = 0; mtlEventElapsedTime(&ms, a, b); return ms; }
+
+/* device code: see the metallib */
+
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+
+/* Slice cut for LAYOUT B, a harness experiment with its own record format:
+ * the record's high 16 bits hold the offset WITHIN a slice, where production
+ * records hold the prime's log (finding 130). Both differences from how the
+ * production path used to slice are forced by that format:
+ *
+ *  - slices hold at most 65536 entries, because a 16-bit offset can address
+ *    no more. CADO has the same constraint and asserts on it
+ *    (`fb.hpp:356`: size() <= numeric_limits<slice_offset_t>::max()).
+ *  - the slice start indices are kept, because the fill is launched one slice
+ *    at a time and the purge needs them to turn (slice, offset) back into a
+ *    factor-base index.
+ *
+ * The cap is what makes B's segment count ~3x the 39 that the production
+ * path's old 262,144-entry slices made -- see the launch-cost discussion.
+ */
 static uint32_t build_slices_b(const fb_t *fb, uint32_t **starts_out)
 {
     uint32_t ns = 0, k, capacity = 256;
@@ -141,68 +441,26 @@ static uint32_t build_slices_b(const fb_t *fb, uint32_t **starts_out)
     return ns;
 }
 
-/* device code: see metal/bench_kernels.metal and metal/td.metal */
+/* device code: see the metallib */
 
-/* ---- host driver ------------------------------------------------------ */
 
-struct dev_bufs {
-    uint32_t *primes, *roots, *cursor, *overflow, *nproj, *l1, *l1cnt;
-    unsigned long long *nlost;
-    plat_t   *plat;
-    uint8_t  *out;
-    uint16_t *slice, *slice_logp;
-    uint32_t *nsurv, *probe;
-    uint16_t *dbg;
-    uint32_t *sp, *srt, *sg;
-    uint32_t *smag;
-    uint16_t *slp;
-    uint8_t  *dumpbuf;
-    uint32_t *survbits;
-};
+/* device code: see the metallib */
 
-static float time_kernel(mtlEvent_t a, mtlEvent_t b)
-{ float ms = 0; mtlEventElapsedTime(&ms, a, b); return ms; }
 
-/* ---- intersect + primitive filter + compaction ------------------------- *
- *
- * The two per-side survivor bitmaps are ANDed, positions that cannot give a
- * PRIMITIVE (a,b) are dropped, and what remains is compacted into a dense
- * list.
- *
- * PRIMITIVITY TAKES TWO TESTS, NOT ONE. gcd(i,j) != 1 is the obvious one, and
- * for a long time it was the only one, on the reasoning that (a,b) inherits
- * the primitivity of (i,j). It does not: (a,b) = M(i,j) with
- * det M = +-q, and a non-unimodular map can destroy primitivity. Exactly one
- * way, and it is cheap to test -- q | b (equivalently q | a, since a = rho*b
- * mod q on the lattice), which makes (a,b) = q*(a',b').
- *
- * Any OTHER common prime p is already excluded: p | a and p | b with p != q
- * implies (a/p, b/p) is still on the q-lattice, so (i,j) = p*(i',j') and the
- * gcd test catches it. So gcd(a,b) is 1 or q, and `b % q` decides which.
- *
- * These are not rare curiosities on a small-q job. A point with q | a and q | b
- * lies on the plattice line of EVERY root of q, so the sieve subtracts log(q)
- * once per root; when the algebraic polynomial splits completely mod q, that
- * is deg*log(q), which is precisely the q^deg sitting in F(a,b) = q^deg
- * F(a',b'). Both sides then look perfectly smooth and the position sails
- * through to trial division, which confirms the factorisation -- of a relation
- * that is q times a smaller one. msieve rejects them with "error -6"
- * (relation.c: gcd(a,b) != 1). Measured on an SNFS job with
- * F = (x^7-1)/(x-1), alim 3.5M and q from 400009: 154 of 154,810 emitted
- * relations were non-primitive, and every one had q = 1 (mod 7) -- the
- * condition for that F to split completely.
- *
- * The list carries BOTH the sieve index x and the pair (a,b). Emitting only
- * (a,b) would be the natural-looking choice and it is the wrong one: every
- * downstream stage -- resieve under either layout, trial division, the
- * cofactor queue -- is indexed by x, and recovering x from (a,b) means
- * inverting the lattice basis per survivor. x is 4 bytes; keep it.
- *
- * Bit-order note: bit k of word w is position x = 32*w + k, which is the
- * order k_apply writes one word per warp (atomicOr only in its small-region
- * fallback).
- */
-/* device code: see metal/bench_kernels.metal and metal/td.metal */
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+/* device code: see the metallib */
+
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#else
+#endif
+/* device code: see the metallib */
+
 
 /* ======================= trial division, host side ======================= */
 
@@ -242,34 +500,132 @@ static int td_build_poly(tdpoly_t *T, const poly_t *P, int side)
  * For a PRIME modulus the transform's row divisor g can only be 1 or p (it is
  * gcd(D, p)), so p == m*g always holds and the prime never has to be carried
  * separately. */
+/* Band-invariant per-entry constants for td_fill_small: depend only on
+ * fbs->primes[i] and logI, never on the special-q. Built once per band in
+ * pipe_td_init so td_fill_small avoids recomputing 128-bit reciprocals,
+ * Lemire magics and 32-bit odd inverses for every special-q. */
+typedef struct {
+    uint64_t recip;
+    uint32_t cst;
+    uint32_t nc;
+    uint32_t magic;
+    uint32_t sh;
+    uint32_t inv_odd;
+    uint32_t qmax;
+    uint8_t  is_fast;
+} td_pre_t;
+
+static td_pre_t *td_pre_build(const fb_t *fbs, int logI)
+{
+    if (!fbs || !fbs->n) return NULL;
+    td_pre_t *pre = (td_pre_t *)calloc((size_t)fbs->n, sizeof(*pre));
+    if (!pre) return NULL;
+    const uint32_t Ihalf = 1u << (logI - 1);
+    for (uint32_t i = 0; i < fbs->n; i++) {
+        if (FB_ISPOW(fbs, i)) continue;
+        const uint32_t p = fbs->primes[i];
+        pre[i].recip = bn_recip_u32(p);
+        pre[i].cst = Ihalf % p;
+        pre[i].nc = (pre[i].cst == 0u) ? 0u : (p - pre[i].cst);
+        td_magic_build(p, &pre[i].magic, &pre[i].sh);
+        if ((p & 1u) != 0u && p >= 3u && p <= (1u << 30)) {
+            pre[i].is_fast = 1u;
+            pre[i].inv_odd = td_inv_odd32(p);
+            pre[i].qmax = 0xFFFFFFFFu / p;
+        }
+    }
+    return pre;
+}
+
 /* Fills a caller-provided table of at least fbs->n entries. Split out from
  * td_build_small so the pipeline can refill ONE pinned buffer per special-q
- * instead of malloc/free-ing 85 KB on every q of a band. Returns the entry
- * count, or 0 with a message if the m*g invariant fails. */
+ * instead of malloc/free-ing 85 KB on every q of a band. When xf_m/xf_rt/xf_g
+ * are supplied (from pipe_side_prepare_q's raw transform cache), reuses those
+ * transforms instead of recomputing pl_transform_fast; FB_ISPOW prime-power
+ * exclusion is preserved identically. When pre is supplied, reuses the
+ * band-invariant reciprocals and divisibility magics for g == 1 entries.
+ * Returns the entry count, or 0 with a message if the m*g invariant fails. */
 static uint32_t td_fill_small(const fb_t *fbs, const qlat_t *L, int logI,
-                              tdsmall_t *t)
+                              tdsmall_t *t, uint4 *t_fast = NULL,
+                              uint32_t *nfast_out = NULL,
+                              const uint32_t *xf_m = NULL,
+                              const uint32_t *xf_rt = NULL,
+                              const uint32_t *xf_g = NULL,
+                              const td_pre_t *pre = NULL)
 {
     const uint32_t Ihalf = 1u << (logI - 1);
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < fbs->n; i++) {
+    uint32_t nf = 0, ns = 0;
+    const uint32_t cap = fbs->n;
+    static int dump_small = -1;
+    if (dump_small < 0) dump_small = getenv("TD_DUMP_SMALL") ? 1 : 0;
+    for (uint32_t i = 0; i < cap; i++) {
         uint32_t rt, g, m;
         if (FB_ISPOW(fbs, i)) continue;
-        m = pl_transform_enc(fbs->primes[i], fbs->roots[i],
-                             L->a0, L->a1, L->b0, L->b1, &rt, &g);
+        if (xf_m) {
+            m = xf_m[i];
+            rt = xf_rt[i];
+            g = xf_g[i];
+        } else {
+            m = pl_transform_fast(fbs->primes[i], fbs->roots[i],
+                                  L->a0, L->a1, L->b0, L->b1, &rt, &g);
+        }
         if (m * g != fbs->primes[i]) {          /* the invariant above */
             fprintf(stderr, "td_build_small: m*g != p at entry %u"
                             " (p=%u m=%u g=%u)\n", i, fbs->primes[i], m, g);
             return 0;
         }
-        t[n].m = m; t[n].rt = rt; t[n].g = g;
-        t[n].cst = Ihalf % m;
-        t[n].recip = bn_recip_u32(fbs->primes[i]);
-        td_magic_build(m, &t[n].magic, &t[n].sh);
-        n++;
+        tdsmall_t e;
+        if (pre && g == 1u) {
+            const td_pre_t *pe = &pre[i];
+            e.m = m; e.rt = rt; e.g = 1u;
+            e.cst = pe->cst;
+            e.recip = pe->recip;
+            e.magic = pe->magic;
+            e.sh = pe->sh;
+            if (t_fast && pe->is_fast) {
+                t[nf] = e;
+                t_fast[nf] = make_uint4(rt, pe->nc, pe->inv_odd, pe->qmax);
+                nf++;
+            } else if (t_fast) {
+                t[cap - 1u - ns] = e;
+                ns++;
+            } else {
+                t[nf++] = e;
+            }
+        } else {
+            e.m = m; e.rt = rt; e.g = g;
+            e.cst = Ihalf % m;
+            e.recip = pre ? pre[i].recip : bn_recip_u32(fbs->primes[i]);
+            td_magic_build(m, &e.magic, &e.sh);
+            if (t_fast && g == 1u && (m & 1u) != 0u && m >= 3u && m <= (1u << 30)) {
+                t[nf] = e;
+                const uint32_t nc = (e.cst == 0u) ? 0u : (m - e.cst);
+                t_fast[nf] = make_uint4(rt, nc, td_inv_odd32(m), 0xFFFFFFFFu / m);
+                nf++;
+            } else if (t_fast) {
+                t[cap - 1u - ns] = e;
+                ns++;
+            } else {
+                t[nf++] = e;
+            }
+        }
     }
-    if (getenv("TD_DUMP_SMALL")) {
+    if (t_fast && ns) {
+        const uint32_t tail = cap - ns;
+        for (uint32_t k = 0; k < ns / 2u; k++) {
+            tdsmall_t tmp = t[tail + k];
+            t[tail + k] = t[cap - 1u - k];
+            t[cap - 1u - k] = tmp;
+        }
+        if (tail != nf)
+            memmove(t + nf, t + tail, (size_t)ns * sizeof(tdsmall_t));
+    }
+    if (nfast_out) *nfast_out = t_fast ? nf : 0u;
+    const uint32_t n = nf + ns;
+    if (dump_small) {
         uint32_t c2 = 0;
-        fprintf(stderr, "td_fill_small: %u entries from %u fb rows; first 6:", n, fbs->n);
+        fprintf(stderr, "td_fill_small: %u entries (%u fast, %u slow) from %u fb rows; first 6:",
+                n, t_fast ? nf : 0u, ns, fbs->n);
         for (uint32_t i = 0; i < n && i < 6; i++)
             fprintf(stderr, " p=%u(m=%u,g=%u,rt=%u,magic=%u)",
                     t[i].m * t[i].g, t[i].m, t[i].g, t[i].rt, t[i].magic);
@@ -449,10 +805,10 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     ms_rank = 1e30f;
     for (int rep = 0; rep < 3; rep++) {
         mtlEventRecord(t0);
-        MTL_LAUNCH(k_group_counts, blocks, threads, 0, 0, d_two, ngroup, d_cnt);
-        MTL_LAUNCH(k_scan_pass1, nb, TD_SCAN_BLK, 0, 0, d_cnt, ngroup, d_gbase, d_bsum);
-        MTL_LAUNCH(k_scan_pass2, 1, 1024, 0, 0, d_bsum, nb);
-        MTL_LAUNCH(k_scan_pass3, nb, TD_SCAN_BLK, 0, 0, d_gbase, ngroup, d_bsum);
+        MTL_LAUNCH_NAMED("k_group_counts", blocks, threads, 0, 0, d_two, ngroup, d_cnt);
+        MTL_LAUNCH_NAMED("k_scan_pass1", nb, TD_SCAN_BLK, 0, 0, d_cnt, ngroup, d_gbase, d_bsum);
+        MTL_LAUNCH_NAMED("k_scan_pass2", 1, 1024, 0, 0, d_bsum, nb);
+        MTL_LAUNCH_NAMED("k_scan_pass3", nb, TD_SCAN_BLK, 0, 0, d_gbase, ngroup, d_bsum);
         mtlEventRecord(t1);
         CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
         { float t = time_kernel(t0, t1); if (t < ms_rank) ms_rank = t; }
@@ -473,7 +829,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     ms_emit = 1e30f;
     for (int rep = 0; rep < 3; rep++) {
         mtlEventRecord(t0);
-        MTL_LAUNCH(k_emit_ranked_0, blocks, threads, 0, 0, d_two, d_gbase, nbitword, cfg->logI, L->a0, L->a1, L->b0, L->b1, d_x, d_a, d_b, n, 0u);
+        MTL_LAUNCH_NAMED(mtlKernelName("k_emit_ranked", {(long)(false)}), blocks, threads, 0, 0, d_two, d_gbase, nbitword, cfg->logI, L->a0, L->a1, L->b0, L->b1, d_x, d_a, d_b, n, 0u);
         mtlEventRecord(t1);
         CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
         { float t = time_kernel(t0, t1); if (t < ms_emit) ms_emit = t; }
@@ -486,7 +842,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     CK(mtlMalloc(&d_ovf, 8));
     mtlEventRecord(t0);
     CK(mtlMemset(d_sum, 0, (size_t)nsumword * 4));
-    MTL_LAUNCH(k_build_summary, blocks, threads, 0, 0, d_two, nbitword, d_sum);
+    MTL_LAUNCH_NAMED("k_build_summary", blocks, threads, 0, 0, d_two, nbitword, d_sum);
     mtlEventRecord(t1);
     CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
     ms_sum = time_kernel(t0, t1);
@@ -522,17 +878,17 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
             float best = 1e30f;
             uint32_t mism = 0;
             if (!nsw) continue;
-            MTL_LAUNCH(k_build_summary_g, blocks, threads, 0, 0, d_two, nbitword, wper, d_sum);
+            MTL_LAUNCH_NAMED("k_build_summary_g", blocks, threads, 0, 0, d_two, nbitword, wper, d_sum);
             CK(mtlDeviceSynchronize()); CK(mtlGetLastError());
             for (int rep = 0; rep < 3; rep++) {
                 CK(mtlMemset(d_pcnt, 0, (size_t)n * 4));
                 CK(mtlMemset(d_ovf, 0, 8));
                 mtlEventRecord(t0);
                 switch (U) {
-                case 1: MTL_LAUNCH(k_resieve_scatter_1_0, blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
-                case 2: MTL_LAUNCH(k_resieve_scatter_2_0, blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
-                case 4: MTL_LAUNCH(k_resieve_scatter_4_0, blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
-                default: MTL_LAUNCH(k_resieve_scatter_8_0, blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
+                case 1: MTL_LAUNCH_NAMED(mtlKernelName("k_resieve_scatter", {(long)(1), (long)(false)}), blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
+                case 2: MTL_LAUNCH_NAMED(mtlKernelName("k_resieve_scatter", {(long)(2), (long)(false)}), blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
+                case 4: MTL_LAUNCH_NAMED(mtlKernelName("k_resieve_scatter", {(long)(4), (long)(false)}), blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
+                default: MTL_LAUNCH_NAMED(mtlKernelName("k_resieve_scatter", {(long)(8), (long)(false)}), blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, log_gran, nullptr); break;
                 }
                 mtlEventRecord(t1);
                 CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
@@ -580,10 +936,10 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         }
         free(h_ref);
         /* restore the reference summary and leave a correct scatter behind */
-        MTL_LAUNCH(k_build_summary_g, blocks, threads, 0, 0, d_two, nbitword, 2u, d_sum);
+        MTL_LAUNCH_NAMED("k_build_summary_g", blocks, threads, 0, 0, d_two, nbitword, 2u, d_sum);
         CK(mtlMemset(d_pcnt, 0, (size_t)n * 4));
         CK(mtlMemset(d_ovf, 0, 8));
-        MTL_LAUNCH(k_resieve_scatter_4_0, blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, 6, nullptr);
+        MTL_LAUNCH_NAMED(mtlKernelName("k_resieve_scatter", {(long)(4), (long)(false)}), blocks, threads, 0, 0, d_plat, d_primes, nullptr, fb->n, xmax, cfg->logI, d_sum, d_two, d_gbase, d_plist, d_pcnt, K, d_ovf, 6, nullptr);
         CK(mtlDeviceSynchronize()); CK(mtlGetLastError());
         CK(mtlMemcpy(&hovf, d_ovf, 8, mtlMemcpyDeviceToHost));
     }
@@ -607,7 +963,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
      * full pass overwrites its output. */
     for (int rep = 0; rep < 3; rep++) {
         mtlEventRecord(t0);
-        MTL_LAUNCH(k_td_1_0_0_0, blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, 0u, d_cof, d_cofbits, d_flags, nullptr, nullptr, nullptr, 0, 0u);
+        MTL_LAUNCH_NAMED(mtlKernelName("k_td", {(long)(1), (long)(0), (long)(0), (long)(false)}), blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, 0u, d_cof, d_cofbits, d_flags, nullptr, nullptr, nullptr, 0, 0u);
         mtlEventRecord(t1);
         CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
         { float t = time_kernel(t0, t1); if (t < ms_td_nosm) ms_td_nosm = t; }
@@ -618,7 +974,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     CK(mtlMemset(d_ovf, 0, 8));
     for (int rep = 0; rep < 3; rep++) {
         mtlEventRecord(t0);
-        MTL_LAUNCH(k_td_0_0_0_0, blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, nsm, d_cof, d_cofbits, d_flags, d_ovf, nullptr, nullptr, 0, 0u);
+        MTL_LAUNCH_NAMED(mtlKernelName("k_td", {(long)(0), (long)(0), (long)(0), (long)(false)}), blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, nsm, d_cof, d_cofbits, d_flags, d_ovf, nullptr, nullptr, 0, 0u);
         mtlEventRecord(t1);
         CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
         { float t = time_kernel(t0, t1); if (t < ms_td_nodiv) ms_td_nodiv = t; }
@@ -629,7 +985,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     for (int rep = 0; rep < 3; rep++) {
         CK(mtlMemset(d_flags, 0, 4));
         mtlEventRecord(t0);
-        MTL_LAUNCH(k_td_1_0_0_0, blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, nsm, d_cof, d_cofbits, d_flags, nullptr, nullptr, nullptr, 0, 0u);
+        MTL_LAUNCH_NAMED(mtlKernelName("k_td", {(long)(1), (long)(0), (long)(0), (long)(false)}), blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, nsm, d_cof, d_cofbits, d_flags, nullptr, nullptr, nullptr, 0, 0u);
         mtlEventRecord(t1);
         CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
         { float t = time_kernel(t0, t1); if (t < ms_td) ms_td = t; }
@@ -669,7 +1025,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     if (cfg->emit_cof) {
         CK(mtlMalloc(&d_fac, (size_t)n * TD_FMAX * 4));
         CK(mtlMalloc(&d_faccnt, (size_t)n * 4));
-        MTL_LAUNCH(k_td_1_1_0_0, blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, nsm, d_cof, d_cofbits, d_flags, nullptr, d_fac, d_faccnt, TD_FMAX, 0u);
+        MTL_LAUNCH_NAMED(mtlKernelName("k_td", {(long)(1), (long)(1), (long)(0), (long)(false)}), blocks, threads, 0, 0, d_a, d_b, d_x, nullptr, n, cfg->logI, d_poly, cfg->side == 1 ? (uint32_t)L->q : 0u, d_plist, d_pcnt, K, d_sm, nsm, d_cof, d_cofbits, d_flags, nullptr, d_fac, d_faccnt, TD_FMAX, 0u);
         CK(mtlDeviceSynchronize()); CK(mtlGetLastError());
     }
 
@@ -678,7 +1034,7 @@ static int run_td_stage(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     ms_class = 1e30f;
     for (int rep = 0; rep < 3; rep++) {
         mtlEventRecord(t0);
-        MTL_LAUNCH(k_classify, blocks, threads, 0, 0, d_cof, d_cofbits, d_b, n, cfg->lpb, cfg->mfb, (double)cfg->lim, d_status);
+        MTL_LAUNCH_NAMED("k_classify", blocks, threads, 0, 0, d_cof, d_cofbits, d_b, n, cfg->lpb, cfg->mfb, (double)cfg->lim, d_status);
         mtlEventRecord(t1);
         CK(mtlEventSynchronize(t1)); CK(mtlGetLastError());
         { float t = time_kernel(t0, t1); if (t < ms_class) ms_class = t; }
@@ -870,7 +1226,8 @@ typedef struct {
     uint32_t w, m, magic, sh, ref;
 } td_mod_case_t;
 
-/* device code: see metal/bench_kernels.metal and metal/td.metal */
+/* device code: see the metallib */
+
 
 /* Device half of the reciprocal gate. slabtest calls the same td_mod_magic()
  * source on the CPU; this gate additionally executes the __umulhi branch used
@@ -924,7 +1281,7 @@ typedef struct {
     int32_t  ilo;
 } ss_first_case_t;
 
-/* device code: see metal/bench_kernels.metal */
+/* device code: see the metallib */
 
 
 /* Device gate for ss_first's two magic forms, against the 64-bit fallback's
@@ -1086,7 +1443,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         return -1;
     }
 
-    if (mtl_optin_smem_limit(&optin_smem_limit)) return -1;
+    if (cuda_optin_smem_limit(&optin_smem_limit)) return -1;
 
     size_t freeB = 0, totalB = 0;
     CK(mtlMemGetInfo(&freeB, &totalB));
@@ -1111,28 +1468,29 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
     CK(mtlMemcpy(D.primes, fb->primes, (size_t)fb->n * 4, mtlMemcpyHostToDevice));
     CK(mtlMemcpy(D.roots,  fb->roots,  (size_t)fb->n * 4, mtlMemcpyHostToDevice));
 
-    /* ---- slices: bucket record hint -> log p ---- */
-    uint16_t *hslice = NULL, *hlogp = NULL;
-    uint32_t nslice_pow2 = 1;
-    int32_t nslice_rc = fb_build_slices(fb, &hslice, &hlogp, &nslice_pow2);
-    if (nslice_rc < 0) {
-        report_slice_build_error();
+    /* ---- logs: each bucket record carries its prime's log (finding 130) ---- */
+    if (!fb->logp || !fb->n) {
+        fprintf(stderr, "run_bench: %s\n", fb->n ? "factor base has no log table"
+                : "no bucket-sieved primes (the factor base ends below --bkthresh)");
         mtlFree(D.primes); mtlFree(D.roots); mtlFree(D.plat);
         mtlFree(D.overflow); mtlFree(D.nproj); mtlFree(D.nlost);
         return -1;
     }
-    uint32_t nslice = (uint32_t)nslice_rc;
-    printf("  factor base cut into %u slices (padded to %u), log p in [%u,%u] bits\n",
-           nslice, nslice_pow2, hlogp[0], hlogp[nslice - 1]);
-    CK(mtlMalloc(&D.slice, (size_t)fb->n * 2));
-    CK(mtlMalloc(&D.slice_logp, (size_t)nslice_pow2 * 2));
-    CK(mtlMemcpy(D.slice, hslice, (size_t)fb->n * 2, mtlMemcpyHostToDevice));
-    CK(mtlMemcpy(D.slice_logp, hlogp, (size_t)nslice_pow2 * 2, mtlMemcpyHostToDevice));
+    {
+        uint32_t lo = 255, hi = 0;
+        for (uint32_t k = 0; k < fb->n; k++) {
+            if (fb->logp[k] < lo) lo = fb->logp[k];
+            if (fb->logp[k] > hi) hi = fb->logp[k];
+        }
+        printf("  log p in [%u,%u], carried in each bucket record\n", lo, hi);
+    }
+    CK(mtlMalloc(&D.logp, (size_t)fb->n));
+    CK(mtlMemcpy(D.logp, fb->logp, (size_t)fb->n, mtlMemcpyHostToDevice));
 
     /* ---- small primes: transform on the host (a few thousand entries) and
      * split into the three load-balance tiers. Entries arrive sorted by p, so
      * the tier boundaries are just two indices. ---- */
-    uint32_t nsmall = 0, nblk = 0, nwrp = 0, nsplit = 0;
+    uint32_t nsmall = 0, nblk = 0, nwrp = 0, nsplit = 0, nfold = 0, ntab = 0;
     uint32_t *hsp = NULL, *hsrt = NULL, *hsg = NULL; uint16_t *hslp = NULL;
     uint32_t *hsmag = NULL;
     /* per-q HOST work, billed separately: it is invisible to cudaEvent timing
@@ -1154,7 +1512,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         h_ms_transform = host_ms();
         for (i = 0; i < fbs->n; i++) {
             uint32_t q = fbs->primes[i], r = fbs->roots[i], rt, g, m;
-            m = pl_transform_enc(q, r, L->a0, L->a1, L->b0, L->b1, &rt, &g);
+            m = pl_transform_fast(q, r, L->a0, L->a1, L->b0, L->b1, &rt, &g);
             if (g > 1) nrow++;
             if (r >= q) nprj++;
             hsp[k] = m; hsrt[k] = rt; hsg[k] = g;
@@ -1188,8 +1546,11 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
              * stable, and ties in m are common (many entries share a modulus).
              * Stability keeps the output bit-identical to the old code, which
              * is what makes the bitmap regression test meaningful. */
+            const int fold = cfg->tiny_fold, tab = cfg->tiny_table;
             std::stable_sort(idx, idx + nsmall,
-                             [hsp](uint32_t a, uint32_t b) { return hsp[a] < hsp[b]; });
+                             [hsp, fold, tab](uint32_t a, uint32_t b) {
+                                 return ss_order_before(hsp[a], hsp[b], fold, tab);
+                             });
             for (i = 0; i < nsmall; i++) {
                 uint32_t s = idx[i];
                 tp[i] = hsp[s]; trt[i] = hsrt[s]; tg[i] = hsg[s]; tlp[i] = hslp[s];
@@ -1206,8 +1567,18 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
          * building them earlier would mean permuting them too, for no gain.
          * And after the tiers, because the thread tier's two-step range
          * starts at nsplit and each magic is proved for the form its index
-         * gets (ss_bound_ok). */
-        ss_tiers(hsp, nsmall, &nblk, &nwrp);
+         * gets (ss_bound_ok). The sort put --tiny-fold's and --tiny-table's
+         * entries first, as the pipeline's does, so --verify's cell parity and
+         * the survivor-bitmap gates run the fold and the tables -- all of both
+         * except --sieve-skip's even-row rule: this harness passes sieve_skip
+         * 0, so the even-row branches of ss_fold_word and of the tables (steps
+         * 6, 10, 18, 14 in a table) are covered only by relation-level
+         * identity (abcheck's pipeline cases, the 2,1147+ runs of findings
+         * 129-131); ss_tab_set_ok checks the periods at compile time. The
+         * rule therefore leaves out the 3/4 even-row factor here. */
+        nfold = ss_fold_count(hsp, nsmall, cfg->tiny_fold);
+        ntab = ss_tab_count(hsp, hsg, nsmall, nfold, cfg->tiny_table, 0);
+        ss_tiers(hsp, nsmall, cfg, &nblk, &nwrp);
         nsplit = ss_two_step_from(hsp, nsmall, nwrp, cfg->J, cfg->logI);
         for (i = 0; i < nsmall; i++)
             ss_magic_build(hsp[i],
@@ -1237,8 +1608,14 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
             printf("  small sieve: %u entries (%u block-tier m<%u, %u warp-tier m<%u,"
                    " %u thread-tier), %u with a row divisor, %u projective,"
                    " %.3e updates\n",
-                   nsmall, nblk, SS_BLOCK_CUT, nwrp - nblk, SS_WARP_CUT,
+                   nsmall, nblk, ss_block_cut(cfg), nwrp - nblk, ss_warp_cut(cfg),
                    nsmall - nwrp, nrow, nprj, upd);
+            if (nfold)
+                printf("  --tiny-fold: %u block-tier entries (power-of-two m <= 32)"
+                       " added at init, not walked\n", nfold);
+            if (ntab)
+                printf("  --tiny-table: %u block-tier entries (m = 3, 5, 7, 9)"
+                       " added at init from two tables, not walked\n", ntab);
         }
     }
 
@@ -1267,7 +1644,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
 
     int blocks = cfg->blocks ? cfg->blocks : 48 * 6;
     /* Fill's grid is absolute, not per-SM -- see FILL_BLOCKS_DEFAULT. */
-    const int fblocks = cfg->fill_blocks ? cfg->fill_blocks : FILL_BLOCKS_DEFAULT;
+    const int fblocks = fill_blocks_auto(cfg);
     const int fthreads = cfg->fill_threads ? cfg->fill_threads : FILL_THREADS_DEFAULT;
     float t_trans = 0, t_fill = 0, t_l1 = 0, t_l2 = 0;
 
@@ -1281,13 +1658,13 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
      * different people compared that number across GPUs before anyone noticed
      * it was measuring startup. The memsets follow the warm-up because nproj
      * and nlost are accumulators divided by reps. */
-    MTL_LAUNCH(k_transform_0, blocks, cfg->threads, 0, 0, D.primes, D.roots, D.plat, fb->n, cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1, D.nproj, D.nlost, nullptr, nullptr, 0);
+    MTL_LAUNCH_NAMED(mtlKernelName("k_transform", {(long)(false)}), blocks, cfg->threads, 0, 0, D.primes, D.roots, D.plat, fb->n, cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1, D.nproj, D.nlost, nullptr, nullptr, 0);
     CK(mtlDeviceSynchronize());
     CK(mtlMemset(D.nproj, 0, 4));
     CK(mtlMemset(D.nlost, 0, 8));
     mtlEventRecord(e0);
     for (int rep = 0; rep < cfg->reps; rep++)
-        MTL_LAUNCH(k_transform_0, blocks, cfg->threads, 0, 0, D.primes, D.roots, D.plat, fb->n, cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1, D.nproj, D.nlost, nullptr, nullptr, 0);
+        MTL_LAUNCH_NAMED(mtlKernelName("k_transform", {(long)(false)}), blocks, cfg->threads, 0, 0, D.primes, D.roots, D.plat, fb->n, cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1, D.nproj, D.nlost, nullptr, nullptr, 0);
     mtlEventRecord(e1);
     CK(mtlEventSynchronize(e1));
     CK(mtlGetLastError());
@@ -1311,10 +1688,14 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
 
     uint32_t cap = 0;               /* records per region, set by the fill path */
     if (cfg->fill_mode == FILL_ATOMIC) {
-        cap = (uint32_t)(est / nregion) + 256;
+        cap = (uint32_t)(est / nregion) + BKLAY_MARGIN;
         size_t need = (size_t)nregion * cap * cfg->record_bytes;
         printf("  single-level: %u buckets x cap %u x %d B = %.2f GB\n",
                nregion, cap, cfg->record_bytes, need / 1073741824.0);
+        /* k_fill_atomic and k_apply address a slot in 32 bits (bklay_base) */
+        if (!bklay_fits(bklay_uniform(cap), nregion)) {
+            printf("  SKIP: 2^32 or more bucket slots\n"); return 1;
+        }
         if (need + 64u * 1024 * 1024 > freeB) {
             printf("  SKIP: does not fit in free device memory\n"); return 1;
         }
@@ -1327,11 +1708,11 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
 #define FILL_ONE(GRID, STREAM, PLAT, CUR, OUT, OVF)                          \
     do {                                                                     \
         if (cfg->record_bytes == 2)                                          \
-            MTL_LAUNCH(k_fill_atomic_2_0, (GRID), fthreads, 0, (STREAM), (PLAT), D.slice, fb->n, xmax, cfg->logI, log_region, (CUR), (OUT), cap, (OVF), nullptr, nullptr, 0, 0u, nullptr, 0, 16);                       \
+            MTL_LAUNCH_NAMED(mtlKernelName("k_fill_atomic", {(long)(2), (long)(false), (long)(false), (long)(false)}), (GRID), fthreads, 0, (STREAM), (PLAT), D.logp, fb->n, xmax, cfg->logI, log_region, (CUR), (OUT), bklay_uniform(cap), (OVF), nullptr, nullptr, 0, 0u, nullptr, 0, nullptr, 0, 0, nullptr, 0, nullptr);                       \
         else if (cfg->record_bytes == 4)                                     \
-            MTL_LAUNCH(k_fill_atomic_4_0, (GRID), fthreads, 0, (STREAM), (PLAT), D.slice, fb->n, xmax, cfg->logI, log_region, (CUR), (OUT), cap, (OVF), nullptr, nullptr, 0, 0u, nullptr, 0, 16);                       \
+            MTL_LAUNCH_NAMED(mtlKernelName("k_fill_atomic", {(long)(4), (long)(false), (long)(false), (long)(false)}), (GRID), fthreads, 0, (STREAM), (PLAT), D.logp, fb->n, xmax, cfg->logI, log_region, (CUR), (OUT), bklay_uniform(cap), (OVF), nullptr, nullptr, 0, 0u, nullptr, 0, nullptr, 0, 0, nullptr, 0, nullptr);                       \
         else                                                                 \
-            MTL_LAUNCH(k_fill_atomic_8_0, (GRID), fthreads, 0, (STREAM), (PLAT), D.slice, fb->n, xmax, cfg->logI, log_region, (CUR), (OUT), cap, (OVF), nullptr, nullptr, 0, 0u, nullptr, 0, 16);                       \
+            MTL_LAUNCH_NAMED(mtlKernelName("k_fill_atomic", {(long)(8), (long)(false), (long)(false), (long)(false)}), (GRID), fthreads, 0, (STREAM), (PLAT), D.logp, fb->n, xmax, cfg->logI, log_region, (CUR), (OUT), bklay_uniform(cap), (OVF), nullptr, nullptr, 0, 0u, nullptr, 0, nullptr, 0, 0, nullptr, 0, nullptr);                       \
     } while (0)
 
         mtlEventRecord(e2);
@@ -1379,7 +1760,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
          * WHAT THE WORKSPACES DO AND DO NOT MODEL. Each gets its own plat,
          * cursor and bucket arrays, so the concurrent arm streams N x 42 B per
          * entry from DISTINCT addresses -- sharing one plat would hand it an
-         * L2 advantage no pair of real special-q enjoys. `slice` stays shared
+         * L2 advantage no pair of real special-q enjoys. `logp` stays shared
          * because two real q on one factor base share it too. But the copies
          * hold IDENTICAL plat values, and the values are the walk: two real q
          * would write different per-region distributions, while these march
@@ -1398,7 +1779,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
             size_t fnow = 0, tnow = 0;
             int maxgrid = 0;
             CK(mtlMemGetInfo(&fnow, &tnow));
-            CK(mtl_grid_dim_x(&maxgrid));
+            CK(mtlDeviceGetAttribute(&maxgrid, mtlDevAttrMaxGridDimX, 0));
             printf("\n  --- fill concurrency, %d workspaces (item 1) ---\n", NS);
             printf("  extra workspaces need %.2f GB of %.2f GB free\n",
                    extra / 1073741824.0, fnow / 1073741824.0);
@@ -1553,15 +1934,15 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
              * else; only the default differs. Threads stay at 512 -- never
              * swept either, and --fill-threads has no measured meaning for this
              * kernel. */
-            MTL_LAUNCH(k_fill_l1, cfg->fill_blocks ? cfg->fill_blocks : FILL_L1_BLOCKS, 512, 0, 0, D.plat, fb->n, xmax, cfg->logI, log_super, D.l1cnt, D.l1, l1cap, D.overflow);
+            MTL_LAUNCH_NAMED("k_fill_l1", cfg->fill_blocks ? cfg->fill_blocks : FILL_L1_BLOCKS, 512, 0, 0, D.plat, fb->n, xmax, cfg->logI, log_super, D.l1cnt, D.l1, l1cap, D.overflow);
         }
         mtlEventRecord(e3);
         for (int rep = 0; rep < cfg->reps; rep++) {
             CK(mtlMemset(D.cursor, 0, (size_t)nregion * 4));
             if (cfg->record_bytes == 2)
-                MTL_LAUNCH(k_fill_l2_2, nsuper, 512, 0, 0, D.l1, D.l1cnt, l1cap, log_region, log_super, D.cursor, D.out, l2cap, D.overflow);
+                MTL_LAUNCH_NAMED(mtlKernelName("k_fill_l2", {(long)(2)}), nsuper, 512, 0, 0, D.l1, D.l1cnt, l1cap, log_region, log_super, D.cursor, D.out, l2cap, D.overflow);
             else
-                MTL_LAUNCH(k_fill_l2_4, nsuper, 512, 0, 0, D.l1, D.l1cnt, l1cap, log_region, log_super, D.cursor, D.out, l2cap, D.overflow);
+                MTL_LAUNCH_NAMED(mtlKernelName("k_fill_l2", {(long)(4)}), nsuper, 512, 0, 0, D.l1, D.l1cnt, l1cap, log_region, log_super, D.cursor, D.out, l2cap, D.overflow);
         }
         mtlEventRecord(e4);
         CK(mtlEventSynchronize(e4));
@@ -1634,28 +2015,15 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
         } else {
             const int CB = cfg->cell_bits;
             const uint32_t ncell = 1u << log_region;
-            const size_t smem = mtl_apply_smem(ncell, CB);
+            const size_t smem = k_apply_smem(log_region, CB,
+                                             cfg->tiny_table && cfg->small_sieve && nsmall);
             const uint32_t maxsurv = 1u << 22;
             /* gate 5: the one position whose pipeline-produced cell we read back */
             const uint32_t probe_x = (cfg->probe_j != 0xFFFFFFFFu)
                 ? (uint32_t)((cfg->probe_i + (1 << (cfg->logI - 1)))
                              + ((uint64_t)cfg->probe_j << cfg->logI))
                 : 0xFFFFFFFFu;
-/* 192, not CUDA's 512. MEASURED on this box, bracketed interior minimum,
- * three runs per point at logI 14 / J 8192 / region 13 on oracle/c183:
- *
- *   threads   64      128     192     256     512
- *   apply    83.9    56.2    54.6    57.8    77.4  ms
- *
- * Run-to-run spread is under 1%% at each point, so the 29.5%% gap between 192
- * and CUDA's 512 is far outside the noise. 192 is 6 SIMD groups and keeps
- * (athr & 31) == 0, which k_apply's warp-ballot path requires.
- *
- * THE BOX: a 10-core M3 in a fanless MacBook Air that also drives the
- * display. The shape of the curve should carry to other Apple GPUs; the
- * exact optimum may not, and an M3 Max has four times the cores. Re-measure
- * there rather than trusting this number. */
-            int athr = cfg->apply_threads ? cfg->apply_threads : 192;
+            int athr = cfg->apply_threads ? cfg->apply_threads : 192 /* Metal: portlib.APPLY_THREADS_METAL */;
             /* region 0 is the j=0 row and is legitimately almost empty --
              * gating on it would check nothing. Use a mid-range region. */
             const uint32_t dbgreg = nregion / 2;
@@ -1684,7 +2052,8 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                    " %d threads, %s, norm=%s\n",
                    nregion, ncell, CB, smem, athr,
                    cfg->apply_atomic ? "smem atomicAdd" : "PLAIN (racy probe)",
-                   cfg->norm_mode == NORM_CONST ? "const" : "horner");
+                   cfg->norm_mode == NORM_CONST ? "const"
+                   : cfg->norm_mode == NORM_INTERP ? "interp" : "horner");
             if (smem > optin_smem_limit) {
                 printf("  SKIP: %zu B exceeds this device's %zu B opt-in"
                        " shared-memory limit\n", smem, optin_smem_limit);
@@ -1698,13 +2067,14 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
              * the tail instance, which is right with or without one. */
 #define LAUNCH_APPLY(CBV, AT, NM, ST)                                          \
             do {                                                               \
-                CK(mtlFuncSetMaxThreadgroupMemory("k_apply_" #CBV "_" #AT "_" #NM "_0_" #ST, smem));  \
+                CK(mtlFuncSetAttribute(mtlKernelName("k_apply", {(long)(CBV), (long)(AT), (long)(NM), (long)(false), (long)(ST), (long)(false)}),       \
+                    mtlFuncAttributeMaxDynamicSharedMemorySize, (int)smem));  \
                 mtlEventRecord(e3);                                           \
                 for (int rep = 0; rep < cfg->reps; rep++) {                    \
                     CK(mtlMemset(D.nsurv, 0, 4));                             \
                     if (D.survbits)                                            \
                         CK(mtlMemset(D.survbits, 0, (size_t)nbitword * 4));   \
-                    MTL_LAUNCH_NAMED("k_apply_" #CBV "_" #AT "_" #NM "_0_" #ST, nregion, athr, smem, 0, (const uint32_t *)D.out, D.cursor, cap, cfg->logI, log_region, D.slice_logp, nslice_pow2, N, CINIT, CINIT - BOUND, tconst, D.dumpbuf, D.nsurv, D.dbg, dbgreg, D.sp, D.srt, D.sg, D.slp, D.smag, nsmall, nblk, nwrp, nsplit, probe_x, D.probe, D.survbits, cfg->not_both_even, 0, 0u, 16);                   \
+                    MTL_LAUNCH_NAMED(mtlKernelName("k_apply", {(long)(CBV), (long)(AT), (long)(NM), (long)(false), (long)(ST), (long)(false)}), nregion, athr, smem, 0, (const uint32_t *)D.out, D.cursor, bklay_uniform(cap), cfg->logI, log_region, N, CINIT, CINIT - BOUND, tconst, D.dumpbuf, D.nsurv, D.dbg, dbgreg, D.sp, D.srt, D.sg, D.slp, D.smag, nsmall, nblk, nwrp, nsplit, nfold, ntab, probe_x, D.probe, D.survbits, cfg->not_both_even, 0, 0u, nullptr, 0);             \
                 }                                                              \
                 mtlEventRecord(e4);                                           \
                 CK(mtlEventSynchronize(e4));                                  \
@@ -1714,21 +2084,26 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
 
             if (CB == 16) {
                 if (cfg->apply_atomic) {
-                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(16, 1, 0, 1);
-                    else if (ss_needs_tail(nsplit, nsmall))
-                                                      LAUNCH_APPLY(16, 1, 1, 1);
-                    else                              LAUNCH_APPLY(16, 1, 1, 0);
+                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(16, 1, NORM_CONST, true);
+                    else if (cfg->norm_mode == NORM_INTERP) {
+                        if (ss_needs_tail(nsplit, nsmall))
+                            LAUNCH_APPLY(16, 1, NORM_INTERP, true);
+                        else
+                            LAUNCH_APPLY(16, 1, NORM_INTERP, false);
+                    } else if (ss_needs_tail(nsplit, nsmall))
+                                                      LAUNCH_APPLY(16, 1, NORM_HORNER, true);
+                    else                              LAUNCH_APPLY(16, 1, NORM_HORNER, false);
                 } else {
-                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(16, 0, 0, 1);
-                    else                              LAUNCH_APPLY(16, 0, 1, 1);
+                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(16, 0, NORM_CONST, true);
+                    else                              LAUNCH_APPLY(16, 0, NORM_HORNER, true);
                 }
             } else {
                 if (cfg->apply_atomic) {
-                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(8, 1, 0, 1);
-                    else                              LAUNCH_APPLY(8, 1, 1, 1);
+                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(8, 1, NORM_CONST, true);
+                    else                              LAUNCH_APPLY(8, 1, NORM_HORNER, true);
                 } else {
-                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(8, 0, 0, 1);
-                    else                              LAUNCH_APPLY(8, 0, 1, 1);
+                    if (cfg->norm_mode == NORM_CONST) LAUNCH_APPLY(8, 0, NORM_CONST, true);
+                    else                              LAUNCH_APPLY(8, 0, NORM_HORNER, true);
                 }
             }
 #undef LAUNCH_APPLY
@@ -1774,7 +2149,8 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                         CK(mtlMalloc(&d_x, (size_t)icap * 4));
                         CK(mtlMalloc(&d_a, (size_t)icap * 8));
                         CK(mtlMalloc(&d_b, (size_t)icap * 8));
-                        CK(mtlMalloc(&d_n, 4));   CK(mtlMemset(d_n, 0, 4));
+                        /* d_n[1]: the row-0 points the kernel drops */
+                        CK(mtlMalloc(&d_n, 8));   CK(mtlMemset(d_n, 0, 8));
                         CK(mtlMalloc(&d_pre, 8)); CK(mtlMemset(d_pre, 0, 8));
                         CK(mtlMalloc(&d_qb, 8));  CK(mtlMemset(d_qb, 0, 8));
                         CK(mtlMalloc(&d_two, (size_t)nbitword * 4));
@@ -1785,11 +2161,11 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                          * steady-state per-q price. Report the best. */
                         t_isect = 1e30f;
                         for (int rep = 0; rep < 3; rep++) {
-                            CK(mtlMemset(d_n, 0, 4));
+                            CK(mtlMemset(d_n, 0, 8));
                             CK(mtlMemset(d_pre, 0, 8));
                             CK(mtlMemset(d_qb, 0, 8));
                             mtlEventRecord(e3);
-                            MTL_LAUNCH(k_intersect_compact_1_0, blocks, cfg->threads, 0, 0, D.survbits, dother, nbitword, cfg->logI, L->a0, L->a1, L->b0, L->b1, (int64_t)L->q, d_x, d_a, d_b, icap, d_n, d_pre, d_two, d_qb, 0u);
+                            MTL_LAUNCH_NAMED(mtlKernelName("k_intersect_compact", {(long)(1), (long)(false)}), blocks, cfg->threads, 0, 0, D.survbits, dother, nbitword, cfg->logI, L->a0, L->a1, L->b0, L->b1, (int64_t)L->q, d_x, d_a, d_b, icap, d_n, d_pre, d_two, d_qb, 0u, d_n + 1);
                             mtlEventRecord(e4);
                             CK(mtlEventSynchronize(e4));
                             CK(mtlGetLastError());
@@ -1801,21 +2177,28 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                         CK(mtlMemcpy(&hn, d_n, 4, mtlMemcpyDeviceToHost));
                         CK(mtlMemcpy(&hpre, d_pre, 8, mtlMemcpyDeviceToHost));
                         CK(mtlMemcpy(&hqb, d_qb, 8, mtlMemcpyDeviceToHost));
+                        uint32_t hr0 = 0;
+                        CK(mtlMemcpy(&hr0, d_n + 1, 4, mtlMemcpyDeviceToHost));
 
                         printf("\n  intersect+gcd+compact vs %s\n", cfg->other_bits);
                         printf("  %-26s %8llu\n", "two-sided, pre-gcd",
                                (unsigned long long)hpre);
                         /* THIS is the number to compare against dumpcmp --and
                          * and CADO's after_sieve: both apply the gcd(i,j) test
-                         * and nothing else. */
+                         * and nothing else. The q | b and row-0 drops come
+                         * after it, so both are added back. */
+                        const unsigned long long hprim =
+                            (unsigned long long)hn + hqb + hr0;
                         printf("  %-26s %8llu  (%.1f%% of pre-gcd survive)"
                                "  <- CADO-comparable\n",
-                               "primitive gcd(i,j)=1",
-                               (unsigned long long)hn + hqb,
-                               hpre ? 100.0 * (hn + hqb) / (double)hpre : 0.0);
+                               "primitive gcd(i,j)=1", hprim,
+                               hpre ? 100.0 * hprim / (double)hpre : 0.0);
                         printf("  %-26s %8llu  (q | b: (a,b) = q*(a',b'),"
                                " finding 68)\n",
                                "  of which dropped", (unsigned long long)hqb);
+                        printf("  %-26s %8u  (row j = 0, (+-1, 0):"
+                               " finding 156)\n",
+                               "  of which dropped", hr0);
                         printf("  %-26s %8u\n", "emitted", hn);
                         if (hn > icap)
                             printf("  ** OVERFLOW: %u > cap %u, list truncated\n", hn, icap);
@@ -1872,7 +2255,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                         for (int rep = 0; rep < 3; rep++) {
                             CK(mtlMemset(d_sum, 0, (size_t)nsumword * 4));
                             mtlEventRecord(e3);
-                            MTL_LAUNCH(k_build_summary, blocks, cfg->threads, 0, 0, d_two, nbitword, d_sum);
+                            MTL_LAUNCH_NAMED("k_build_summary", blocks, cfg->threads, 0, 0, d_two, nbitword, d_sum);
                             mtlEventRecord(e4);
                             CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
                             float t = time_kernel(e3, e4); if (t < tsum) tsum = t;
@@ -1894,7 +2277,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                             CK(mtlMemset(d_rn, 0, 4)); CK(mtlMemset(d_probe, 0, 8));
                             CK(mtlMemset(d_p1, 0, 8));
                             mtlEventRecord(e3);
-                            MTL_LAUNCH(k_resieve_rewalk, blocks, cfg->threads, 0, 0, D.plat, D.primes, fb->n, xmax, cfg->logI, d_sum, d_two, d_rx, d_rp, rcap, d_rn, d_probe, d_p1);
+                            MTL_LAUNCH_NAMED("k_resieve_rewalk", blocks, cfg->threads, 0, 0, D.plat, D.primes, fb->n, xmax, cfg->logI, d_sum, d_two, d_rx, d_rp, rcap, d_rn, d_probe, d_p1);
                             mtlEventRecord(e4);
                             CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
                             float t = time_kernel(e3, e4); if (t < tA) tA = t;
@@ -1907,7 +2290,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                             for (int rep = 0; rep < 3; rep++) {
                                 CK(mtlMemset(d_rn, 0, 4)); CK(mtlMemset(d_rd, 0, 8));
                                 mtlEventRecord(e3);
-                                MTL_LAUNCH(k_purge, blocks, cfg->threads, 0, 0, (const uint32_t *)D.out, D.cursor, nregion, cap, log_region, d_two, d_scratch, rcap, d_rn, d_rd);
+                                MTL_LAUNCH_NAMED("k_purge", blocks, cfg->threads, 0, 0, (const uint32_t *)D.out, D.cursor, nregion, cap, log_region, d_two, d_scratch, rcap, d_rn, d_rd);
                                 mtlEventRecord(e4);
                                 CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
                                 float t = time_kernel(e3, e4); if (t < tB) tB = t;
@@ -1954,10 +2337,9 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                             float tfillB = 1e30f, tpurgeB = 1e30f;
 
                             printf("\n  --- layout B, built ---\n");
-                            printf("  slices at the 65536 cap: %u  (the 262144 cut"
-                                   " gives %u, but a 16-bit within-slice offset\n"
-                                   "    cannot address it -- CADO asserts the same"
-                                   " bound at fb.hpp:356)\n", nsl, nslice);
+                            printf("  slices at the 65536 cap: %u  (a 16-bit within-slice"
+                                   " offset cannot address more -- CADO asserts the\n"
+                                   "    same bound at fb.hpp:356)\n", nsl);
                             CK(mtlMalloc(&d_starts, (size_t)(nsl + 1) * 4));
                             CK(mtlMemcpy(d_starts, hstarts, (size_t)(nsl + 1) * 4,
                                           mtlMemcpyHostToDevice));
@@ -1973,11 +2355,11 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                                 CK(mtlMemset(D.overflow, 0, 4));
                                 mtlEventRecord(e3);
                                 for (uint32_t sl = 0; sl < nsl; sl++) {
-                                    MTL_LAUNCH(k_fill_segmented, blocks, cfg->threads, 0, 0, D.plat, hstarts[sl], hstarts[sl + 1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
+                                    MTL_LAUNCH_NAMED("k_fill_segmented", blocks, cfg->threads, 0, 0, D.plat, hstarts[sl], hstarts[sl + 1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
                                     /* snapshot cursor[] -> this slice's boundary.
                                      * Bucket-major so the purge's binary search
                                      * reads contiguously. */
-                                    MTL_LAUNCH(k_snapshot_bounds, blocks, cfg->threads, 0, 0, D.cursor, d_bounds, nregion, nsl, sl);
+                                    MTL_LAUNCH_NAMED("k_snapshot_bounds", blocks, cfg->threads, 0, 0, D.cursor, d_bounds, nregion, nsl, sl);
                                 }
                                 mtlEventRecord(e4);
                                 CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
@@ -2001,7 +2383,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                                         uint32_t s0 = (uint32_t)((uint64_t)g * nsl / G);
                                         uint32_t s1 = (uint32_t)((uint64_t)(g + 1) * nsl / G);
                                         if (s1 <= s0) continue;
-                                        MTL_LAUNCH(k_fill_segmented, blocks, cfg->threads, 0, 0, D.plat, hstarts[s0], hstarts[s1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
+                                        MTL_LAUNCH_NAMED("k_fill_segmented", blocks, cfg->threads, 0, 0, D.plat, hstarts[s0], hstarts[s1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
                                     }
                                     mtlEventRecord(e4);
                                     CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
@@ -2020,7 +2402,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                                 CK(mtlMemset(D.cursor, 0, (size_t)nregion * 4));
                                 mtlEventRecord(e3);
                                 for (uint32_t sl = 0; sl < nsl; sl++)
-                                    MTL_LAUNCH(k_fill_segmented, blocks, cfg->threads, 0, 0, D.plat, hstarts[sl], hstarts[sl + 1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
+                                    MTL_LAUNCH_NAMED("k_fill_segmented", blocks, cfg->threads, 0, 0, D.plat, hstarts[sl], hstarts[sl + 1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
                                 mtlEventRecord(e4);
                                 CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
                                 float t = time_kernel(e3, e4);
@@ -2037,7 +2419,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                                     int bl = (int)((nent + cfg->threads - 1) / cfg->threads);
                                     if (bl < 1) bl = 1;
                                     if (bl > blocks) bl = blocks;
-                                    MTL_LAUNCH(k_fill_segmented, bl, cfg->threads, 0, 0, D.plat, hstarts[sl], hstarts[sl + 1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
+                                    MTL_LAUNCH_NAMED("k_fill_segmented", bl, cfg->threads, 0, 0, D.plat, hstarts[sl], hstarts[sl + 1], xmax, cfg->logI, log_region, D.cursor, (uint32_t *)D.out, cap, D.overflow);
                                 }
                                 mtlEventRecord(e4);
                                 CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
@@ -2052,7 +2434,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                             for (int rep = 0; rep < 3; rep++) {
                                 CK(mtlMemset(d_rn, 0, 4));
                                 mtlEventRecord(e3);
-                                MTL_LAUNCH(k_purge_prime, blocks, cfg->threads, 0, 0, (const uint32_t *)D.out, D.cursor, d_bounds, d_starts, D.primes, nregion, cap, nsl, log_region, d_two, d_bx, d_bp, rcap, d_rn);
+                                MTL_LAUNCH_NAMED("k_purge_prime", blocks, cfg->threads, 0, 0, (const uint32_t *)D.out, D.cursor, d_bounds, d_starts, D.primes, nregion, cap, nsl, log_region, d_two, d_bx, d_bp, rcap, d_rn);
                                 mtlEventRecord(e4);
                                 CK(mtlEventSynchronize(e4)); CK(mtlGetLastError());
                                 float t = time_kernel(e3, e4);
@@ -2155,7 +2537,7 @@ extern "C" int run_bench(const fb_t *fb, const fb_t *fbs, const qlat_t *L,
                               mtlMemcpyDeviceToHost));
                 CK(mtlMemcpy(hgpu, D.dbg, (size_t)ncell * 2, mtlMemcpyDeviceToHost));
                 uint32_t nr = hcnt[dbgreg] > cap ? cap : hcnt[dbgreg];
-                uint32_t rs = verify_apply_region(hrec, nr, hlogp, &N, cfg->logI,
+                uint32_t rs = verify_apply_region(hrec, nr, &N, cfg->logI,
                         log_region, dbgreg, cfg->norm_mode, CINIT, tconst,
                         hsp, hsrt, hsg, hslp, nsmall, href);
                 uint32_t bad = 0, first = 0xFFFFFFFFu;
@@ -2210,7 +2592,6 @@ after_apply:
             printf("  %-26s %8.2f\n", "ns per record (apply)", t_apply * 1e6 / landed);
     }
 
-    free(hslice); free(hlogp);
     if (hsp)  mtlFreeHost(hsp);
     if (hsrt) mtlFreeHost(hsrt);
     if (hsmag) mtlFreeHost(hsmag);
@@ -2218,7 +2599,7 @@ after_apply:
     if (hslp) mtlFreeHost(hslp);
     mtlFree(D.primes); mtlFree(D.roots); mtlFree(D.plat); mtlFree(D.cursor);
     mtlFree(D.out); mtlFree(D.overflow); mtlFree(D.nproj); mtlFree(D.nlost);
-    mtlFree(D.l1); mtlFree(D.l1cnt); mtlFree(D.slice); mtlFree(D.slice_logp);
+    mtlFree(D.l1); mtlFree(D.l1cnt); mtlFree(D.logp);
     mtlFree(D.nsurv); mtlFree(D.dbg); mtlFree(D.probe);
     mtlFree(D.smag);
     mtlFree(D.sp); mtlFree(D.srt); mtlFree(D.sg); mtlFree(D.slp); mtlFree(D.dumpbuf); mtlFree(D.survbits);

@@ -107,6 +107,12 @@ def lift_macros(paths, names):
     return out
 
 
+# The ONE spelling of a templated kernel-name request the closure reads (what
+# kname_expr emits). namecheck.py checks every request in code against this
+# same object, so a site spelled any other way fails there instead of being
+# skipped here.
+KNAME_CALL = re.compile(r'mtlKernelName\("(\w+)", \{([^{}]*)\}\)')
+
 def instantiation_closure(host_texts, tparams, macros, enclosing):
     """{kernel: set of full-arity literal tuples} the host code can REQUEST,
     read from the mtlKernelName(...) calls left by rewrite_launches and
@@ -120,7 +126,7 @@ def instantiation_closure(host_texts, tparams, macros, enclosing):
     off-default paths are exactly the ones nothing runs."""
     import itertools
     want = {}
-    call = re.compile(r'mtlKernelName\("(\w+)", \{([^{}]*)\}\)')
+    call = KNAME_CALL
     def resolve(tok):
         tok = tok.strip()
         tok = re.sub(r'^\(long\)\((.*)\)$', r'\1', tok).strip()
@@ -301,8 +307,16 @@ def rewrite_launches(text, tparams):
         out.append(text[i:e])
         if base in tparams:
             if tparams[base] is None:
+                # NAMED with a string literal, not MTL_LAUNCH(k_x, ...):
+                # kernels_as_values runs next and quotes every bare kernel
+                # identifier in code, and MTL_LAUNCH stringifies its argument
+                # (#kern), so `MTL_LAUNCH("k_x", ...)` asked metal_rt for a
+                # kernel named "\"k_x\"" -- 41 launches across two generated
+                # files, each failing closed only when its path first ran
+                # (fourth review, 2026-12-13). A literal is masked from
+                # kernels_as_values and is the name itself.
                 assert targs is None, '%s is not templated' % base
-                out.append('MTL_LAUNCH(%s, %s, %s, %s, %s, %s)'
+                out.append('MTL_LAUNCH_NAMED("%s", %s, %s, %s, %s, %s)'
                            % (base, grid, block, smem, stream, args))
             else:
                 out.append('MTL_LAUNCH_NAMED(%s, %s, %s, %s, %s, %s)'
@@ -316,6 +330,234 @@ def rewrite_launches(text, tparams):
         n += 1
         i = b + 1
     return ''.join(out), n
+
+
+# The CUDA files that define __global__ kernels this port builds into the
+# metallib. ONE list: the device generators derive which instances to build by
+# rewriting host code with the template parameters read from these files, and
+# the host generators must rewrite with the SAME parameters, or a host name and
+# a device name for one instantiation could be spelled differently -- a
+# missing kernel at run time, on whatever path first launches it.
+KERNEL_SRCS = ['bench/bench_kernels.cu', 'bench/td.cuh', 'bench/pipeline.cuh',
+               'bench/cofac.cuh']
+
+
+def rewrite_host(text, tparams=None):
+    """The host side of a launch rewrite, in the one order that is correct:
+    launches first (rewrite_launches), then kernel template-ids used as values
+    (kernels_as_values, which refuses to run while a `<<<` remains), with the
+    template parameters of every kernel in KERNEL_SRCS. Returns
+    (text, nlaunch, nvalue)."""
+    tparams = tparams or kernel_template_params(KERNEL_SRCS)
+    text, nl = rewrite_launches(text, tparams)
+    text, nv = kernels_as_values(text, tparams)
+    # MTL_LAUNCH stringifies its first argument, so a quoted one is a name with
+    # quote marks in it: a missing kernel at run time. Code only.
+    cm = _code_mask(text)
+    bad = [m.start() for m in re.finditer(r'\bMTL_LAUNCH\s*\(\s*"', text) if cm[m.start()]]
+    assert not bad, ('MTL_LAUNCH given a string literal at line %d; MTL_LAUNCH_NAMED takes a'
+                     ' name, MTL_LAUNCH an identifier' % (text.count('\n', 0, bad[0]) + 1))
+    return text, nl, nv
+
+
+# ---- cofq_t fields that exist only in the Metal build ------------------------
+# gen_cofac_host.py DECLARES these in cofq_t and gen_pipeline_host.py COPIES
+# THEM BACK in cofa_wait. One list, because the two must agree: under
+# --cof-async (the default) the flush runs on a copy, A->F = *Q, and cofa_wait
+# copies back only the fields upstream names -- so every Metal-only steering
+# field used to reset after every flush, the no-progress park could never
+# latch, and the over-bound report's high-water dedupe never held. A field
+# declared and not copied back is that bug again; both generators assert.
+COFQ_METAL_FIELDS = [
+    ('float',    'ms_launch_max', 'longest OVER-BOUND launch reported, ms'),
+    ('float',    'ms_prev_m',     'measured launch before the last descent'),
+    ('uint32_t', 'eff_prev_m',    'the SLICE that launch ran, in records'),
+    ('int',      'width_prev_m',  '(side << 4) | limbs of that launch'),
+    ('int',      'chunk_parked',  'descent proved unable to meet the bound'),
+]
+
+
+# ---- the HOST half of a CUDA translation unit, by rule ----------------------
+def strip_device_code(text):
+    """Remove the device half of a mixed CUDA file, by RULE rather than by
+    hand-listed spans. At file scope:
+      - a definition or declaration whose head says __global__, or __device__
+        without __host__, is removed, body and all (and its template head);
+      - a __host__ __device__ one is KEPT with those qualifiers removed
+        (__forceinline__ -> inline): host code calls them (ss_tabled ->
+        ss_tab_of), and spans listed by hand removed them, which is why host
+        functions had to be "rescued by name" one at a time;
+      - preprocessor lines inside a removed head are kept, so an #if-chosen
+        __launch_bounds__ leaves an empty #if/#else/#endif, never an
+        unbalanced one, and a #define between two kernels survives.
+    Everything else -- host functions written between kernels, typedefs,
+    case structs the host verifiers share -- stays where it was.
+    Returns (text, removed_names, host_device_names). Asserts that no device
+    construct remains in CODE afterwards."""
+    # LF only: both continuation tests below look for backslash-NEWLINE, and a
+    # CRLF file would truncate multi-line macros in silence.
+    assert '\r' not in text, 'strip_device_code: CRLF input; convert to LF first'
+    mask = _code_mask(text)
+    out, i, n = [], 0, len(text)
+    removed, hd = [], []
+    stmt = 0                 # start of the current file-scope statement
+    depth = 0
+    j = 0
+    def directive_lines(lo, hi):
+        """The (start, end) spans of the preprocessor directives in
+        text[lo:hi], each WITH its backslash continuation lines. Selected through the code mask, so a line inside a
+        comment that merely starts with '#' (a commented-out #define) is not
+        resurrected as a live directive, and a multi-line #define keeps its
+        body: picking raw '#' lines used to drop the continuations, after
+        which the placeholder comment became the macro's body and the macro
+        expanded to nothing."""
+        got, p = [], lo
+        while p < hi:
+            e = text.find('\n', p, hi)
+            e = hi if e < 0 else e + 1
+            q = p
+            while q < e and text[q] in ' \t': q += 1
+            if q < e and text[q] == '#' and mask[q]:
+                d = e
+                # Continue past a backslash-newline, and past a newline that
+                # is inside a block comment opened on the directive line
+                # (`#endif /* ... \n ... */`): cutting there left the comment
+                # unterminated, and in the ';' branch, which emits no
+                # placeholder, it swallowed the host code that followed.
+                while d < hi and (text[d - 2:d] == '\\\n' or not mask[d - 1]):
+                    nx = text.find('\n', d, hi)
+                    d = hi if nx < 0 else nx + 1
+                got.append((p, d)); p = d; continue
+            p = e
+        return got
+    def directive_text(lo, hi):
+        return ''.join(text[a:b] for a, b in directive_lines(lo, hi))
+    def emit_removed(seg_before, head, placeholder, lo, hi):
+        """What replaces a removed head: the text before it, the head's
+        LEADING whitespace (the newline that ended the previous statement
+        lives there -- dropping it put a kept `#ifndef` after `);` on one
+        line, which the preprocessor does not see as a directive), then the
+        head's directives and the placeholder, each starting a line."""
+        out.append(seg_before)
+        lead = head[:len(head) - len(head.lstrip())]
+        out.append(lead)
+        tail = ''.join(out[-2:])
+        at_bol = (tail.endswith('\n') or (not tail and (not out[:-2] or ''.join(out[:-2]).endswith('\n'))))
+        for piece in (directive_text(lo, hi), placeholder):
+            if not piece: continue
+            if not at_bol: out.append('\n')
+            out.append(piece if piece.endswith('\n') else piece + '\n')
+            at_bol = True
+    while j < n:
+        c = text[j]
+        if not mask[j]:
+            j += 1; continue
+        if c == '#' and (j == 0 or text[text.rfind('\n', 0, j) + 1:j].strip() == ''):
+            # a directive: skip to its (continued) end; not a statement boundary
+            e = j
+            while True:
+                e = text.find('\n', e)
+                if e < 0: e = n; break
+                if text[e - 1] == '\\': e += 1; continue
+                break
+            j = e; continue
+        if c == ';' and depth == 0:
+            head = text[stmt:j]
+            code = ''.join(ch for ch, m in zip(head, mask[stmt:j]) if m)
+            if re.search(r'\b(__global__|__device__|__constant__)\b', code) and \
+               not re.search(r'\b__host__\b', code):
+                emit_removed(text[i:stmt], head, '', stmt, j)
+                # Name it from the head WITHOUT its kept directives: a
+                # function-like #define above a forward declaration was
+                # reported in place of the declaration.
+                spans = directive_lines(stmt, j)
+                decl = ''.join(ch for k2, ch in enumerate(head)
+                               if mask[stmt + k2]
+                               and not any(a2 <= stmt + k2 < b2 for a2, b2 in spans))
+                mm = re.search(r'(\w+)\s*(?:\[|\(|=|$)', decl.strip())
+                removed.append(mm.group(1) if mm else '?')
+                i = j + 1
+            stmt = j + 1; j += 1; continue
+        if c == '{' and depth == 0:
+            head = text[stmt:j]
+            code = ''.join(ch for ch, m in zip(head, mask[stmt:j]) if m)
+            # find the matching close
+            d, e = 0, j
+            while e < n:
+                if mask[e]:
+                    if text[e] == '{': d += 1
+                    elif text[e] == '}':
+                        d -= 1
+                        if d == 0: break
+                e += 1
+            is_init = re.search(r'=\s*$', code) is not None
+            dev = re.search(r'\b(__global__|__device__)\b', code) and \
+                  not re.search(r'\b__host__\b', code)
+            if dev and not is_init:
+                name = re.findall(r'(\w+)\s*\(', code)
+                removed.append(name[-1] if name else '?')
+                emit_removed(text[i:stmt], head, '/* device code: see the metallib */\n', stmt, j)
+                i = e + 1
+                k = e + 1
+                while k < n and text[k] in ' \t': k += 1
+                if k < n and text[k] == ';': i = k + 1
+                stmt = i; j = i; continue
+            if re.search(r'\b__host__\b', code) and re.search(r'\b__device__\b', code):
+                name = re.findall(r'(\w+)\s*\(', code)
+                hd.append(name[-1] if name else '?')
+                out.append(text[i:stmt])
+                h2 = re.sub(r'\b__host__\s+', '', head)
+                h2 = re.sub(r'\b__device__\s+', '', h2)
+                h2 = re.sub(r'\b__forceinline__\b', 'inline', h2)
+                out.append(h2); i = j
+            # an initializer, a struct, a host function: skip its body
+            j = e + 1
+            if not is_init and not re.search(r'\b(struct|union|enum|class)\b[^()]*$', code):
+                stmt = j
+            continue
+        j += 1
+    out.append(text[i:])
+    res = ''.join(out)
+    m2 = _code_mask(res)
+    for tok in ('__global__', '__device__', '__shared__', '__constant__',
+                '__syncthreads', '__launch_bounds__', '__ballot_sync', '__shfl'):
+        hits = [m.start() for m in re.finditer(re.escape(tok), res) if m2[m.start()]]
+        assert not hits, ('device construct %s survives strip_device_code at line %d'
+                          % (tok, res.count('\n', 0, hits[0]) + 1))
+    return res, removed, hd
+
+
+# ---- the k_apply threadgroup width -----------------------------------------
+# 192, not CUDA's 512. MEASURED on a 10-core M3 (fanless MacBook Air), three
+# runs per point at logI 14 / J 8192 / region 13 on oracle/c183, apply ms:
+#     threads   64      128     192     256     512
+#     apply    83.9    56.2    54.6    57.8    77.4
+# Spread under 1% per point; 192 is 6 SIMD groups and keeps (athr & 31) == 0,
+# which k_apply's warp-ballot path requires. Measured on the PRE-UNIFICATION
+# k_apply; the unified kernel (Kyle's record format) is owed a re-measurement
+# (plan 6.5), as is 512 itself, which --sparse-apply requires -- moot on Metal
+# today because tuned_card_defaults enables sparse-apply only for sm_86/89/120
+# and metal_rt reports major/minor 0.
+#
+# EVERY site that spells the default is rewritten, not just the launch: the
+# unified tree also computes the default for an occupancy query, the norm
+# interp shape test and the sparse-apply refusal, and one left at 512 beside a
+# launch at 192 is a wrong answer about the launch that actually runs.
+APPLY_THREADS_METAL = 192
+_ATHR = re.compile(r'(\bcfg(?:->|\.)apply_threads\s*\?\s*cfg(?:->|\.)apply_threads\s*:\s*)512\b')
+
+
+def retune_apply_threads(src, what):
+    """Rewrite every `cfg->apply_threads ? cfg->apply_threads : 512` (or the
+    `cfg.` spelling) to APPLY_THREADS_METAL. Asserts that every occurrence of
+    the ternary was rewritten -- a site spelled some other way would keep 512
+    silently. Returns (src, count)."""
+    total = len(re.findall(r'\bcfg(?:->|\.)apply_threads\s*\?', src))
+    src, n = _ATHR.subn(r'\g<1>%d /* Metal: portlib.APPLY_THREADS_METAL */'
+                        % APPLY_THREADS_METAL, src)
+    assert n == total, ('%s: %d apply-threads defaults, %d rewritten -- one is spelled'
+                        ' differently and would keep 512' % (what, total, n))
+    return src, n
 
 
 REN = [('cudaDeviceSynchronize','mtlDeviceSynchronize'), ('cudaGetLastError','mtlGetLastError'),
@@ -446,8 +688,117 @@ def kernel_param_defaults(paths):
     return out
 
 
-def pad_launch_defaults(text, sigs, allow_unresolved=()):
-    """Append each launch's omitted trailing arguments. Returns (text, n, bad)."""
+def _kernel_bases_of(text, expr, depth=0):
+    """The kernel BASE names an expression can evaluate to, after
+    rewrite_host: every mtlKernelName("base", ...) in it, plus those returned
+    by any helper it calls that is defined in `text` (pipe_apply_kern<...>(...)
+    returns mtlKernelName arms)."""
+    out = set(re.findall(r'mtlKernelName\("(\w+)"', expr))
+    if depth < 3:
+        for f in set(re.findall(r'\b(\w+)\s*(?:<[^<>;()]*>)?\s*\(', expr)):
+            if f in ('mtlKernelName', 'sizeof'): continue
+            m = re.search(r'^[ \t]*(?:static\s+)?(?:inline\s+)?(?:auto|const\s+char\s*\*)\s*'
+                          + re.escape(f) + r'\s*\(', text, re.M)
+            if not m: continue
+            a = text.index('{', m.end()); d, b = 0, a
+            while b < len(text):
+                if text[b] == '{': d += 1
+                elif text[b] == '}':
+                    d -= 1
+                    if d == 0: break
+                b += 1
+            out |= _kernel_bases_of(text, text[a:b], depth + 1)
+    return out
+
+
+def _resolve_kernel_var(text, pos, name):
+    """Which kernel(s) a launch through the variable `name` at pos calls: read
+    from the nearest preceding assignment to it. Empty if there is none."""
+    last = None
+    for m in re.finditer(r'\b' + re.escape(name) + r'\s*=(?!=)', text[:pos]):
+        last = m
+    if last is None:
+        return set()
+    e = last.end(); d = 0
+    while e < len(text):
+        c = text[e]
+        if c in '([{': d += 1
+        elif c in ')]}': d -= 1
+        elif c == ';' and d == 0: break
+        e += 1
+    return _kernel_bases_of(text, text[last.end():e])
+
+
+def kernel_param_types(paths):
+    """name -> [declaration text of each parameter, default stripped], for
+    every __global__ in paths. Same anchoring as kernel_param_defaults."""
+    out = {}
+    for path in paths:
+        t = _strip_comments(open(path).read())
+        for m in re.finditer(r'\bvoid\s+(\w+)\s*\(', t):
+            lo = max(t.rfind(';', 0, m.start()), t.rfind('}', 0, m.start())) + 1
+            if '__global__' not in t[lo:m.start()]:
+                continue
+            a = m.end() - 1; d, b = 0, a
+            while b < len(t):
+                if t[b] == '(': d += 1
+                elif t[b] == ')':
+                    d -= 1
+                    if d == 0: break
+                b += 1
+            out[m.group(1)] = [' '.join(x.split('=', 1)[0].split())
+                               for x in _split_args(t[a + 1:b])]
+    return out
+
+
+def _is_bool_valued(arg):
+    """True when a launch argument's C++ type is bool: a logical or
+    comparison expression at top level, a leading `!`, or true/false. A cast
+    in front -- `(int)(...)`, `static_cast<...>` -- makes it not bool."""
+    x = arg.strip()
+    while x.startswith('(') and x.endswith(')'):
+        d = 0
+        for k, c in enumerate(x):
+            if c in '([{': d += 1
+            elif c in ')]}':
+                d -= 1
+                if d == 0 and k != len(x) - 1: break
+        else:
+            x = x[1:-1].strip(); continue
+        break
+    if x in ('true', 'false'): return True
+    if re.match(r'\((?:unsigned |signed |const )*\w+[\w\s\*]*\)\s*\S', x) or \
+       x.startswith('static_cast<'):
+        return False
+    # A conditional takes its branches' type, not its condition's.
+    d = 0
+    for c in x:
+        if c in '([{': d += 1
+        elif c in ')]}': d -= 1
+        elif c == '?' and d == 0: return False
+    if x.startswith('!') and not x.startswith('!='): return True
+    d = 0; k = 0
+    while k < len(x):
+        c = x[k]
+        if c in '([{': d += 1
+        elif c in ')]}': d -= 1
+        elif d == 0:
+            two = x[k:k + 2]
+            if two in ('&&', '||', '==', '!=', '<=', '>='): return True
+            if c in '<>' and two not in ('<<', '>>') and x[k - 1:k + 1] != '->' \
+               and x[k - 1:k + 1] not in ('<<', '>>'):
+                return True
+        k += 1
+    return False
+
+
+def pad_launch_defaults(text, sigs, allow_unresolved=(), types=None):
+    """Append each launch's omitted trailing arguments. Returns (text, n, bad).
+
+    A launch through a VARIABLE (MTL_LAUNCH_NAMED(fill_kern, ...)) is resolved
+    from the variable's nearest preceding assignment: every kernel its arms or
+    its helper's returns can name. All of them must take the same arguments,
+    or one padding cannot be right for all of them -- asserted."""
     names = sorted(sigs, key=len, reverse=True)
     out, i, npad, unresolved = [], 0, 0, set()
     while True:
@@ -468,6 +819,14 @@ def pad_launch_defaults(text, sigs, allow_unresolved=()):
         lit = re.search(r'"([A-Za-z_][A-Za-z_0-9]*)', who)
         base = lit.group(1) if lit else who
         hit = next((k for k in names if base.startswith(k)), None)
+        if hit is None and not lit and re.fullmatch(r'\w+', who):
+            bases = _resolve_kernel_var(text, s, who)
+            known = [x for x in bases if x in sigs]
+            if known and len(known) == len(bases):
+                assert all(sigs[x] == sigs[known[0]] for x in known), (
+                    'launch through %s may call %s, whose arguments differ:'
+                    ' one padding cannot fit all of them' % (who, sorted(known)))
+                hit = known[0]
         if hit is None:
             unresolved.add(who)
         else:
@@ -483,6 +842,29 @@ def pad_launch_defaults(text, sigs, allow_unresolved=()):
             assert len(parts) - 5 == len(defs), (
                 '%s: launch passes %d arguments, the kernel declares %d'
                 % (hit, len(parts) - 5, len(defs)))
+            # A bool-valued argument at a non-bool parameter. CUDA converts at
+            # the call site; metal_rt binds the ARGUMENT'S type by value, so
+            # `part && r >= abort_after` -- one byte -- reaches k_cof_selflags'
+            # 4-byte `int only_part` as a 1-byte setBytes. The validation layer
+            # rejects it; without the layer the kernel reads three bytes of
+            # whatever followed. 9z-c found the int64 case of this class.
+            #
+            # This is a TEXTUAL early warning and it has false negatives: a
+            # leading parenthesised term (`(a) == b`), `(bool)x`, a bool
+            # variable, member or call all read as non-bool here. The sound
+            # check is in C++, where the type is known: metal_rt.h's
+            # mtl_bind_one and tail packer static_assert that no argument is a
+            # bool or any other scalar narrower than 4 bytes. Neither catches
+            # an int reaching an int64_t parameter (9z-c); that needs the
+            # parameter's type, and the launch sites cast explicitly. This one exists to name the site at generation time, when
+            # the generator can still say which launch and which parameter.
+            if types is not None and hit in types:
+                for k, (arg, decl) in enumerate(zip(parts[5:], types[hit])):
+                    if _is_bool_valued(arg) and not re.search(r'\bbool\b', decl):
+                        raise AssertionError(
+                            '%s argument %d is bool-valued (%s) but the parameter'
+                            ' is `%s`: Metal would bind 1 byte. Cast it at the'
+                            ' launch.' % (hit, k, arg.strip(), decl))
         out.append(','.join(parts) + ')')
         i = b + 1
     return ''.join(out), npad, unresolved - set(allow_unresolved)
@@ -2412,8 +2794,17 @@ def check_optional_buffers(table, derived, kernels_emitted, allow_extra=None, pa
         assert have <= need | extra, ('%s: OPTIONAL_BUFFERS lists %s, which no body tests and'
                                       ' no launch passes null -- stale, or say why in allow_extra'
                                       % (k, sorted(have - need - extra)))
+        # An exemption justifies a TABLE entry; without the entry it is a
+        # justification for a fix that is no longer there, and reverting the
+        # fix (dropping the table entry) would otherwise pass in silence --
+        # exactly the member-null case the derivation cannot see.
+        assert extra <= have, ('%s: allow_extra justifies %s, which OPTIONAL_BUFFERS no'
+                               ' longer lists -- restore it or drop the exemption'
+                               % (k, sorted(extra - have)))
     stale = sorted(k for k in table if k not in kernels_emitted)
     assert not stale, 'OPTIONAL_BUFFERS keys this generator does not emit: %s' % stale
+    stale_x = sorted(k for k in allow_extra if k not in kernels_emitted)
+    assert not stale_x, 'allow_extra keys this generator does not emit: %s' % stale_x
 
 
 _NULLABLE_CACHE = {}

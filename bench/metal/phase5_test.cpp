@@ -26,7 +26,11 @@
  */
 #include "bench.h"
 #include "plattice.cuh"
+#include "slab.h"
+#include "bigint.cuh"
+#include "td.cuh"          /* ss_needs_tail: the predicate every launch site uses */
 #include "metal/metal_rt.h"
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -73,19 +77,28 @@ int main(int argc, char **argv)
     }
     printf("factor base: %u ideals\n", fb.n);
 
-    uint16_t *hslice = NULL, *hlogp = NULL;
-    uint32_t nslice_pow2 = 1;
-    if (fb_build_slices(&fb, &hslice, &hlogp, &nslice_pow2) < 0) {
-        fprintf(stderr, "fb_build_slices failed\n"); return 1;
-    }
-
+    /* The unified tree carries a record's log increment IN the record (fill
+     * reads fb.logp per ideal), so there is no slice table to build. */
     const uint32_t xmax = (1u << logI) * J;
     const uint32_t nregion = xmax >> log_region;
     const uint32_t ncell = 1u << log_region;
-    const size_t smem = mtl_apply_smem(ncell, 16);
+    /* k_apply_smem(log_region, 16, 0) in bench_kernels.cu: 16-bit cells and no
+     * --tiny-table tables, which need a small sieve this gate does not run
+     * (nsmall = 0). Spelled out rather than shared because that function is
+     * static in a CUDA translation unit; a length that disagreed with what the
+     * kernel indexes is caught by validationcheck, not by this gate. */
+    const size_t smem = (size_t)ncell * 16u / 8u;
     printf("geometry: logI %d, J %u, xmax %u, %u regions of %u cells;"
            " %zu B threadgroup memory\n", logI, J, xmax, nregion, ncell, smem);
-    CK(mtlFuncSetMaxThreadgroupMemory("k_apply_16_1_1_0_0", smem));
+    /* The instances the bench_kernels harness itself launches for this
+     * configuration (16-bit cells, atomic, Horner, unslabbed, and no two-step
+     * tail since ss_needs_tail(0, 0) is false; k_fill_atomic at 4 B records),
+     * named the way metal_rt names every templated kernel. */
+    const std::string kn_apply = mtlKernelName("k_apply",
+        {16, 1, NORM_HORNER, 0, (long)ss_needs_tail(0, 0), 0});
+    const std::string kn_fill = mtlKernelName("k_fill_atomic", {4, 0, 0, 0});
+    const std::string kn_trans = mtlKernelName("k_transform", {0});
+    CK(mtlFuncSetMaxThreadgroupMemory(kn_apply.c_str(), smem));
 
     /* ---- CPU reference for the fill, first: it also sizes the buckets ---- */
     std::vector<uint32_t> ref(nregion);
@@ -121,21 +134,25 @@ int main(int argc, char **argv)
     uint32_t refmax = 0;
     for (uint32_t i = 0; i < nregion; i++) if (ref[i] > refmax) refmax = ref[i];
     const uint32_t cap = refmax + (refmax >> 2) + 64;      /* 25% headroom */
+    /* The uniform layout, as run_bench uses: region b at b*cap. Addressed
+     * through bklay_base anyway, so the CPU replay reads exactly the slots
+     * the kernels wrote. */
+    const bklay_t lay = bklay_uniform(cap);
+    if (!bklay_fits(lay, nregion)) { fprintf(stderr, "bucket array too large\n"); return 1; }
     printf("reference: %llu updates, max region %u -> bucket cap %u\n",
            (unsigned long long)ref_total, refmax, cap);
 
     /* ---- device buffers ---- */
     uint32_t *d_primes, *d_roots, *d_nproj, *d_nlost, *d_cursor, *d_overflow, *d_nsurv;
-    uint16_t *d_slice, *d_slice_logp, *d_dbg;
-    uint8_t  *d_out;
+    uint16_t *d_dbg;
+    uint8_t  *d_out, *d_logp;
     void     *d_plat;
     uint32_t *d_dummy; uint16_t *d_dummy16; uint32_t *d_probe;
     const size_t plat_sz = 24;    /* sizeof(plat_t): 2 x uint64 + 2 x uint32 */
     CK(mtlMalloc((void **)&d_primes, (size_t)fb.n * 4));
     CK(mtlMalloc((void **)&d_roots,  (size_t)fb.n * 4));
     CK(mtlMalloc((void **)&d_plat,   (size_t)fb.n * plat_sz));
-    CK(mtlMalloc((void **)&d_slice,  (size_t)fb.n * 2));
-    CK(mtlMalloc((void **)&d_slice_logp, (size_t)nslice_pow2 * 2));
+    CK(mtlMalloc((void **)&d_logp,   (size_t)fb.n));
     CK(mtlMalloc((void **)&d_nproj, 4));
     CK(mtlMalloc((void **)&d_nlost, 8));
     CK(mtlMalloc((void **)&d_cursor, (size_t)nregion * 4));
@@ -148,8 +165,7 @@ int main(int argc, char **argv)
     CK(mtlMalloc((void **)&d_dummy16, 16));
     memcpy(d_primes, fb.primes, (size_t)fb.n * 4);
     memcpy(d_roots,  fb.roots,  (size_t)fb.n * 4);
-    memcpy(d_slice,  hslice,    (size_t)fb.n * 2);
-    memcpy(d_slice_logp, hlogp, (size_t)nslice_pow2 * 2);
+    memcpy(d_logp,   fb.logp,   (size_t)fb.n);
     CK(mtlMemset(d_nproj, 0, 4));
     CK(mtlMemset(d_nlost, 0, 8));
     CK(mtlMemset(d_cursor, 0, (size_t)nregion * 4));
@@ -181,19 +197,28 @@ int main(int argc, char **argv)
     }
 
     /* ---- stage 1: transform ---- */
-    CK(MTL_LAUNCH(k_transform_0, 256, 256, 0, 0,
+    CK(MTL_LAUNCH_NAMED(kn_trans.c_str(), 256, 256, 0, 0,
                   (const uint32_t *)d_primes, (const uint32_t *)d_roots, d_plat,
                   fb.n, logI, J, L.a0, L.a1, L.b0, L.b1,
-                  d_nproj, d_nlost, (uint64_t *)nullptr));
+                  d_nproj, d_nlost, nullptr /* walk_cur */,
+                  nullptr /* rt_out */, 0u /* n_rt */));
     CK(mtlDeviceSynchronize());
     printf("\ntransform: %u projective, %llu positions lost to them\n",
            *d_nproj, *(unsigned long long *)d_nlost);
 
     /* ---- stage 2: fill, then the per-region gate ---- */
-    CK(MTL_LAUNCH(k_fill_atomic_4_0, 1024, 32, 0, 0,
-                  (const void *)d_plat, (const uint16_t *)d_slice,
-                  fb.n, xmax, logI, log_region, d_cursor, d_out, cap, d_overflow,
-                  (const uint64_t *)nullptr, (uint64_t *)nullptr));
+    /* Arguments in the kernel's own order, defaults spelled out (Metal binds
+     * every parameter). sieve_skip 0: the reference walks visit every
+     * position, so the gate must too. index/index_ovf/out_u2 are read only by
+     * the INDEX/U2 instances, so null is what the harness passes as well. */
+    CK(MTL_LAUNCH_NAMED(kn_fill.c_str(), 1024, 32, 0, 0,
+                  (const void *)d_plat, (const uint8_t *)d_logp,
+                  fb.n, xmax, logI, log_region, d_cursor, d_out, lay, d_overflow,
+                  nullptr /* walk_cur */, nullptr /* walk_next */,
+                  0 /* sieve_skip */, 0u /* j_base */,
+                  nullptr /* gate */, 0 /* gate_shift */,
+                  nullptr /* index */, 0u /* icap */, 0u /* ibase */,
+                  nullptr /* index_ovf */, 0 /* skip57 */, nullptr /* out_u2 */));
     CK(mtlDeviceSynchronize());
 
     if (*d_overflow) {
@@ -240,16 +265,20 @@ int main(int argc, char **argv)
     printf("\napply: T(i=0,j=J/2) = %u, CINIT %u, threshold %u, debug region %u\n",
            tconst, CINIT, THRESH, dbgreg);
 
-    CK(MTL_LAUNCH(k_apply_16_1_1_0_0, nregion, 256, smem, 0,
-                  (const uint32_t *)d_out, (const uint32_t *)d_cursor, cap,
-                  logI, log_region, (const uint16_t *)d_slice_logp, nslice_pow2,
-                  N, CINIT, THRESH, tconst,
-                  (uint8_t *)nullptr, d_nsurv, d_dbg, dbgreg,
+    CK(MTL_LAUNCH_NAMED(kn_apply.c_str(), nregion, 256, smem, 0,
+                  (const uint32_t *)d_out, (const uint32_t *)d_cursor, lay,
+                  logI, log_region, N, CINIT, THRESH, tconst,
+                  nullptr /* dump */, d_nsurv, d_dbg, dbgreg,
+                  /* the small-sieve tables: nsmall = 0, so never indexed, but
+                   * the loops over them are not compiled away, so bound */
                   (const uint32_t *)d_dummy, (const uint32_t *)d_dummy,
                   (const uint32_t *)d_dummy, (const uint16_t *)d_dummy16,
                   (const uint32_t *)d_dummy,
-                  0u, 0u, 0u, 0u, 0xFFFFFFFFu, d_probe,
-                  (uint32_t *)nullptr, 0, 0u, 0u, 16));
+                  0u /* nsmall */, 0u /* nblk */, 0u /* nwrp */, 0u /* nsplit */,
+                  0u /* nfold */, 0u /* ntab */, 0xFFFFFFFFu /* probe_x */, d_probe,
+                  nullptr /* survbits */, 0 /* not_both_even */,
+                  0 /* sieve_skip */, 0u /* j_base */,
+                  nullptr /* ngate: read only by NGATE */, 0 /* rec_shift */));
     CK(mtlDeviceSynchronize());
     printf("survivors: %u of %u positions\n", *d_nsurv, xmax);
 
@@ -263,28 +292,34 @@ int main(int argc, char **argv)
         uint32_t badregions = 0, firstreg = 0, firstcell = 0;
         for (uint32_t r = 0; r < ncheck; r++) {
             const uint32_t reg = 1 + (uint32_t)((uint64_t)r * (nregion - 1) / ncheck);
-            uint32_t nr = d_cursor[reg] > cap ? cap : d_cursor[reg];
+            uint32_t capb = 0;
+            const uint32_t base = bklay_base(lay, reg, &capb);
+            uint32_t nr = d_cursor[reg] > capb ? capb : d_cursor[reg];
             /* k_apply only writes dbg_cells for its dbg_region, so re-run it
              * pointed at this one. */
             CK(mtlMemset(d_dbg, 0, (size_t)ncell * 2));
             CK(mtlMemset(d_nsurv, 0, 4));
-            CK(MTL_LAUNCH(k_apply_16_1_1_0_0, nregion, 256, smem, 0,
-                          (const uint32_t *)d_out, (const uint32_t *)d_cursor, cap,
-                          logI, log_region, (const uint16_t *)d_slice_logp, nslice_pow2,
-                          N, CINIT, THRESH, tconst,
-                          (uint8_t *)nullptr, d_nsurv, d_dbg, reg,
+            CK(MTL_LAUNCH_NAMED(kn_apply.c_str(), nregion, 256, smem, 0,
+                          (const uint32_t *)d_out, (const uint32_t *)d_cursor, lay,
+                          logI, log_region, N, CINIT, THRESH, tconst,
+                          nullptr /* dump */, d_nsurv, d_dbg, reg,
+                          /* the small-sieve tables: nsmall = 0, so never indexed, but
+                           * the loops over them are not compiled away, so bound */
                           (const uint32_t *)d_dummy, (const uint32_t *)d_dummy,
                           (const uint32_t *)d_dummy, (const uint16_t *)d_dummy16,
                           (const uint32_t *)d_dummy,
-                          0u, 0u, 0u, 0u, 0xFFFFFFFFu, d_probe,
-                          (uint32_t *)nullptr, 0, 0u, 0u, 16));
+                          0u /* nsmall */, 0u /* nblk */, 0u /* nwrp */, 0u /* nsplit */,
+                          0u /* nfold */, 0u /* ntab */, 0xFFFFFFFFu /* probe_x */, d_probe,
+                          nullptr /* survbits */, 0 /* not_both_even */,
+                          0 /* sieve_skip */, 0u /* j_base */,
+                          nullptr /* ngate: read only by NGATE */, 0 /* rec_shift */));
             CK(mtlDeviceSynchronize());
             /* verify_apply_region's OWN return value counts cells >= Cinit,
              * i.e. survivors at BOUND = 0, so it is not comparable with a run
              * at any other bound. Ignore it and derive both counts from the
              * cell arrays at the threshold this run actually used. */
             (void)verify_apply_region(
-                (const uint32_t *)(d_out + (size_t)reg * cap * 4), nr, hlogp, &N,
+                (const uint32_t *)(d_out + (size_t)base * 4), nr, &N,
                 logI, log_region, reg, NORM_HORNER, CINIT, tconst,
                 NULL, NULL, NULL, NULL, 0, href.data());
             for (uint32_t i = 0; i < ncell; i++) {

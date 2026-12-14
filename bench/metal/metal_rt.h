@@ -41,6 +41,25 @@
 #include <cstring>
 #endif
 
+/* ---- CUDA's vector types, for HOST code ----------------------------------
+ * nvcc supplies uint2/uint4 and make_uint2/make_uint4 to host code too, and
+ * the unified tree's host builds tables in them (td_fill_small's uint4 fast
+ * table, the fill's uint2 records) that the GPU then reads as MSL uint2 and
+ * uint4. So the layout here is not a choice: 8- and 16-byte size AND
+ * alignment, as MSL's vector types have, asserted rather than assumed --
+ * a host array with 4-byte alignment would put element k at a different
+ * offset from the one the shader reads. */
+typedef struct __attribute__((aligned(8)))  { uint32_t x, y; }       uint2;
+typedef struct __attribute__((aligned(16))) { uint32_t x, y, z, w; } uint4;
+#ifdef __cplusplus
+static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8, "uint2 must match MSL");
+static_assert(sizeof(uint4) == 16 && alignof(uint4) == 16, "uint4 must match MSL");
+#endif
+static inline uint2 make_uint2(uint32_t x, uint32_t y)
+{ uint2 v; v.x = x; v.y = y; return v; }
+static inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w)
+{ uint4 v; v.x = x; v.y = y; v.z = z; v.w = w; return v; }
+
 /* THE PORT'S INTERACTIVITY BOUND, IN ONE PLACE.
  *
  * macOS kills a command buffer that holds the GPU too long against the UI
@@ -109,8 +128,9 @@ typedef struct {
      * number. It is NO LONGER reporting-only: main's tuned_card_defaults gives
      * --fill-gate-shift 2 to a card with a large L2 at small logI, and 0 keeps
      * a Mac on the default (-1) -- the safe answer, since that threshold was
-     * measured on NVIDIA caches. */
-    size_t l2CacheSize;
+     * measured on NVIDIA caches. `int`, as in cudaDeviceProp: upstream
+     * prints `l2CacheSize >> 20` with %d, which a size_t mismatches. */
+    int    l2CacheSize;
     /* Compute capability 0.0, deliberately. main keys card-specific defaults
      * on NVIDIA generations (tuned_card_defaults: 8.6, 8.9, 12.0 turn on
      * sparse apply, norm interpolation, fill-ahead ...). 0.0 matches none, so
@@ -245,6 +265,31 @@ inline void mtl_bind_one(mtl_argbuf_t a, int i)
     for (int k = 0; k < a.nrefs; k++) mtlUseResource(a.refs[k]);
 }
 
+/* The same thing BY VALUE: N bytes of struct (GPU addresses, typically)
+ * copied into the command at ENCODE time with setBytes, plus the R pointers
+ * that must be made resident. Prefer this to mtl_argbuf_t whenever the struct
+ * fits setBytes (4 KB): an mtl_argbuf_t's buffer is read by the GPU at
+ * EXECUTION time, so one buffer rewritten for successive launches -- from two
+ * host threads, as cofq_t's was under --cof-async -- hands a queued launch the
+ * addresses meant for a later one. A value has no such lifetime. The kernel
+ * side declares `constant T &x [[buffer(i)]]`, which setBytes feeds directly.
+ * Both members travel inside the value, so nothing points at a caller's stack
+ * frame once the argument expression has been evaluated. */
+template <size_t N, int R>
+struct mtl_argbytes_t {
+    unsigned char bytes[N];
+    const void *refs[R];
+};
+
+template <size_t N, int R>
+inline void mtl_bind_one(mtl_argbytes_t<N, R> a, int i)
+{
+    static_assert(N <= 4096, "argument struct too large for setBytes");
+    mtl_bind_bytes(a.bytes, N, i);
+    for (int k = 0; k < R; k++)
+        if (a.refs[k]) mtlUseResource(a.refs[k]);
+}
+
 /* A null kernel argument.
  *
  * THIS OVERLOAD IS LOAD-BEARING, and the bug it prevents is vicious. CUDA
@@ -278,6 +323,27 @@ inline void mtl_bind_one(T a, int i)
                       "kernel arguments must be trivially copyable");
         static_assert(sizeof(T) <= 4096,
                       "kernel argument too large for setBytes; use a buffer");
+        /* A bool binds ONE byte, and no kernel in this port takes a bool
+         * parameter: a bool here is a comparison or a logical expression
+         * reaching an int/uint parameter, whose other three bytes the kernel
+         * then reads from whatever follows. CUDA converts at the call site;
+         * Metal binds the argument's own width (the 9z-c class). The
+         * generators also refuse the obvious textual cases
+         * (portlib.pad_launch_defaults), but only the compiler knows the type.
+         * Cast to the parameter's type at the launch. */
+        static_assert(!std::is_same<typename std::remove_cv<T>::type, bool>::value,
+                      "a bool kernel argument binds 1 byte; cast it to the"
+                      " kernel parameter's type");
+        /* The same class, wider: no kernel parameter in this port is narrower
+         * than 4 bytes (checked over every kernel source, 2026-12-13), so a
+         * char/short/uint8_t/uint16_t or a narrow enum argument can only be a
+         * value that CUDA would have widened at the call site. The int ->
+         * int64_t case (9z-c) needs the parameter's own type and is NOT
+         * caught here; the launch sites cast explicitly. */
+        static_assert(!((std::is_arithmetic<T>::value || std::is_enum<T>::value)
+                        && sizeof(T) < 4),
+                      "a kernel argument narrower than 4 bytes binds too few"
+                      " bytes; cast it to the kernel parameter's type");
         mtl_bind_bytes(&a, sizeof(T), i);
     }
 }
@@ -342,6 +408,13 @@ inline mtlError_t mtl_launch(const char *kernel, mtlStream_t s, unsigned grid,
             constexpr size_t al = ptr ? 8 : alignof(T), sz = ptr ? 8 : sizeof(T);
             static_assert(ptr || std::is_trivially_copyable<T>::value,
                           "a tail argument must be a pointer or trivially copyable");
+            static_assert(!std::is_same<typename std::remove_cv<T>::type, bool>::value,
+                          "a bool kernel argument packs 1 byte; cast it to the"
+                          " kernel parameter's type (see mtl_bind_one)");
+            static_assert(!((std::is_arithmetic<T>::value || std::is_enum<T>::value)
+                            && sizeof(T) < 4),
+                          "a kernel argument narrower than 4 bytes packs too few"
+                          " bytes (see mtl_bind_one)");
             off = (off + al - 1) & ~(al - 1);
             if (al > maxal) maxal = al;
             if (off + sz > sizeof tail) { off = sizeof tail + 1; return; }
@@ -487,21 +560,9 @@ inline mtlError_t mtlEventRecord(mtlEvent_t e, mtlStream_t s) { return mtlEventR
 
 #endif  /* __cplusplus */
 
-/* Threadgroup bytes k_apply needs for one bucket region.
- *
- * CUDA's figure carries a second term, `nslice_pow2 * sizeof(uint16_t)`, for a
- * copy of the slice-log table in shared memory. This build leaves that table
- * in device memory (see metal/gen_bench_kernels.py for why), so the term is
- * gone -- and with it the 128 bytes that put log_region 14 at 32,896 B against
- * Apple's hard 32,768 B ceiling. At 14 the requirement is now exactly 32,768,
- * and every check against the ceiling is `>`, so it fits.
- *
- * It lives here because three places need it -- the pipeline, the bench_kernels
- * harness and the Phase 5 gate -- and a threadgroup length that disagrees with
- * what the kernel indexes is not a compile error, it is a wrong answer. */
-static inline size_t mtl_apply_smem(uint32_t ncell, int cellbits)
-{
-    return (size_t)ncell * (size_t)cellbits / 8;
-}
+/* (mtl_apply_smem used to live here as the one host-side definition of
+ * k_apply's threadgroup length. The unified tree has its own, k_apply_smem in
+ * bench_kernels.cu, which every launch now uses through the generated host
+ * files; a second definition here could only disagree with it.) */
 
 #endif  /* CUDA_SIEVE_METAL_RT_H */

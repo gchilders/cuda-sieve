@@ -273,8 +273,7 @@ _cm = re.findall(r'^static constexpr (uint8_t) (CF_MASKED_L3) = ([^;]+);', raw, 
 assert len(_cm) == 1, 'CF_MASKED_L3 definition changed'
 CONSTS = '/* lifted from cofac.cuh by name */\nconstant %s %s = %s;\n\n' % _cm[0]
 
-TPARAMS = portlib.kernel_template_params(['bench/bench_kernels.cu', 'bench/td.cuh',
-                                          'bench/pipeline.cuh', SRC])
+TPARAMS = portlib.kernel_template_params(portlib.KERNEL_SRCS)   # shared with the host side
 _MACROS = portlib.lift_macros(['bench/bench.h', 'bench/pipeline.cuh'],
                               ['PIPE_CELLBITS', 'NORM_CONST', 'NORM_HORNER', 'NORM_INTERP'])
 _host = []

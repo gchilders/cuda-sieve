@@ -92,13 +92,20 @@ int main(int argc, char **argv)
     if (make_batch(in, batch, 31u, 32u, &ncand)) return 1;
     printf("converted %ld candidates to batch format\n", ncand);
 
+    /* The unified tree plans ECM per side. This gate pins one configuration
+     * on both, as before. abort_after 0: bench_main applies the abort rule
+     * only to a 3LP ECM side, and c183 at lpb 31/32 is 2LP. mixed 0: forcing
+     * the width (as --limbs does here) disables mixed-width scheduling in
+     * bench_main too. So these are the values production resolves to. */
+    const uint32_t b1v[2] = { ecm_b1, ecm_b1 }, b2v[2] = { ecm_b2, ecm_b2 };
+    const int abort_after[2] = { 0, 0 }, mixed[2] = { 0, 0 };
     int rc = run_cofac(batch, out,
                        /*lim0*/ 67100000u, /*lpb0*/ 31u,
                        /*lim1*/ 134200000u, /*lpb1*/ 32u,
                        rounds, budget,
                        /*blocks*/ 256, /*threads*/ 128,
-                       meth, meth, ecm_b1, ecm_b2, ecm_curves,
-                       /*limbs0*/ limbs, /*limbs1*/ limbs, /*chunk*/ 0);
+                       meth, meth, b1v, b2v, ecm_curves, abort_after,
+                       /*limbs0*/ limbs, /*limbs1*/ limbs, mixed, /*chunk*/ 0);
     if (rc) { printf("run_cofac returned %d\n", rc); return 1; }
 
     /* Count what it wrote. */

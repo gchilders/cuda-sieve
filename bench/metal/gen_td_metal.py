@@ -43,7 +43,7 @@ if HOST_DROPPED:
     print('  dropped %d host functions from the device region: %s'
           % (len(HOST_DROPPED), ', '.join(HOST_DROPPED)))
 
-_KSRC = ['bench/bench_kernels.cu', 'bench/td.cuh', 'bench/pipeline.cuh', 'bench/cofac.cuh']
+_KSRC = portlib.KERNEL_SRCS          # one list, shared with the host generators
 TPARAMS = portlib.kernel_template_params(_KSRC)
 
 # Kernel heads whose __launch_bounds__ is chosen by #if: one __global__ first.
@@ -110,7 +110,13 @@ OPTIONAL_BUFFERS = {
     'k_resieve_scatter_coarse': ['ispow'],
     'k_scatter_sel':            ['spec', 'tdflags'],
     'k_td':                     ['fac', 'faccnt', 'nhit', 'sel', 'sm'],
-    'k_td_record_warp':         ['dn'],
+    # sm / sm_fast: NULL for a side whose line-sieved factor base is empty
+    # (nsmcap 0 -- an incomplete --cadofb file can do it on side 1), and
+    # queue_record launches this kernel for both sides unguarded. The kernel
+    # reads them only inside loops bounded by nfast/nsm, which are then 0, so
+    # CUDA is fine; Metal needs the binding to be optional. Found by the
+    # 2026-12-13 member-argument audit (127 of 129 member pointers SAFE).
+    'k_td_record_warp':         ['dn', 'sm', 'sm_fast'],
     'k_tdsmall_advance':        ['sm_fast'],
 }
 # Derived-nullable but NOT optional: see portlib.check_optional_buffers. Each
@@ -127,8 +133,16 @@ NOT_OPTIONAL = {
         'walk_cur': 'UNREAD: read only under `if constexpr (SLABBED)` in'
                     ' rs_walk_one; the host passes null only to SLABBED=false'},
 }
+# Optional for a reason the derivation cannot see: the null arrives through a
+# STRUCT MEMBER (C->d_sm[side]), and portlib follows only bare identifiers.
+_EMPTY_SIDE = ('MEMBER NULL: C->d_sm/d_sm_fast[side] stay NULL when that'
+               ' side\'s line-sieved FB is empty (pipe_td_init skips nsmcap 0),'
+               ' and pipe_td_queue_record launches for both sides unguarded')
 print('  ' + portlib.derive_optional_buffers(OPTIONAL_BUFFERS, _declared,
-                                             not_optional=NOT_OPTIONAL))
+                                             not_optional=NOT_OPTIONAL,
+                                             allow_extra={'k_td_record_warp':
+                                                 {'sm': _EMPTY_SIDE,
+                                                  'sm_fast': _EMPTY_SIDE}}))
 body, OPT_INDICES, _ = portlib.emit_kernels(body, K, TPARAMS, OPTIONAL_BUFFERS)
 
 # Address spaces inferred from call sites; these hand entries are CROSS-CHECKS.

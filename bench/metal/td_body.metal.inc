@@ -13,6 +13,7 @@ constant bool mtl_bound_6 = (mtl_bound_mask & (1u << 6)) != 0;
 constant bool mtl_bound_7 = (mtl_bound_mask & (1u << 7)) != 0;
 constant bool mtl_bound_9 = (mtl_bound_mask & (1u << 9)) != 0;
 constant bool mtl_bound_11 = (mtl_bound_mask & (1u << 11)) != 0;
+constant bool mtl_bound_13 = (mtl_bound_mask & (1u << 13)) != 0;
 constant bool mtl_bound_14 = (mtl_bound_mask & (1u << 14)) != 0;
 constant bool mtl_bound_16 = (mtl_bound_mask & (1u << 16)) != 0;
 constant bool mtl_bound_17 = (mtl_bound_mask & (1u << 17)) != 0;
@@ -2861,9 +2862,9 @@ kernel void k_td_record_warp_0(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
-    device const uint4 * sm_fast [[buffer(13)]],
+    device const uint4 * sm_fast [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nfast [[buffer(14)]],
     device bn_t * cof [[buffer(15)]],
     device uint8_t * cofbits [[buffer(16)]],
@@ -2881,9 +2882,13 @@ kernel void k_td_record_warp_0(
     uint _gdim [[threadgroups_per_grid]])
 {
     threadgroup uint4 tile_f[TD_TILE];
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
+    device const uint4 * sm_fast_opt = nullptr;
+    if (mtl_bound_13) sm_fast_opt = sm_fast;
     device const uint32_t * dn_opt = nullptr;
     if (mtl_bound_22) dn_opt = dn;
-    k_td_record_warp_body<false>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn_opt, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_record_warp_body<false>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, sm_fast_opt, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn_opt, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 kernel void k_td_record_warp_1(
@@ -2898,9 +2903,9 @@ kernel void k_td_record_warp_1(
     device const uint32_t * plist [[buffer(8)]],
     device const uint32_t * pcnt [[buffer(9)]],
     constant uint32_t &K [[buffer(10)]],
-    device const tdsmall_t * sm [[buffer(11)]],
+    device const tdsmall_t * sm [[buffer(11), function_constant(mtl_bound_11)]],
     constant uint32_t &nsm [[buffer(12)]],
-    device const uint4 * sm_fast [[buffer(13)]],
+    device const uint4 * sm_fast [[buffer(13), function_constant(mtl_bound_13)]],
     constant uint32_t &nfast [[buffer(14)]],
     device bn_t * cof [[buffer(15)]],
     device uint8_t * cofbits [[buffer(16)]],
@@ -2918,9 +2923,13 @@ kernel void k_td_record_warp_1(
     uint _gdim [[threadgroups_per_grid]])
 {
     threadgroup uint4 tile_f[TD_TILE];
+    device const tdsmall_t * sm_opt = nullptr;
+    if (mtl_bound_11) sm_opt = sm;
+    device const uint4 * sm_fast_opt = nullptr;
+    if (mtl_bound_13) sm_fast_opt = sm_fast;
     device const uint32_t * dn_opt = nullptr;
     if (mtl_bound_22) dn_opt = dn;
-    k_td_record_warp_body<true>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm, nsm, sm_fast, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn_opt, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
+    k_td_record_warp_body<true>(A, B, X, sel, n, logI, P, sq, plist, pcnt, K, sm_opt, nsm, sm_fast_opt, nfast, cof, cofbits, flags, fac, faccnt, fmax, j_base, dn_opt, tile_f, _tid, _ntid, _bid, _lid, _bdim, _gdim);
 }
 
 

@@ -44,6 +44,12 @@ BENCH=${BENCH:-./bench}
 # plan -- would depend on which card runs the gate. Probed from --help so a
 # build without the flag (the Metal port's) still runs this unchanged.
 NOCAL=$("$BENCH" --help 2>/dev/null | grep -q -- '--no-slab-calib' && echo --no-slab-calib)
+# --sparse-apply needs --apply-threads 512, which is upstream's default and
+# NOT the Metal port's (192, measured there): Metal refuses the arm rather
+# than run it dense. On Metal the sparse arms name the width they need;
+# elsewhere SPARSE_EXTRA is empty and the arms run exactly as written.
+SPARSE_EXTRA=
+"$BENCH" --help 2>/dev/null | grep -q 'select Metal device' && SPARSE_EXTRA='--apply-threads 512'
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -110,6 +116,7 @@ echo "$JOBS" | while IFS='|' read -r job jargs; do
     nbase=$(wc -l < "$TMP/$job.base.rel")
     echo "$job: base $nbase relations"
     echo "$ARMS" | while IFS='|' read -r arm aargs; do
+        case " $aargs " in *" --sparse-apply "*) aargs="$aargs $SPARSE_EXTRA" ;; esac
         # shellcheck disable=SC2086
         if ! $BENCH --pipeline --cofactor $NOCAL $jargs $aargs --relations "$TMP/$job.$arm.rel" \
             > "$TMP/$job.$arm.out" 2>&1; then

@@ -37,5 +37,18 @@
 #ifndef TDF_LIST_TRUNCATED
 #define TDF_LIST_TRUNCATED 2u
 #endif
+#ifndef TD_SMHIT_K
+#define TD_SMHIT_K 24u
+#endif
+static inline uint32_t td_inv_odd32(uint32_t m)
+{
+    uint32_t x = m;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    x *= 2u - m * x;
+    return x;
+}
 
 #endif  /* CUDA_SIEVE_TD_HOST_H */

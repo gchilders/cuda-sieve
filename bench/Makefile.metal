@@ -265,6 +265,88 @@ $(BUILD)/psocheck: metal/psocheck.mm | $(BUILD)
 psocheck: $(BUILD)/psocheck $(BUILD)/bench.metallib
 	@$(BUILD)/psocheck $(BUILD)/bench.metallib
 
+# ---- every kernel the HOST can ask for exists in the metallib -------------
+# metal/namecheck.py says why. Checks the generated host sources against the
+# BUILT library's own name list. NAMECHECK_SRC is every host source compiled
+# into a binary of this Makefile that names kernels; a hand-written gate whose
+# names are computed at run time (phase5_test.cpp) is covered by running it.
+# The control appends a name no library has and must FAIL, or the gate is
+# reading nothing.
+NAMECHECK_SRC := metal/bench_host.cpp metal/pipeline_host.inc metal/cofac_host.inc \
+                 metal/bench_main_metal.cpp metal/fbgen_gpu_metal.cpp \
+                 metal/metal_scan.cpp
+.PHONY: namecheck
+namecheck: $(BUILD)/psocheck $(BUILD)/bench.metallib
+	@$(BUILD)/psocheck $(BUILD)/bench.metallib --list > $(BUILD)/lib.names
+	@python3 metal/namecheck.py $(BUILD)/lib.names $(NAMECHECK_SRC)
+	@$(MAKE) -f Makefile.metal --no-print-directory namecheck_ctl \
+	    CTL_NAME=k_no_such_kernel \
+	    CTL_TEXT='MTL_LAUNCH_NAMED("k_no_such_kernel", 1, 1, 0, 0);'
+	@$(MAKE) -f Makefile.metal --no-print-directory namecheck_ctl \
+	    CTL_NAME=k_no_such_helper_kernel \
+	    CTL_TEXT='run_device_cases("k_no_such_helper_kernel", h, 1, 1, &bad);'
+	@$(MAKE) -f Makefile.metal --no-print-directory namecheck_ctl \
+	    CTL_NAME=k_apply_16_1_2_0_0_1 \
+	    CTL_TEXT='k = mtlKernelName("k_apply", {(long)(16), (long)(1), (long)(2), (long)(0), (long)(0), (long)(1)});'
+	@$(MAKE) -f Makefile.metal --no-print-directory namecheck_ctl \
+	    CTL_NAME='pattern has drifted' \
+	    CTL_TEXT='k = mtlKernelName( "k_fill_atomic" , {(long)(4)});'
+	@$(MAKE) -f Makefile.metal --no-print-directory namecheck_ctl \
+	    CTL_NAME=k_alg_roots_fixed_7_9_0 \
+	    CTL_TEXT='#define LF(C, M) MTL_LAUNCH(k_alg_roots_fixed_##C##_##M##_0, 1, 1, 0, 0, x)\nLF(7, 9);'
+	@$(MAKE) -f Makefile.metal --no-print-directory namecheck_ctl \
+	    CTL_NAME='outside a mtlKernelName' \
+	    CTL_TEXT='const char *b = "k_apply"; k = mtlKernelName(b, {(long)(16)});'
+	@printf '%s\n' '// renamed from "k_gone_kernel"' > $(BUILD)/namecheck_pass.cpp
+	@python3 metal/namecheck.py $(BUILD)/lib.names $(NAMECHECK_SRC) \
+	    $(BUILD)/namecheck_pass.cpp > $(BUILD)/namecheck_pass.log 2>&1 \
+	 || { echo "namecheck: a kernel name quoted in a // comment was read as a request:"; \
+	      cat $(BUILD)/namecheck_pass.log; exit 1; }
+	@echo "namecheck control: a name quoted in a comment is NOT a request, as it must not be"
+
+# One control: a source the gate must REJECT, for the reason named. Any
+# nonzero exit is not enough -- a crash would count -- so the log must carry
+# CTL_NAME. The three controls cover the three ways a name is collected:
+# a literal at a launch, a literal handed through a helper, and a templated
+# instance the device side never built (k_apply with NORMMODE 2, NGATE 1).
+# The fourth proves the closure-drift check fires; the fifth, that a kernel
+# name built by token pasting (fbgen's LAUNCH_FIXED) is expanded and checked;
+# the sixth, that a templated base handed over any other way fails. CTL_TEXT
+# goes through printf %b, so \n makes a second line.
+.PHONY: namecheck_ctl
+namecheck_ctl:
+	@printf '%b\n' '$(CTL_TEXT)' > $(BUILD)/namecheck_ctl.cpp
+	@if python3 metal/namecheck.py $(BUILD)/lib.names $(NAMECHECK_SRC) \
+	        $(BUILD)/namecheck_ctl.cpp > $(BUILD)/namecheck_ctl.log 2>&1; then \
+	    echo "namecheck CONTROL PASSED ($(CTL_NAME)) -- the gate cannot see it"; exit 1; \
+	 elif grep -q '$(CTL_NAME)' $(BUILD)/namecheck_ctl.log; then \
+	    echo "namecheck control: $(CTL_NAME) FAILS as it must"; \
+	 else echo "namecheck control: failed for the WRONG reason:"; \
+	    cat $(BUILD)/namecheck_ctl.log; exit 1; fi
+
+# ---- the --ecm-curves sigma bound (metal/gen_bench_main.py) ---------------
+# 1001 must be refused (a round's sigmas would run into the next round's),
+# and only when a side uses ECM: a rho-only run computes no sigma and must
+# still run, at the parity q's 37 relations. The accepted edge, 1000, is NOT
+# run here: at G = 1 that is ~1000 curves in one launch, a multi-second
+# command buffer on this hardware.
+CURVES_ARGS := --pipeline --cadofb ../oracle/c183.fb1 --poly ../oracle/c183.poly \
+               --qrange 120000053:120000053 --allowance 101.6 --allowance0 68.1 \
+               --cofactor --slab-j 2048
+.PHONY: curvescheck
+curvescheck: $(BUILD)/bench $(BUILD)/bench.metallib
+	@CUDA_SIEVE_METALLIB=$(abspath $(BUILD))/bench.metallib $(BUILD)/bench $(CURVES_ARGS) \
+	    --ecm-curves 1001 > $(BUILD)/curves_ecm.log 2>&1; rc=$$?; \
+	 if [ $$rc -eq 0 ] || ! grep -q "ecm-curves 1001: must be <= 1000" $(BUILD)/curves_ecm.log; then \
+	    echo "CURVES GATE: FAIL -- --ecm-curves 1001 was not refused (rc $$rc)"; exit 1; fi
+	@CUDA_SIEVE_METALLIB=$(abspath $(BUILD))/bench.metallib $(BUILD)/bench $(CURVES_ARGS) \
+	    --cof-rho --ecm-curves 1001 > $(BUILD)/curves_rho.log 2>&1 \
+	 || { echo "CURVES GATE: FAIL -- a rho-only run was refused for an ECM bound"; \
+	      grep -i "ecm-curves" $(BUILD)/curves_rho.log; exit 1; }
+	@grep "total relations" $(BUILD)/curves_rho.log | tail -1 | grep -q "total relations *37$$" \
+	 || { echo "CURVES GATE: FAIL -- rho run did not give 37 relations"; exit 1; }
+	@echo "CURVES GATE: PASS (1001 refused under ECM; rho ignores it, 37 relations)"
+
 # ---- Phase 3 gate: the metal_rt runtime shim ----------------------------
 
 $(BUILD)/rt_test.metallib: metal/rt_test.metal | $(BUILD)
@@ -288,7 +370,8 @@ rtcheck: $(BUILD)/rt_test $(BUILD)/rt_test.metallib
 # script, unmodified except for a sha256sum/shasum portability fix.
 
 METAL_OBJS   := $(BUILD)/metal_rt.o $(BUILD)/metal_scan.o
-FBGEN_CPUOBJ := fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o
+# sym.o: the unified tree's fbgen_lib.o calls sym_order_roots (sqgen_next).
+FBGEN_CPUOBJ := fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o sym.o
 
 $(BUILD)/metal_rt.o: metal/metal_rt.mm metal/metal_rt.h $(METAL_STAMP) | $(BUILD)
 	$(CXX) $(HOSTFLAGS) -c $< -o $@
@@ -447,8 +530,14 @@ fillcheck: $(BUILD)/bench
 # enough to be wrong is split across source lines, and `grep "cannot select
 # CUDA device"` on the tree that had the bug returns ZERO.
 .PHONY: msgcheck
-msgcheck:
-	@python3 metal/msgscan.py .
+msgcheck: | $(BUILD)
+	@python3 metal/msgscan.py . $(BENCH_CPUOBJ)
+	@if python3 metal/msgscan.py . $(BENCH_CPUOBJ) no_such_object.o \
+	    > $(BUILD)/msgcheck_ctl.log 2>&1; then \
+	  echo "msgcheck control: an unresolvable linked object PASSED"; exit 1; \
+	elif grep -q 'no_such_object.o resolves to 0' $(BUILD)/msgcheck_ctl.log; then \
+	  echo "msgcheck control: an unresolvable linked object FAILS, as it must"; \
+	else cat $(BUILD)/msgcheck_ctl.log; exit 1; fi
 
 # The sound check behind portlib's lambda inlining: compile each translation
 # unit that carries inlined copies with -Wshadow and fail on any declaration
@@ -521,7 +610,7 @@ validationcheck: $(BUILD)/bench ../oracle/c183.fb1
 	    --poly ../oracle/c183.poly --qrange 120000053:120000053 \
 	    --allowance 101.6 --allowance0 68.1 --cofactor 2>&1 \
 	  | tee $(BUILD)/validation.log | grep -E "total relations" | tail -1
-	@grep -q "total relations *37$$" $(BUILD)/validation.log \
+	@grep "total relations" $(BUILD)/validation.log | tail -1 | grep -q "total relations *37$$" \
 	  || { echo "METAL VALIDATION GATE: FAIL (default arm)"; \
 	       grep -iE "assertion|missing Buffer" $(BUILD)/validation.log | head -3; exit 1; }
 # The default arm does not launch every kernel. --resieve-rows derives from
@@ -542,23 +631,47 @@ validationcheck: $(BUILD)/bench ../oracle/c183.fb1
 	    --allowance 101.6 --allowance0 68.1 --cofactor \
 	    --fill-rows 4 --resieve-rows 2>&1 \
 	  | tee $(BUILD)/validation_rows.log | grep -E "total relations" | tail -1
-	@grep -q "total relations *83$$" $(BUILD)/validation_rows.log \
+	@grep "total relations" $(BUILD)/validation_rows.log | tail -1 | grep -q "total relations *83$$" \
 	  || { echo "METAL VALIDATION GATE: FAIL (row arm relations)"; exit 1; }
+# --no-smallsieve leaves the five small-sieve tables NULL in both the pipeline
+# and the harness (members of memset-0 structs, allocated only with the small
+# sieve), and the optional-buffer derivation cannot see a null that travels
+# through a struct member. Before they were declared optional, metal_rt
+# refused every apply launch ("argument(s) 13 14 15 16 17 passed null"), so a
+# documented upstream option simply did not run. 8 relations, not 37: the
+# survivor threshold is unchanged while the small primes' log mass is gone.
+	@echo "== --no-smallsieve (pipeline and harness) under MTL_DEBUG_LAYER=1 =="
+	@MTL_DEBUG_LAYER=1 CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib \
+	    $(BUILD)/bench --pipeline --cadofb ../oracle/c183.fb1 \
+	    --poly ../oracle/c183.poly --qrange 120000053:120000053 \
+	    --allowance 101.6 --allowance0 68.1 --cofactor --no-smallsieve 2>&1 \
+	  | tee $(BUILD)/validation_nss.log | grep -E "total relations" | tail -1
+	@grep "total relations" $(BUILD)/validation_nss.log | tail -1 | grep -q "total relations *8$$" \
+	  || { echo "METAL VALIDATION GATE: FAIL (--no-smallsieve pipeline)"; \
+	       grep -iE "passed null|assertion" $(BUILD)/validation_nss.log | head -3; exit 1; }
+	@MTL_DEBUG_LAYER=1 CUDA_SIEVE_METALLIB=$(CURDIR)/$(BUILD)/bench.metallib \
+	    $(BUILD)/bench --cadofb ../oracle/c183.fb1 --poly ../oracle/c183.poly \
+	    --qrange 120000053:120000053 --allowance 101.6 --no-smallsieve \
+	    > $(BUILD)/validation_nssh.log 2>&1 \
+	  || { echo "METAL VALIDATION GATE: FAIL (--no-smallsieve harness)"; \
+	       grep -iE "passed null|assertion" $(BUILD)/validation_nssh.log | head -3; exit 1; }
+	@grep -E "survivors:" $(BUILD)/validation_nssh.log
 # Assert on the ASSERTION, not only on the relation count. The missing
 # binding above produced the right relations anyway -- `if (ispow && ...)`
 # with an unset pointer behaved like the nullptr the host meant -- so a gate
 # that only counts relations passes the very bug it is named for.
-	@for f in $(BUILD)/validation.log $(BUILD)/validation_rows.log; do \
+	@for f in $(BUILD)/validation.log $(BUILD)/validation_rows.log \
+	          $(BUILD)/validation_nss.log $(BUILD)/validation_nssh.log; do \
 	    if grep -qiE "failed assertion|missing Buffer" $$f; then \
 	        echo "METAL VALIDATION GATE: FAIL -- validation complained in $$f"; \
 	        grep -iE "failed assertion|missing Buffer" $$f | head -3; exit 1; \
 	    fi; done
-	@echo "METAL VALIDATION GATE: PASS (default + row tier, no assertions)"
+	@echo "METAL VALIDATION GATE: PASS (default + row tier + --no-smallsieve, no assertions)"
 
 # ---- Phase 5 gate: the sieve against the tree's own CPU ground truth -----
 
 SIEVE_CPUOBJ := verify_cpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o \
-                platform.o rfb.o
+                platform.o rfb.o sym.o
 
 MSL_HEADERS := metal/cuda_msl_compat.h metal/softfp64.h metal/portable_log2.h \
                metal/sf_sites.h metal/bigint_msl.h metal/prp_msl.h \
@@ -643,8 +756,14 @@ cofaccheck: $(BUILD)/cofac_test
 # bench_main_metal.cpp and bench_host.cpp in place of the two .cu files and
 # the metal_rt shim in place of the CUDA runtime.
 
+# The CPU objects the CUDA Makefile links into bench (its C_SRCS, CPP_SRCS and
+# the runlog/watchdog/fbgen_lib it adds by hand). The unified tree added
+# tuned.c (per-card defaults and saved tuning) and sym.c (--sym orbits).
+# msgcheck scans the SOURCE of each object named here, so a CPU object left
+# off this list is also a file msgcheck never reads.
 BENCH_CPUOBJ := fb_load.o verify_cpu.o poly.o primes.o rfb.o fb_cado.o \
-                platform.o boinc_support.o runlog.o watchdog.o fbgen_lib.o
+                platform.o tuned.o sym.o boinc_support.o runlog.o watchdog.o \
+                fbgen_lib.o
 
 METAL_TU := $(BUILD)/bench_main.o $(BUILD)/bench_host.o $(BUILD)/metal_rt.o \
             $(BUILD)/metal_scan.o $(BUILD)/fbgen_gpu_lib.o
