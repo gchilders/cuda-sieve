@@ -782,3 +782,10 @@ loop, and check the placement rather than reaching for `--fuzz`.
 **What a future measurement would need**: a discrete RDNA card, not this box
 (ground rules), and the shared-memory ceiling addressed first -- at 1 block/CU
 the occupancy question is `log_region`/smem (item 2), not registers.
+
+## Item 8: defaults retune after the 101cbfc sync (2026-12-13) -- DONE
+
+`--sparse-apply` and `--norm interp` on, `--fill-s0-dyn` off at the default
+fill grid, `--instances 1` by default. Measured on gfx1103 only; see
+CLAUDE.md, "HIP default retune after the 101cbfc sync", for the numbers and
+what a discrete RDNA card would need to confirm.

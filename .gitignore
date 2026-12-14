@@ -119,3 +119,6 @@ bench/bench.*-[0-9]*
 # bench/tune.sh's default output directory, made in the working directory.
 # Untracked, it would set the build stamp's -dirty flag on the next make.
 tune.*/
+
+# hipcheck.sh scratch dir (removed on exit; left only if the run is killed)
+.hipcheck.*/

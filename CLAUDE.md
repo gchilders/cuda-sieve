@@ -21,6 +21,12 @@ distribution to BOINC volunteers on Windows and Linux.
   number in every case calibration doesn't reach (below the trigger, or an
   explicit --slab-j) -- flagged here explicitly rather than silently, code
   review having found it in tension with the rule above.
+  **Second acknowledged exception, 2026-12-13, at the user's request**: the
+  post-101cbfc retune ships four defaults measured only here to every
+  GFX_ARCH=all target -- `--sparse-apply` and `--norm interp` on,
+  `--fill-s0-dyn` off at the default fill grid, `--instances 1`. Same caveat
+  as above: directionally suggestive, not a substitute for a discrete RDNA
+  card. See "HIP default retune after the 101cbfc sync" for the numbers.
 
 ## Ground rules
 - Do not modify the CUDA build without recording it here. The HIP port lives
@@ -51,6 +57,12 @@ distribution to BOINC volunteers on Windows and Linux.
   differentially tested on HIP but not on CUDA.
 - Acceptance test: HIP build output must be byte-identical to the CUDA
   build's relations on the oracle jobs, with `make -C bench check` green.
+  Since the 2026-12-13 retune the HIP default is `--norm interp`, which main
+  documents as approximate (exact Horner fallback on steep spans). Compare
+  against a CUDA card that also defaults to interp (sm_86/89/120), or pin
+  `--norm horner` on BOTH builds; a Horner-default card (Turing, Hopper,
+  A100) against the HIP default is not a valid identity test. c183 at
+  logI 15 and 16 happened to be byte-identical either way.
 - Warp width 32 is assumed throughout (`>> 5`, `& 31`, lane 31 broadcasts).
   Correct on RDNA under HIP; do not "fix" it.
 
@@ -1413,6 +1425,8 @@ byte-identical; pipeline_hip.cuh maps its four CUDA names to HIP with
 - `tuned_card_defaults` is called with compute capability 0.0 on HIP: its
   rows key on CUDA cc, and RDNA4 reports 12.0, which would have inherited
   Blackwell's sparse_apply / norm_interp / slab_fill_ahead unmeasured.
+  Since the retune below, sparse_apply and norm_interp are set to 1 on HIP
+  after that call, on HIP's own measurement; slab_fill_ahead stays off.
 - Launch bounds: measured values kept (k_apply (512,2), k_fill_l1/l2 (512,1)).
   New sites get the thread ceiling only: k_cofac_ecm (256), whose stage-2
   table is now striped by tid at COFAC_THREADS_MAX; k_fill_s0_dyn,
@@ -1490,7 +1504,9 @@ Confirmed and fixed:
   null stream, and kernel-level overlap between them is lost. Relations are
   unaffected. The comment claiming otherwise is corrected in
   pipeline_hip.cuh. Adding the flag changes stream semantics build-wide and
-  needs instcheck plus a timed comparison on AMD first.
+  needs instcheck plus a timed comparison on AMD first. The comparison
+  without the flag has since been made, and lost: the HIP default is now
+  `--instances 1` (see the retune section below).
 
 Refuted: td.cuh's index copy lagging the working tree (an uncommitted state,
 not a defect); `FILL_ROWS_I16_MIN_SMS` against the AMD CU count (twice;
@@ -1509,3 +1525,97 @@ as an untimed card by design).
 **Deploy note:** ckpt.h's fingerprinted job text gained per-side b1/b2 and an
 `abort=` field in this pull, so a checkpoint
 written by the ef101ca deploy will not resume under this build.
+
+## HIP default retune after the 101cbfc sync (2026-12-13)
+
+Asked whether the sync needed a retune and how it compared to the release.
+Every number here is from this box's gfx1103 iGPU, at the user's request (the
+machine rule: measure here when asked, do not generalise to discrete cards).
+Job: c183, `--pipeline --cofactor`, deployed geometry (logI 15); interleaved
+arms, 10-20 s pauses, relations byte-identical in every arm unless noted.
+
+**Release (ef101ca) against the sync (e265391), before the retune**, 40 q,
+5 rounds, every new run faster than every old one:
+
+| | ef101ca | e265391 |
+|---|---|---|
+| wall per q, COMPLETE (median) | 483 ms | 370 ms (-23%) |
+| whole process (median) | 26.8 s | 20.3 s (-24%) |
+| relations | 1878 | 1876 (strict subset; main's cof-abort rule) |
+| device memory, steady state | 2.74 GB | 2.27 GB |
+| device memory, peak | 4.32 GB (old calibration's 2^29 probe) | ~2.3 GB |
+| host working set, peak | 1855 MB | 386 MB (both ~385 MB with calibration off) |
+
+The gain is mostly Kyle's cofactor work: device time 53 -> 23 ms/q, and the
+old build's ~68 ms/q of in-loop cofactor flushes are gone.
+
+**Knob sweep on e265391** (slab pinned at calibration's 2048 rows, 3 rounds):
+slab 4096 +5.4%, 8192 +51%, 16384 +177% (calibration already picks 2048, so
+no change); `--sparse-apply` -7.9%; `--norm interp` -2.7%; both -10.2%;
+plus `--no-fill-s0-dyn` -11.3% total; release small-sieve cuts 64/1024 +1.6%
+(keep main's 36/256); `--no-fill-skip57` +0.6% (keep); `--cof-abort 0` +2.2%
+for 2 more relations (keep the abort rule). `--instances` on a bounded 300-q
+band: auto picked 2, 128.5 s, against 121.4 s for `--instances 1`.
+
+**Changed (bench_main_hip.cpp only, HIP fork; CUDA untouched):**
+- `card_def.sparse_apply = 1`, `card_def.norm_interp = 1` after
+  `tuned_card_defaults(0, 0, ...)`. Their shape checks still apply.
+- `--fill-s0-dyn` off by default when k_fill_atomic runs HIP's default grid
+  (FILL_BLOCKS_DEFAULT x FILL_THREADS_DEFAULT); any other grid, from a flag
+  or a saved entry, keeps side 0 on k_fill_s0_dyn, the same untimed-grid rule
+  main uses for sm_86. (First draft forced it off unconditionally; review
+  caught that it moved side 0 onto untimed grids.)
+- `cfg.instances = 1` instead of auto. `--instances auto` and `N` still work.
+
+**After the retune**, same binary, 3 rounds:
+
+| | old HIP defaults | new defaults | change |
+|---|---|---|---|
+| logI 15, 40 q, wall per q | 361 ms | 322 ms | -10.8% |
+| logI 16, 20 q, wall per q | 1162 ms | 981 ms | -15.6% |
+| 300-q bounded band, whole process | 128.6 s (auto -> 2) | 110.8 s | -13.9% |
+
+The s0-dyn check at logI 16, against the new defaults rather than the old:
+new defaults + `--fill-s0-dyn` 1000 ms, new defaults 981 ms, so off still wins.
+
+Against the release that is about 1.5x throughput per q at logI 15.
+
+**Not measured:** any discrete RDNA card. sparse-apply and norm interp are
+algorithm choices main turns on for sm_86/89/120 too, so they should carry;
+s0-dyn's -1.1% and the instances result depend on occupancy and on the
+missing per-thread default stream, and could differ on a discrete card.
+
+**Gate coverage this changes -- run `sh hipcheck.sh` after the usual gates.**
+The HIP defaults now differ from main's, which opens three holes in main's
+gate scripts. `bench/hipcheck.sh` (HIP-only, new) closes them without
+modifying those scripts:
+- no gate script passes `--fill-s0-dyn`, so on HIP nothing ran
+  k_fill_s0_dyn. hipcheck re-runs fillcheck.sh unmodified with every
+  `--pipeline` run forced to `--fill-s0-dyn` by a wrapper `bench` in a scratch
+  directory beside bench/, after showing the flag reaches the kernel.
+- instcheck's "default on a short band" case is vacuous on HIP (the default
+  is 1, so auto never runs). hipcheck asks for `--instances auto` on a one-q
+  band and requires "auto: 1 ... too short for two".
+- sym.c is compiled with ROCm's clang-cl in the HIP build (`__int128`), not
+  the compiler symcheck.sh's own build uses, and nothing ran `--sym` in
+  bench_hip.exe. hipcheck runs sym4e and sym4r with and without `--sym` and
+  `--check-relations` both.
+cofcheck's comments about the norm default describe main's cards, not HIP
+(not patched).
+
+**Gates on the retuned binary** (gfx1103), all matching the pre-retune
+baseline in the sync section above:
+
+| gate | result |
+|---|---|
+| `cofcheck.sh` | 114 PASS / 5 FAIL / 1 SKIP: the same five one-slab FAILs and the same SKIP; run twice, before and after the review fixes |
+| `calibcheck.sh` | 18 / 18 |
+| `instcheck.sh` | 11 PASS / 1 FAIL / 1 SKIP: the Win32 SIGTERM case and `--device 1` |
+| `fillcheck.sh` | 100 ok, 1 FAIL: `c194-i16`, whose `oracle/c194.roots1.m16` is not in this checkout |
+| `chunksimcheck.sh` | PASS (its control fails as it must, 28 violations) |
+| `chunkcheck.sh ./bench_hip.exe ../oracle/c183.poly 200 384` | PASS: valve fired at 1540 ms (9216 -> 4788 records/launch), then 1167 ms, then silent |
+| `hipcheck.sh` (new) | all PASS: wrapper reaches k_fill_s0_dyn (48 x 128); fillcheck with `--fill-s0-dyn` forced 100 ok (c194 SKIP, missing input); `--instances auto` on one q says "too short for two"; `--sym` sym4e 2,233,398 / `--no-sym` 2,233,400 and sym4r 2,138,703 / 2,131,460 relations, every one verified by `--check-relations` |
+
+The driver-version logger's rewrite (RegGetValueA) was exercised by forcing
+`HIP_VISIBLE_DEVICES=7`: it printed this box's driver
+(32.0.32029.2010, 11-18-2026) after "no ROCm-capable device".

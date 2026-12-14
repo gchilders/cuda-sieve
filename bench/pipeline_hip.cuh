@@ -4865,10 +4865,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                    " log norm (default interp needs --region in 7..logI and"
                    " 64..960 words/warp in multiples of 64)\n");
         else
+            /* HIP fork: unreachable while card_def.norm_interp is 1 for
+             * every AMD target (bench_main_hip.cpp); worded for this build
+             * rather than main's NVIDIA list in case that changes. */
             printf("  --norm horner: side 1's apply uses exact per-position Horner"
-                   " log norm (this card's default; --norm interp is on by"
-                   " default only on sm_86, sm_89 and sm_120, where it was"
-                   " timed)\n");
+                   " log norm (this card's default; --norm interp to use"
+                   " interpolation)\n");
     } else {
         printf("  --norm horner: side 1's apply uses exact per-position Horner"
                " log norm\n");
@@ -4893,9 +4895,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                    SPARSE_APPLY_LOGI_MIN, SPARSE_APPLY_LOGI_MAX,
                    SPARSE_APPLY_REGION_MIN);
         else
-            printf("  --sparse-apply: off, this card's default: on by default"
-                   " only on sm_86 (Ampere), sm_89 (Ada) and sm_120 (Blackwell),"
-                   " where it was timed; --sparse-apply to use it\n");
+            /* HIP fork: unreachable while card_def.sparse_apply is 1 for
+             * every AMD target (bench_main_hip.cpp); see the --norm note. */
+            printf("  --sparse-apply: off, this card's default;"
+                   " --sparse-apply to use it\n");
     }
     if (cfg->small_sieve) {
         printf("  --tiny-fold: %s\n", cfg->tiny_fold
@@ -8613,9 +8616,10 @@ static int pipe_impl_any(const slab_plan_t *P, const fb_t *fb1,
  * shares the one legacy null stream and kernel-level overlap between
  * instances is lost. Relations are unaffected (instcheck is byte-identity).
  * Adding the flag changes stream semantics for the whole build, so it needs
- * its own instcheck and serial-vs-concurrent identity run, and auto's choice
- * of 2 has never been timed on AMD either way. Open item, CLAUDE.md sync
- * 101cbfc.
+ * its own instcheck and serial-vs-concurrent identity run. Without it, two
+ * instances measured slower than one on gfx1103 (300-q c183: 128.5 s
+ * against 121.4 s), so the HIP default is --instances 1, not auto
+ * (bench_main_hip.cpp). Open item, CLAUDE.md sync 101cbfc.
  *
  * Each instance is an ordinary band over its share, with its own relation
  * file NAME.inst<k>: its own .part, checkpoint, BOINC recovery counter,

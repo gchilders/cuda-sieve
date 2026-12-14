@@ -188,7 +188,8 @@ static void usage(void)
 "                   in q order at the end -- the same file. auto: two when two\n"
 "                   fit in VRAM at the slab one would get alone and the band\n"
 "                   holds >= " BENCH_STR(PIPE_INST_AUTO_MIN_Q) " special-q, else one. A band under way\n"
-"                   keeps its N (NAME.instances)                     [auto]\n"
+"                   keeps its N (NAME.instances)  [1 on HIP: this build has\n"
+"                   no per-thread default stream, and two measured slower]\n"
 "  --qspan          pipeline: report each q's GPU-timeline span, which\n"
 "                   splits `unaccounted` into host-with-no-GPU-work-in-\n"
 "                   flight and idle between stages (STATUS item 19)\n"
@@ -402,16 +403,15 @@ static void usage(void)
 "  --fill-s0-dyn / --no-fill-s0-dyn  --pipeline only; on slabbed gated runs,\n"
 "                   run side 0's fill in k_fill_s0_dyn on its own confined\n"
 "                   1-wave grid (ignoring --fill-blocks/--fill-threads) so\n"
-"                   stream-0 TD co-resides inside it [on, but off on sm_86\n"
-"                   at logI 16 when k_fill_atomic runs the card's 589824 x 32\n"
-"                   grid, which wins there; --no-fill-s0-dyn restores\n"
-"                   k_fill_atomic]\n"
+"                   stream-0 TD co-resides inside it [off on HIP at the\n"
+"                   default fill grid, measured slower on one RDNA3 iGPU;\n"
+"                   on under another --fill-blocks/--fill-threads]\n"
 "  --fill-u2 / --no-fill-u2  --pipeline only; on slabbed runs, store side 0's\n"
 "                   records and resieve index interleaved (uint2, 2x the index\n"
 "                   VRAM) when free VRAM allows, under k_fill_s0_dyn or k_fill_atomic\n"
 "                   [on; --no-fill-u2 keeps them in separate arrays]\n"
 "  --norm interp|horner  side 1's apply log-norm method\n"
-"                   [interp on sm_86/89/120 when shape fits, else horner]\n"
+"                   [interp on HIP when shape fits, else horner]\n"
 "                   interp uses guarded 128-cell quadratic interpolation with\n"
 "                   exact Horner fallback on steep/sign-change spans\n"
 "                   (approximate; needs --region in 7..logI and 64..960\n"
@@ -424,8 +424,7 @@ static void usage(void)
 "                   a row-wide sparse kernel over side 1's survivors. Needs\n"
 "                   --norm-gate, logI in 12..16, --region in 6..logI and\n"
 "                   --apply-threads 512. Output-identical  [on with\n"
-"                   --norm-gate on sm_86 (Ampere), sm_89 (Ada) and sm_120\n"
-"                   (Blackwell), where it was timed; off elsewhere until timed]\n"
+"                   --norm-gate on HIP (timed on one RDNA3 iGPU so far)]\n"
 "  --sparse-apply-rows N  rows per sparse block: 0=auto, 1, 2         [0]\n"
 "  --resieve-scan / --no-resieve-scan  --pipeline only; side 0's resieve\n"
 "                   reads its pairs from its own gated fill records instead\n"
@@ -1412,6 +1411,21 @@ static int fill_rows_dependents(bench_cfg_t *cfg, int fill_row_bands_set)
  * directly against their own docs this session), so the only way to learn
  * where that boundary actually falls is to log every real failing host's
  * driver version and see what accumulates in stderr.txt across the fleet. */
+#ifdef _WIN32
+/* One REG_SZ value into buf, always NUL-terminated, "" when absent, of another
+ * type, or too long. RegGetValueA with RRF_RT_REG_SZ terminates the string;
+ * RegQueryValueExA does not, and leaves the buffer undefined on
+ * ERROR_MORE_DATA (an OEM driver description of 256+ bytes). */
+static void bench_reg_str(HKEY h, const char *name, char *buf, DWORD n)
+{
+    DWORD sz = n;
+    if (RegGetValueA(h, NULL, name, RRF_RT_REG_SZ, NULL, buf, &sz)
+        != ERROR_SUCCESS)
+        buf[0] = 0;
+    buf[n - 1] = 0;
+}
+#endif
+
 static void bench_log_amd_driver_version(void)
 {
 #ifdef _WIN32
@@ -1429,8 +1443,8 @@ static void bench_log_amd_driver_version(void)
         return;
     }
     for (i = 0; ; i++) {
-        char sub[16], desc[256], ver[64], date[64];
-        DWORD subLen = sizeof sub, sz;
+        char sub[256], desc[256], ver[64], date[64];   /* 255: max key name */
+        DWORD subLen = sizeof sub;
         HKEY hSub;
 
         if (RegEnumKeyExA(hClass, i, sub, &subLen, NULL, NULL, NULL, NULL)
@@ -1438,16 +1452,11 @@ static void bench_log_amd_driver_version(void)
             break;
         if (RegOpenKeyExA(hClass, sub, 0, KEY_READ, &hSub) != ERROR_SUCCESS)
             continue;
-        desc[0] = 0;
-        sz = sizeof desc;
-        RegQueryValueExA(hSub, "DriverDesc", NULL, NULL, (BYTE *)desc, &sz);
+        bench_reg_str(hSub, "DriverDesc", desc, sizeof desc);
         if (desc[0] && (strstr(desc, "AMD") || strstr(desc, "Radeon") ||
                         strstr(desc, "ATI"))) {
-            ver[0] = 0; date[0] = 0;
-            sz = sizeof ver;
-            RegQueryValueExA(hSub, "DriverVersion", NULL, NULL, (BYTE *)ver, &sz);
-            sz = sizeof date;
-            RegQueryValueExA(hSub, "DriverDate", NULL, NULL, (BYTE *)date, &sz);
+            bench_reg_str(hSub, "DriverVersion", ver, sizeof ver);
+            bench_reg_str(hSub, "DriverDate", date, sizeof date);
             fprintf(stderr,
                     "BOINC: installed AMD display driver: \"%s\", version"
                     " %s, dated %s\n", desc, ver[0] ? ver : "(unknown)",
@@ -1854,8 +1863,10 @@ static int inst_any_artifact(const char *rel, char *which, size_t n)
  * whatever --instances says, and a NAME.part means one pipeline. A fresh band
  * leaves plan->n at 0 for run_pipeline, which picks N against the VRAM model
  * (--instances auto) or takes the number given, and writes the manifest. */
-/* --instances was given on the command line. The default is auto (0) too, but
- * a band that cannot be split says so only to someone who asked for one. */
+/* --instances was given on the command line. On main the default is auto (0)
+ * too; on HIP it is 1 (see cfg's defaults), so a default HIP run takes
+ * inst_prepare's --instances 1 early return. A band that cannot be split
+ * says so only to someone who asked for one. */
 static int g_instances_set = 0;
 
 static int inst_prepare(bench_cfg_t *cfg, const poly_t *POLY, int qrange_set,
@@ -2062,7 +2073,12 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
      * (finding 8); leaving those as defaults meant the commands in RESULTS
      * reproduced a path nobody would ship. */
     cfg.logI = 15; cfg.J = 16384; cfg.slab_j = 0; cfg.slab_vram = 0;
-    cfg.instances = 0;      /* auto: two when they fit, see run_pipeline */
+    /* HIP: one, not auto. This build has no per-thread default stream, so
+     * two instances share the legacy null stream and cannot overlap: on
+     * gfx1103, a 300-q c183 band took 128.5 s with two (what auto picks)
+     * against 121.4 s with one, relations identical. --instances auto and
+     * --instances N still work as on main. */
+    cfg.instances = 1;
     cfg.inst = NULL;
     cfg.log_region = 14;
     cfg.record_bytes = 4; cfg.fill_mode = FILL_ATOMIC; cfg.fill_streams = 0;
@@ -3533,6 +3549,16 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * norm_interp, all measured only on NVIDIA. The L2-keyed gate shift
          * still applies; it is a cache-size rule, not an architecture one. */
         tuned_card_defaults(0, 0, cfg.logI, (int)prop.l2CacheSize, &card_def);
+        /* HIP's own rows, measured on gfx1103 (780M) on 2026-12-13: c183,
+         * --pipeline --cofactor, logI 15 at the calibrated 2048-row slab,
+         * 40 q, 3 interleaved rounds, relations byte-identical in every arm.
+         * --sparse-apply -7.9%, --norm interp -2.7%, both -10.2%. Both are
+         * algorithm choices main also turns on for sm_86/89/120; neither is
+         * timed on a discrete RDNA card yet. --fill-s0-dyn and --instances
+         * get their HIP defaults where they are resolved, below and in
+         * cfg's defaults. */
+        card_def.sparse_apply = 1;
+        card_def.norm_interp = 1;
         if (cfg.pipeline) {
             cfg.ss_warp_cut_card = (uint32_t)card_def.ss_warp_cut;
             cfg.fill_blocks_card = card_def.fill_blocks;
@@ -3591,15 +3617,24 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * or --fill-threads keeps side 0 on k_fill_s0_dyn, as it was when
          * such an entry was timed (row 64 onward), and does not move side 0
          * onto an untimed grid. A --fill-s0-dyn flag still wins. tune.sh
-         * cannot time this choice (--fill-s0-dyn is not a tuned family). */
+         * cannot time this choice (--fill-s0-dyn is not a tuned family).
+         *
+         * HIP: the same rule with HIP's own timed grid. tuned_card_defaults
+         * gets cc 0.0, so there is no card grid and k_fill_atomic runs
+         * FILL_BLOCKS_DEFAULT x FILL_THREADS_DEFAULT; on that grid side 0
+         * goes to k_fill_atomic. gfx1103 (780M), c183 logI 15, on top of
+         * --sparse-apply and --norm interp: -1.1%, 3 interleaved rounds, arms
+         * not overlapping, relations byte-identical. k_fill_s0_dyn's grid
+         * leaves an NVIDIA SM a third of its threads for stream-0 TD; an RDNA
+         * CU has less to spare. Any other --fill-blocks/--fill-threads, from a
+         * flag or a saved entry, keeps side 0 on k_fill_s0_dyn as above. */
         if (cfg.fill_s0_dyn < 0) {
-            const int s0_grid_timed =
-                fill_blocks_auto(&cfg) == TUNED_CARD_FILL_BLOCKS &&
+            const int s0_grid_timed_hip =
+                fill_blocks_auto(&cfg) == FILL_BLOCKS_DEFAULT &&
                 (cfg.fill_threads ? cfg.fill_threads : FILL_THREADS_DEFAULT) ==
                     FILL_THREADS_DEFAULT;
             cfg.fill_s0_dyn_default = 1;
-            cfg.fill_s0_dyn = (cfg.pipeline && card_def.fill_s0_atomic &&
-                               s0_grid_timed) ? 0 : 1;
+            cfg.fill_s0_dyn = (cfg.pipeline && s0_grid_timed_hip) ? 0 : 1;
         }
 
         /* --slab-fill-ahead's default, which needs the card: on only on the
@@ -3632,7 +3667,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * region in 6..logI, 512 apply threads); off elsewhere until timed on
          * Turing/Hopper/A100. An explicit --sparse-apply on an unsupported
          * shape is refused rather than silently running dense while the banner
-         * and run log say sparse-apply=1. */
+         * and run log say sparse-apply=1.
+         * HIP: card_def.sparse_apply is 1 for every AMD target (set after
+         * tuned_card_defaults above, timed on gfx1103 only so far). */
         {
             const int athr = cfg.apply_threads ? cfg.apply_threads : 512;
             const int sp_shape_ok = (cfg.logI >= SPARSE_APPLY_LOGI_MIN &&
@@ -3676,7 +3713,9 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         /* --norm default under --pipeline (finding 167): guarded 128-cell
          * quadratic log-norm interpolation on the timed architectures (sm_86,
          * sm_89, sm_120 via tuned_card_defaults) whenever the launch shape
-         * fits; exact Horner elsewhere until timed on Turing/Hopper/A100. */
+         * fits; exact Horner elsewhere until timed on Turing/Hopper/A100.
+         * HIP: card_def.norm_interp is 1 for every AMD target (set after
+         * tuned_card_defaults above, timed on gfx1103 only so far). */
         if (cfg.norm_mode < 0) {
             const uint32_t athr = (uint32_t)(cfg.apply_threads ? cfg.apply_threads : 512);
             cfg.norm_mode_default = 1;

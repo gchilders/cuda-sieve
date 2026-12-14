@@ -4365,9 +4365,11 @@ static int verify_ss_first_device(void)
  * available substitute for the register-pressure table STATUS.md keeps for
  * the CUDA build's ptxas -v output (those numbers don't transfer to AMD's
  * compiler at all). Prints register/shared-mem usage and achievable
- * occupancy for the kernels __launch_bounds__ was dropped from
- * (k_fill_l1/k_fill_l2/k_apply), plus k_fill_atomic for comparison since
- * that's what --fill-mode atomic (the default) actually launches instead.
+ * occupancy for k_fill_l1/k_fill_l2/k_apply, whose __launch_bounds__ were
+ * re-measured for HIP ((512,1), (512,1), (512,2) -- item 1), plus
+ * k_fill_atomic for comparison since that's what --fill-mode atomic (the
+ * default) actually launches instead. k_apply is listed at --region 13 and 14
+ * (r13/r14): its dynamic LDS, and so its occupancy, depends on the region.
  * Triggered by the BENCH_DUMP_KERNEL_ATTRS env var rather than a CLI flag,
  * to avoid touching the CLI parser for a one-off tuning tool -- reusable
  * for the rest of HIP_TUNING_PLAN.md's items, not meant to ship enabled. */
@@ -4413,13 +4415,13 @@ extern "C" void bench_dump_kernel_attrs(void)
      * cells + 512-slice table sizes, which k_apply no longer launches with. */
     const size_t apply13 = ((size_t)1 << 13) * 16 / 8 + SS_TAB_WORDS * 4;
     const size_t apply14 = ((size_t)1 << 14) * 16 / 8 + SS_TAB_WORDS * 4;
-    dump_one_kernel_attrs("k_apply<16,1,HORNER,false>",
+    dump_one_kernel_attrs("k_apply<16,1,HORNER,false> r13",
                            reinterpret_cast<const void *>(k_apply<16, 1, NORM_HORNER, false>),
                            512, apply13);
-    dump_one_kernel_attrs("k_apply<16,1,HORNER,false>",
+    dump_one_kernel_attrs("k_apply<16,1,HORNER,false> r14",
                            reinterpret_cast<const void *>(k_apply<16, 1, NORM_HORNER, false>),
                            512, apply14);
-    dump_one_kernel_attrs("k_apply<16,1,HORNER,true>",
+    dump_one_kernel_attrs("k_apply<16,1,HORNER,true> r14",
                            reinterpret_cast<const void *>(k_apply<16, 1, NORM_HORNER, true>),
                            512, apply14);
 }
