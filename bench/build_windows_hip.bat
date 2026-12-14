@@ -241,10 +241,15 @@ if not defined HIP_SCRATCH set "HIP_SCRATCH=-Xclang -target-feature -Xclang +ena
 set "HIPFLAGS=-O2 -std=c++17 %HIP_ARCH% %HIP_DEVLIB% %HIP_SCRATCH% -D_CRT_SECURE_NO_WARNINGS -DBENCH_HIP_BUILD %CF_LMAX_DEF% %BN_LIMBS_DEF% %PIPE_K_DEF% %DEFS%"
 
 echo Building host C objects with cl.exe... (GFX_ARCH=%GFX_ARCH% CF_LMAX=%CF_LMAX% build=%GIT_DESC%)
-for %%F in (fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c watchdog.c) do (
+for %%F in (fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c watchdog.c tuned.c) do (
     cl %CFLAGS% /std:c11 /c %%F || exit /b 1
 )
 
+rem sym.c (main's --sym, 42d7a52) uses __int128, which cl.exe cannot compile;
+rem ROCm's own clang-cl can, with the same flags. Kept byte-identical to main
+rem rather than rewritten: main's build_windows.bat does not compile sym.c at
+rem all, which is an upstream Windows gap, not a HIP one.
+"%ROCM_PATH%\lib\llvm\bin\clang-cl.exe" %CFLAGS% /std:c11 /c sym.c || exit /b 1
 cl %CFLAGS% /std:c11 -DBENCH_GIT_DESC=\"%GIT_DESC%\" -DBENCH_DEFS=\"%DEFS%\" /c runlog.c || exit /b 1
 cl %CFLAGS% /std:c11 -DFBGEN_LIBRARY /c fbgen.c /Fofbgen_lib.obj || exit /b 1
 rem Suffixed /Fo, not the bare boinc_support.obj build_windows.bat (CUDA)
@@ -264,7 +269,7 @@ hipcc %HIPFLAGS% -DFBGEN_GPU_LIBRARY -c fbgen_gpu.hip -o fbgen_gpu_hip_lib.obj |
 echo Linking bench_hip.exe...
 hipcc %HIP_ARCH% %HIP_DEVLIB% -o bench_hip.exe ^
     bench_main_hip.obj bench_kernels_hip.obj fbgen_gpu_hip_lib.obj fb_load.obj verify_cpu.obj poly.obj ^
-    primes.obj rfb.obj fb_cado.obj platform.obj runlog.obj watchdog.obj fbgen_lib.obj ^
+    primes.obj rfb.obj fb_cado.obj platform.obj runlog.obj watchdog.obj fbgen_lib.obj tuned.obj sym.obj ^
     boinc_support_hip.obj || exit /b 1
 
 echo Built %CD%\bench_hip.exe (GFX_ARCH=%GFX_ARCH% CF_LMAX=%CF_LMAX% build=%GIT_DESC%)

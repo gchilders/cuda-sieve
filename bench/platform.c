@@ -30,7 +30,16 @@ double bench_monotonic_ms(void)
         return (double)time(NULL) * 1000.0;
     return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
 #else
+    /* CLOCK_MONOTONIC_RAW where there is one. CLOCK_MONOTONIC is slewed by
+     * adjtimex: under WSL2, with systemd-timesyncd and Hyper-V time sync both
+     * steering, it ran 5.3-7.7% fast against the card's event timer, by a
+     * different amount in each 10 s, while RAW matched it to 1e-4
+     * (finding 134). */
     struct timespec t;
+#ifdef CLOCK_MONOTONIC_RAW
+    if (!clock_gettime(CLOCK_MONOTONIC_RAW, &t))
+        return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &t))
         return (double)time(NULL) * 1000.0;
     return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
@@ -200,6 +209,56 @@ int bench_stdout_is_tty(void)
     return _isatty(_fileno(stdout));
 #else
     return isatty(fileno(stdout));
+#endif
+}
+
+/* Point stdout at the null device until bench_stdout_restore, and return the
+ * descriptor that restores it, or -1 (stdout left exactly as it was) when
+ * any step fails. Flushed on the way in and out, so nothing buffered before
+ * the mute is lost and nothing written during it leaks out afterwards.
+ *
+ * For slab calibration's probe bands, which print their whole setup -- a
+ * band's worth of bucket sizing, grid and q-pipeline lines per rung -- at
+ * plans the real band will not run. Scripts read this output with grep, and
+ * a probe's "--q-pipeline: each slab's sieve..." on a one-slab job is read
+ * as the job's own. stderr is untouched: a probe that fails must still say
+ * so where a BOINC project will read it. */
+int bench_stdout_mute(void)
+{
+    int saved, nul;
+    fflush(stdout);
+#ifdef _WIN32
+    saved = _dup(_fileno(stdout));
+    if (saved < 0) return -1;
+    nul = _open("NUL", _O_WRONLY);
+    if (nul < 0) { _close(saved); return -1; }
+    if (_dup2(nul, _fileno(stdout)) < 0) {
+        _close(nul); _close(saved); return -1;
+    }
+    _close(nul);
+#else
+    saved = dup(fileno(stdout));
+    if (saved < 0) return -1;
+    nul = open("/dev/null", O_WRONLY);
+    if (nul < 0) { close(saved); return -1; }
+    if (dup2(nul, fileno(stdout)) < 0) {
+        close(nul); close(saved); return -1;
+    }
+    close(nul);
+#endif
+    return saved;
+}
+
+void bench_stdout_restore(int saved)
+{
+    if (saved < 0) return;
+    fflush(stdout);
+#ifdef _WIN32
+    _dup2(saved, _fileno(stdout));
+    _close(saved);
+#else
+    dup2(saved, fileno(stdout));
+    close(saved);
 #endif
 }
 

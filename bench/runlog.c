@@ -44,6 +44,7 @@ static struct {
     double t_next;
     double t_open;              /* monotonic, for the elapsed column       */
     int    failed;              /* a write failed; warned once, log closed  */
+    int    quiet;               /* runlog_quiet: drop records (slabcal)     */
     void  *lib;                 /* libnvidia-ml handle, or NULL             */
     void  *dev;                 /* nvmlDevice_t for this process's card     */
     int  (*nvml_shutdown)(void);
@@ -53,13 +54,24 @@ static struct {
 
 int runlog_active(void) { return L.f != NULL; }
 
+/* Drop every record and warning until turned back off.
+ *
+ * For slab calibration's throwaway probe bands and nothing else. Their
+ * conditions are real but describe a special-q that was sieved and discarded,
+ * and this file is the artifact that outlives the run -- a reader cannot tell
+ * a probe's "slab skipped" from the task's. Both halves of runlog_warn go,
+ * stderr included, because five probe bands' warnings at startup would bury
+ * the ones that mean something. A probe that FAILS is reported by the
+ * calibrator itself, by name and rung, outside this. */
+void runlog_quiet(int on) { L.quiet = on ? 1 : 0; }
+
 const char *runlog_build_desc(void) { return BENCH_GIT_DESC; }
 
 const char *runlog_build_defs(void) { return BENCH_DEFS; }
 
 /* ---- open / close ------------------------------------------------------ */
 
-/* CLOCK_MONOTONIC, not the wall clock the timestamps use: NTP steps and DST
+/* The monotonic clock, not the wall clock the timestamps use: NTP steps and DST
  * both move the wall clock, and a backwards step would stall the heartbeat for
  * the length of the step on a run that is otherwise healthy. */
 static double runlog_now_ms(void)
@@ -182,12 +194,50 @@ static void runlog_fail(const char *what)
     if (L.f) { fclose(L.f); L.f = NULL; }
 }
 
+/* ONE write, not three. runlog_thread_tag gives every --instances pipeline
+ * thread its own record clock, so several threads reach here on the same
+ * period -- and stdio locks per CALL, not across a group, so a record emitted
+ * as prefix, then body, then newline interleaves mid-line with another
+ * thread's. The tag exists precisely so a reader can tell the instances
+ * apart, which a split record defeats. Formatted into one buffer and written
+ * with a single fwrite, which stdio does lock for its duration.
+ *
+ * A record longer than the buffer is TRUNCATED rather than split, which is
+ * the right way round: a short record is readable, a split one corrupts its
+ * neighbour. These are our own format strings, not caller data (runlog_note
+ * carries that, and already writes in one call), and the longest in the tree
+ * is a few hundred bytes. */
 static void runlog_vwrite(const char *prefix, const char *fmt, va_list ap)
 {
+    if (L.quiet) return;
+#ifdef RUNLOG_SPLIT_WRITE
+    /* THE CONTROL, and nothing else should ever define this: the three-call
+     * form this replaced. `make runlogcheck DEFS=-DRUNLOG_SPLIT_WRITE` must
+     * FAIL, or the gate is asserting something that was never in doubt. */
     if (!L.f) return;
     if (fprintf(L.f, "%s", prefix) < 0 ||
         vfprintf(L.f, fmt, ap) < 0 ||
         fputc('\n', L.f) == EOF) {
+        runlog_fail("write");
+        return;
+    }
+    if (fflush(L.f)) runlog_fail("flush");
+    return;
+#else
+    char line[2048];
+    int pn, bn;
+    size_t len;
+    if (!L.f) return;
+    pn = snprintf(line, sizeof line, "%s", prefix);
+    if (pn < 0) { runlog_fail("format"); return; }
+    if ((size_t)pn >= sizeof line - 1) pn = (int)sizeof line - 2;
+    bn = vsnprintf(line + pn, sizeof line - (size_t)pn - 1, fmt, ap);
+    if (bn < 0) { runlog_fail("format"); return; }
+    if ((size_t)bn > sizeof line - (size_t)pn - 2)
+        bn = (int)(sizeof line - (size_t)pn - 2);
+    len = (size_t)pn + (size_t)bn;
+    line[len++] = '\n';
+    if (fwrite(line, 1, len, L.f) != len) {
         runlog_fail("write");
         return;
     }
@@ -196,6 +246,7 @@ static void runlog_vwrite(const char *prefix, const char *fmt, va_list ap)
      * buffer. No fsync: the .part and its sidecar are the durable artifacts
      * (ckpt.h) and this file is a record of them, not a substitute. */
     if (fflush(L.f)) runlog_fail("flush");
+#endif
 }
 
 void runlog_note(const char *key, const char *fmt, ...)
@@ -248,17 +299,14 @@ void runlog_record(const char *fmt, ...)
     va_end(ap);
 }
 
-int g_runlog_quiet = 0;
-
 void runlog_warn(const char *fmt, ...)
 {
     va_list ap;
-    if (!g_runlog_quiet) {
-        va_start(ap, fmt);
-        vfprintf(stderr, fmt, ap);
-        va_end(ap);
-        fputc('\n', stderr);
-    }
+    if (L.quiet) return;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
     if (L.f) {
         char pre[80], stamp[64];
         /* Leading newlines are terminal spacing -- they exist to break away

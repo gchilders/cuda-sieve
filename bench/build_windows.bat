@@ -8,7 +8,7 @@ rem
 rem Knobs, matching bench/Makefile so a Windows binary is the same build:
 rem   GPU_ARCH  all (default) | native | full | a bare compute capability,
 rem             e.g. 86 -- full needs CUDA <= 12.8 on PATH, see :arch_full
-rem   CF_LMAX   4 (default, 128-bit cofactors) | 3 (96-bit)
+rem   CF_LMAX   4 (default, cofactors up to 127 bits) | 3 (96-bit)
 rem   DEFS      extra -D's for pricing experiments, e.g. -DNORM_FAST_LOG2
 rem             (dash form: these reach nvcc too, which rejects /D)
 rem
@@ -156,7 +156,7 @@ rem exist, and a CF_LMAX=3 binary is shippable. See bench/Makefile.
 if not defined CF_LMAX set "CF_LMAX=4"
 if "%CF_LMAX%"=="3" goto :cflmax_ok
 if "%CF_LMAX%"=="4" goto :cflmax_ok
-echo error: CF_LMAX must be 3 (96-bit cofactors) or 4 (128-bit) -- got "%CF_LMAX%".
+echo error: CF_LMAX must be 3 (96-bit cofactors) or 4 (up to 127-bit) -- got "%CF_LMAX%".
 exit /b 1
 :cflmax_ok
 rem Dash form deliberately: cl.exe accepts -D as happily as /D, and nvcc
@@ -191,7 +191,7 @@ set "CFLAGS=/nologo /O2 /W3 /MT -D_CRT_SECURE_NO_WARNINGS %CF_LMAX_DEF% %DEFS%"
 set "CXXFLAGS=/nologo /O2 /W3 /MT /EHsc -D_CRT_SECURE_NO_WARNINGS %CF_LMAX_DEF% %DEFS%"
 
 echo Building host C objects with cl.exe... (GPU_ARCH=%GPU_ARCH% CF_LMAX=%CF_LMAX% build=%GIT_DESC%)
-for %%F in (fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c watchdog.c) do (
+for %%F in (fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c watchdog.c tuned.c) do (
     cl %CFLAGS% /std:c11 /c %%F || exit /b 1
 )
 
@@ -204,17 +204,17 @@ cl %CFLAGS% /std:c11 -DFBGEN_LIBRARY /c fbgen.c /Fofbgen_lib.obj || exit /b 1
 cl %CXXFLAGS% /std:c++17 /c boinc_support.cpp || exit /b 1
 
 echo Building CUDA objects with cl.exe as nvcc's host compiler...
-nvcc %NVCC_ARCH% --default-stream per-thread --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
+nvcc %NVCC_ARCH% --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
     -Xcompiler "/O2 /W3 /EHsc /MT -D_CRT_SECURE_NO_WARNINGS" ^
     -c bench_main.cu -o bench_main.obj || exit /b 1
-nvcc %NVCC_ARCH% --default-stream per-thread --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
+nvcc %NVCC_ARCH% --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
     -Xcompiler "/O2 /W3 /EHsc /MT -D_CRT_SECURE_NO_WARNINGS" ^
     -c bench_kernels.cu -o bench_kernels.obj || exit /b 1
 
 rem Production bench needs the same in-process algebraic factor-base generator
 rem as the Makefile build.  FBGEN_GPU_LIBRARY removes the standalone CLI, timers
 rem and text writer, so omitting --fb1 has no extra serialization path.
-nvcc %NVCC_ARCH% --default-stream per-thread --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
+nvcc %NVCC_ARCH% --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
     -DFBGEN_GPU_LIBRARY ^
     -Xcompiler "/O2 /W3 /EHsc /MT -D_CRT_SECURE_NO_WARNINGS" ^
     -c fbgen_gpu.cu -o fbgen_gpu_lib.obj || exit /b 1
@@ -223,14 +223,14 @@ echo Linking bench.exe...
 nvcc %NVCC_ARCH% --cudart static -ccbin cl -Xlinker "/OPT:REF" -o bench.exe ^
     bench_main.obj bench_kernels.obj fbgen_gpu_lib.obj fb_load.obj verify_cpu.obj poly.obj ^
     primes.obj rfb.obj fb_cado.obj platform.obj runlog.obj watchdog.obj fbgen_lib.obj ^
-    boinc_support.obj || exit /b 1
+    tuned.obj boinc_support.obj || exit /b 1
 
 echo Built %CD%\bench.exe (GPU_ARCH=%GPU_ARCH% CF_LMAX=%CF_LMAX% build=%GIT_DESC%)
 
 if not defined BUILD_FBGEN_GPU exit /b 0
 
 echo Building standalone fbgen_gpu.exe...
-nvcc %NVCC_ARCH% --default-stream per-thread --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
+nvcc %NVCC_ARCH% --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %DEFS% ^
     -Xcompiler "/O2 /W3 /EHsc /MT -D_CRT_SECURE_NO_WARNINGS" ^
     -c fbgen_gpu.cu -o fbgen_gpu.obj || exit /b 1
 nvcc %NVCC_ARCH% --cudart static -ccbin cl -Xlinker "/OPT:REF" -o fbgen_gpu.exe ^

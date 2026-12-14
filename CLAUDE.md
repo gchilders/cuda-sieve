@@ -36,6 +36,10 @@ distribution to BOINC volunteers on Windows and Linux.
   | 2026-09-06 | `cofac.cuh` | ECM stage 2 on a shared denominator (`43ea104`) | RTX 4090: -4.46% algebraic queue, cofcheck.sh 51 PASS / 0 FAIL, relations byte-identical at logI 15 |
   | 2026-09-06 | `bench_kernels.cu`, `pipeline.cuh` | `ss_first` reduction work (`1b779b0`, `3a8049d`, `711cdaf`) | RTX 4090: -13.5% apply, cofcheck.sh 51 PASS / 0 FAIL, relations byte-identical at logI 15 |
   | 2026-09-11 | `cofac.cuh`, `pipeline.cuh`, `bench_main.cu`, `bench.h` | record-axis cofactor launch chunking (`--cof-chunk`, auto by default) + stage-2 watchdog warning, so a slow device cannot run one cofactor launch past its GPU watchdog | RTX 3090: cofcheck.sh 51 PASS / 0 FAIL, relations byte-identical across auto / one-launch / `--cof-chunk 16384`; occupancy cost curve measured (chunk at or above `blocks*threads` is free, below it costs up to +150%) |
+  | 2026-12-13 | `td.cuh` (shared) | sync to main `101cbfc`: `TD_FULL_MASK`/`td_mask_t` for the 11 warp-intrinsic masks main added, and `TD_LAUNCH_BOUNDS(t,b)` for its four two-argument `__launch_bounds__`. On CUDA both expand to exactly the text they replace | preprocessor-level only: no NVIDIA compile on this box. HIP side: gfx1103 build and gates (see "Sync to main 101cbfc") |
+  | 2026-12-13 | `cofac_arith.cuh` (shared, new in main) | line 15's device-code guard gains `\|\| defined(__HIPCC__)`; the PTX block's `__CUDACC__` (line ~297) left alone on purpose | CUDA preprocessor output unchanged (hipcc never defines `__CUDACC__`) |
+  | 2026-12-13 | `bench.h`, `slab.h` (shared) | `\|\| defined(__HIPCC__)` on `bench_grid_product_u64`, the grid helpers and `norm_interp_shape_ok`; `SLAB_PERF_REGIONS` 8192 under `BENCH_HIP_BUILD` (CUDA branch keeps main's 32768 and comment) | CUDA preprocessor output unchanged |
+  | pre-2026-12 (recorded 2026-12-13) | `boinc_support.cpp`, `bench.h` (shared) | `bench_boinc_log_gpu_assignment()` and its prototype: compiled into the CUDA build, never called there. The vendor check reads `BENCH_GPU_VENDOR` ("ATI" under `BENCH_HIP_BUILD`, else "NVIDIA"). Until 2026-12-13 its refusal message also changed the CUDA wording, to "a NVIDIA application ... not a NVIDIA one"; now restored to main's exact text via `BENCH_GPU_APP`/`BENCH_GPU_AN` | found by the 101cbfc sync's review; CUDA message text checked against `git show origin/main:bench/boinc_support.cpp`; no NVIDIA compile here |
 
   The soft-failure entry was carried for a day as "UNTESTED ON NVIDIA -- not
   even compiled, only diffed line-for-line against the HIP version". That is no
@@ -497,8 +501,9 @@ so this check would have silently rejected every real AMD GPU assignment,
 defeating the entire multi-GPU-host device-assignment mechanism. Fixed with
 a new `BENCH_HIP_BUILD` macro (defined only by build_windows_hip.bat and
 build_windows_hip_boinc.bat, harmless/unused when HAVE_BOINC is off) that
-picks "ATI" instead of "NVIDIA" for the HIP build -- the CUDA build's
-behavior is completely unchanged (BENCH_HIP_BUILD is never defined there).
+picks "ATI" instead of "NVIDIA" for the HIP build. (The CUDA build's
+behaviour is NOT entirely unchanged, as this once claimed: see the
+boinc_support.cpp row in the ground-rules table.)
 Also fixed several cosmetic "CUDA device"/"CUDA's default" strings elsewhere
 in bench_main_hip.cpp's help text and BOINC-visible log messages (leftover
 from the mechanical hipify-perl pass, which only renames cuda*/hip* API
@@ -951,6 +956,12 @@ absent from the list, and `gfx10-3-generic` would have caught it.
 
 ## BOINC tasks jumped to 99% seconds after starting: the calibration pass
 
+> **Historical, since the 101cbfc sync (2026-12-13).** `calibrate_slab_rows()`,
+> `g_runlog_quiet` and the forced_j path are gone; main's `slabcal.cuh`
+> replaced them and brackets its own probes with
+> `bench_boinc_progress_suspend` and `runlog_quiet(1)`. The CUDA build now
+> has the fix too, so the closing paragraph below no longer applies.
+
 **Symptom.** Volunteers saw a workunit go from 0% to 99% within seconds of
 starting, then sit at 99% for hours while it did the real work. Cosmetic --
 relations, validation and exit status were all correct -- but it made every
@@ -1037,8 +1048,13 @@ This section's table lists what the CUDA build is MISSING. The inverse also
 exists -- CUDA-side changes hip-port declines on purpose -- and those are
 recorded where the measurement that justifies them lives, not here:
 
-- `k_cofac`'s `__launch_bounds__(256, 2)` and the `COFAC_THREADS_MAX` clamps
-  (main `2bc1c6e`). hip-port takes the bench.h macro, since bench.h is shared,
+- `k_cofac`'s `__launch_bounds__(256, 2)` (main `2bc1c6e`). **Partly
+  overtaken at the 101cbfc sync (2026-12-13):** main's `k_cofac_ecm` now stripes
+  its stage-2 shared table by tid at `COFAC_THREADS_MAX`, so the clamps are
+  load-bearing and hip-port takes them as main has them, and `k_cofac_ecm`
+  carries `__launch_bounds__(256)` (ceiling only). Rho-only `k_cofac` still
+  has no bound, as before. The original reasoning follows.
+  hip-port took the bench.h macro, since bench.h is shared,
   but neither the annotation nor the clamps. The CUDA change fixes a register
   cliff; on gfx1103 five of the six `k_cofac` instantiations are pinned to
   1 block/CU by static shared memory, not registers, so a register-targeted
@@ -1125,7 +1141,7 @@ division, so the gain here is fewer arithmetic instructions and fewer table
 loads per small-prime hit, not the elimination of a slow software-emulated
 divide the way it is on RDNA.
 
-**1. `pipeline.cuh` still pins BOINC progress at 99%.** Verified: it has zero
+**1. RESOLVED by main's slabcal.cuh (101cbfc sync):** `pipeline.cuh` still pins BOINC progress at 99%. Verified: it has zero
 occurrences of `bench_boinc_progress_suspend`. `calibrate_slab_rows()` runs a
 throwaway single-q band through the same run_pipeline_impl that reports
 progress; with qgen NULL and nq 1 the fraction is nqdone/nq == 1.0, clamped to
@@ -1363,3 +1379,133 @@ exit 0, at each major milestone; `cofcheck.sh` 52/52 on the final build; a
 real `--pipeline` run against `oracle/c183` confirming both the ordinary path
 (7 relations, matching prior runs) and `--watchdog`'s reporting path (above)
 work end to end on real gfx1103 hardware.
+
+## Sync to main 101cbfc: forks re-derived, not patched (2026-12-13)
+
+Main's history was rewritten between syncs (MERGE_PLAN.md: e31c65d, then
+Kyle's 39 commits, then a 32-commit replay of old main). The old sync point
+`bba2da8` is not an ancestor of new main, so the usual forward patch of the
+CUDA diff into the HIP forks rejected 42 of 350 hunks, carrying about 2,268
+lines, and would have left hybrids. Tag `hip-port-sync-base` (= bba2da8)
+marks the old base.
+
+**Method: re-derive.** Each fork = hipify-perl(new main's CUDA file) + the
+HIP-only residual, where the residual is diff(hipify-perl(old main's CUDA
+file), hip-port's fork). That residual is the complete statement of what
+the HIP side adds: about 80 hunks and 1,100 lines across the five forks.
+Proof of method: hipify(old) + residual reproduces hip-port's forks exactly.
+Applied with `patch --fuzz=2`; the rejects were resolved by hand, each one
+either carried forward, adapted, or dropped because the code it touched is
+gone. Do the next rewrite sync this way too.
+
+**What died.** The fork's own slab calibration: `calibrate_slab_rows()`, the
+forced_j path (section 6 of the old handoff), `g_runlog_quiet` and its
+guards, `--slab-fixed` and `SLAB_PERF_MAX_SAFE_LOG2`. Main's `slabcal.cuh` replaces
+all of it (see HIP_TUNING_PLAN.md item 7's note). slabcal.cuh is kept
+byte-identical; pipeline_hip.cuh maps its four CUDA names to HIP with
+`#define`s around the `#include`.
+
+**What was kept or adapted, HIP side.**
+- `SLAB_PERF_REGIONS` 8192 under `BENCH_HIP_BUILD` (slab.h). Calibration walks
+  DOWN from it only.
+- The BOINC `BOINC: slab plan:` stderr line, now labelled from slabcal's
+  `calib_rows` ("calibrated", "--slab-j forced", "built-in default").
+- `tuned_card_defaults` is called with compute capability 0.0 on HIP: its
+  rows key on CUDA cc, and RDNA4 reports 12.0, which would have inherited
+  Blackwell's sparse_apply / norm_interp / slab_fill_ahead unmeasured.
+- Launch bounds: measured values kept (k_apply (512,2), k_fill_l1/l2 (512,1)).
+  New sites get the thread ceiling only: k_cofac_ecm (256), whose stage-2
+  table is now striped by tid at COFAC_THREADS_MAX; k_fill_s0_dyn,
+  k_intersect_bitmap and the k_apply variants; and td.cuh's four via
+  `TD_LAUNCH_BOUNDS`. Rho-only k_cofac stays unbounded as before.
+  `cof_chunk_floor`'s and `cf_run_rounds`' COFAC_THREADS_MAX clamps are taken
+  from main, because k_cofac_ecm's shared table needs them.
+- Warp masks: 64-bit on HIP everywhere, via `TD_FULL_MASK`/`td_mask_t` in
+  td.cuh and literal widening in the forks; the `__match_any_sync` leader
+  idiom uses 64-bit peers (`__ffsll`, `__popcll`).
+- Build scripts: `tuned.c` and `sym.c` added to both HIP .bat files. sym.c uses
+  `__int128`, which cl.exe cannot compile, so it goes through ROCm's
+  clang-cl with the same flags (`clang_rt.builtins` supplies `__modti3`).
+- Stale text removed: two comments claimed "this HIP build drops
+  `__launch_bounds__` from k_apply", untrue since item 1's (512,2).
+
+**Offline codegen, gfx1030 / gfx1201 / gfx1103** (`-Rpass-analysis=
+kernel-resource-usage` on bench_kernels.hip, BN_LIMBS 12, CF_LMAX 4): zero
+VGPR spills in any kernel on any target, no dynamic stack; max LDS 65,536
+B/block (k_cofac rho<4>, at the 64 KB limit as before); max scratch 580
+B/lane. Kyle's new ECM stage 2 (k_cofac_ecm<L,s2>): 116-227 VGPRs, 256-480
+B/lane scratch, which is local arrays rather than spills; SGPR spills 24-39, which go to VGPR
+lanes; 16/24/32 KB LDS.
+
+**Gates on gfx1103** (bench_hip.exe as bench.exe, C:\rocm\bin on PATH):
+the binary before the review fixes (md5 9fcf9831...), all six GPU gates in one sequential run; cofcheck, calibcheck and instcheck re-run after the fixes, below.
+
+| gate | result | read |
+|---|---|---|
+| `cofcheck.sh` | 114 PASS / 5 FAIL / 1 SKIP | SKIP is the known `large B1 with derived B2`. The five FAILs (`merge`, `merge merge-cut 32 threads 64`, `merge merge-cut 5 threads 256`, `merge skip57`, `sparse-apply output identity: unslabbed`) are new main arms that assume c183 is ONE slab, true at CUDA's 32768 regions, false at HIP's 8192 (four slabs, so `--fill-merge` turns itself off). Rerun by hand with `--slab-j 16384`: every merge arm reports one launch, byte-identical, 37 relations; sparse-apply's slab counts match the expected strings exactly, byte-identical. Not a defect. cofcheck.sh not patched. |
+| `fillcheck.sh` | 100 ok, 1 FAIL | the FAIL is `c194-i16`: `oracle/c194.roots1.m16` is not in this checkout (known) |
+| `instcheck.sh` | 11 PASS / 1 FAIL / 1 SKIP | FAIL is the known Win32 SIGTERM case; new SKIP is `--device 1` (one GPU) |
+| `chunksimcheck.sh` | PASS, ~50,000 checks | control at 556dc15 fails as it must (28 violations) |
+| `calibcheck.sh` (new) | 18 / 18 | calibration runs, says so once, probes silent, relations identical calib / nocal / pinned / other |
+| `symcheck.sh` (new) | 5 PASS / 0 FAIL | host-only; built with Strawberry gcc into scratch (`BENCH_DIR=`), not the cl/clang-cl objects |
+| `chunkcheck.sh ./bench_hip.exe ../oracle/c183.poly 200 384` | PASS | **use 384 curves, not 192.** The 4th argument is `--ecm-curves`, a dial for how long a cofactor launch runs; the gate needs a launch over the 1000 ms bound, or it FAILs rather than pass without testing anything. With Kyle's faster ECM, 192 no longer gets there. Measured on the final binary: 384 fired at **1652 ms** (9216 -> 4464 records/launch), controller then silent; 768 also passes (on the pre-review-fix binary, identical cofactor code) but fired at **2467 ms**, past Windows' default 2 s TDR (it did not reset here; not investigated), so do not use it. 384 leaves ~650 ms over the bound and ~350 ms under 2 s. Launch time is not linear in curves (192: under 1000 ms; 384: 1652; 768: 2467), so re-measure rather than scale if ECM changes again. |
+
+**After the review fixes** (final binary md5 bfbfe598...): cofcheck 114 / 5 /
+1 (the same five geometry FAILs), calibcheck 18 / 18, instcheck 11 / 1 / 1
+(the same SIGTERM case), all identical to the run above; the BOINC variant
+(`build_windows_hip_boinc.bat`, gfx1103) compiles and links, so the
+`HAVE_BOINC`-only slab-plan line and the boinc_support.cpp change build.
+chunkcheck at 384 curves WAS run on the final binary (row above). fillcheck
+and chunksimcheck were not re-run after the fixes, which
+touch no fill, controller or cofactor code.
+
+**Adversarial review of the re-derivation** (4 reviewers by dimension, 1
+skeptic per dimension told to refute: 13 findings, 9 confirmed, 4 refuted).
+Confirmed and fixed:
+- **A HIP fix lost in the re-derivation (important).** The old fork guarded
+  the never-reset warning budgets `g_warned_bucket_ovf` (8) and
+  `g_warned_td_trunc` (4) on `!g_runlog_quiet`. That guard died with
+  g_runlog_quiet, and slabcal's `runlog_quiet(1)` only drops the print after
+  the counter has advanced. So calibration probes on qlist[0] spent the real
+  band's slots. Fixed in pipeline_hip.cuh with a `thread_local`
+  `t_pipe_calib_pass`, set from `cfg->calib_pass` at the top of
+  run_pipeline_impl. **Measured**, PIPE_K=2 build, c183, 3 q: control build
+  (flag forced 0), calibrated = **0** truncation warnings; fixed build,
+  calibrated = **4**, the same as `--no-slab-calib`; relations identical in
+  all three. Main has the same flaw.
+- Two fork headers claimed "no hand fixes needed", and two more copies of the
+  "HIP drops k_apply's `__launch_bounds__`" text survived. All rewritten.
+- `bench_dump_kernel_attrs` probed k_apply at the pre-finding-128 shared
+  memory sizes (17408/33792). Now computed as k_apply_smem does (cells +
+  tiny table: 16592/32976).
+- Mirror gaps: `bench/tools/{analyze,gaps,relcmp}.py` (main moved them out of
+  oracle/; the sync took the deletions, not the adds) and `bench/lpbsweep/`
+  (19 files, missing since before this sync) are now mirrored.
+  `degradecheck.sh`'s exec bit is restored (100755, as main has it).
+- boinc_support.cpp drift that predates this sync: recorded in the
+  ground-rules table, and the CUDA wording is restored to main's.
+- **Open, not fixed: no per-thread default stream on HIP.** Main's Makefile
+  passes `--default-stream per-thread` for `--instances`; the HIP .bat files
+  pass no `-fgpu-default-stream=per-thread`. So instances share the legacy
+  null stream, and kernel-level overlap between them is lost. Relations are
+  unaffected. The comment claiming otherwise is corrected in
+  pipeline_hip.cuh. Adding the flag changes stream semantics build-wide and
+  needs instcheck plus a timed comparison on AMD first.
+
+Refuted: td.cuh's index copy lagging the working tree (an uncommitted state,
+not a defect); `FILL_ROWS_I16_MIN_SMS` against the AMD CU count (twice;
+deliberately keyed on parallel width, and the old fork already had it);
+k_fill_s0_dyn's grid formula (correct for any grid size, and HIP is treated
+as an untimed card by design).
+
+**Upstream issues found, not fixed here (all three are main's):**
+- poly.c dropped the msieve-style `N:` alias for `n:` in the replay; old main
+  80f5869 accepted both.
+- slabcal probes spend the soft-skip warning budgets (the lost HIP fix
+  above; main has the same code).
+- main's build_windows.bat does not compile sym.c (and could not with cl.exe,
+  because of `__int128`), but fbgen.c calls `sym_order_roots`.
+
+**Deploy note:** ckpt.h's fingerprinted job text gained per-side b1/b2 and an
+`abort=` field in this pull, so a checkpoint
+written by the ef101ca deploy will not resume under this build.

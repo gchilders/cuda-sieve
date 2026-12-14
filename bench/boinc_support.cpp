@@ -39,10 +39,11 @@ enum boinc_runtime_state {
 };
 static enum boinc_runtime_state boinc_state;
 static double last_fraction_done;
-/* Non-zero while a throwaway pass is running; see bench_boinc_progress_suspend.
- * Not reset by bench_boinc_init: it is only ever set around a bracketed call
- * that clears it again, and a stale 1 would silence progress for the whole
- * run. */
+/* Set by bench_boinc_progress_suspend, read by bench_boinc_fraction_done.
+ * Inside the HAVE_BOINC region with the rest of the runtime's state, and the
+ * wrapper below takes this file's usual shape -- body under the #ifdef, the
+ * argument voided otherwise -- so an ordinary build neither keeps the flag
+ * nor warns about one it would never read. */
 static int progress_suspended;
 static int fraction_warning_printed;
 
@@ -205,21 +206,27 @@ extern "C" int bench_boinc_gpu_device(void)
      * multi-vendor bench.exe that needs to decide this at runtime. */
 #if defined(BENCH_HIP_BUILD)
 #define BENCH_GPU_VENDOR "ATI"
+#define BENCH_GPU_APP    "HIP"
+#define BENCH_GPU_AN     "an ATI"
 #else
 #define BENCH_GPU_VENDOR "NVIDIA"
+#define BENCH_GPU_APP    "CUDA"   /* CUDA wording kept byte-identical to main */
+#define BENCH_GPU_AN     "an NVIDIA"
 #endif
     if (aid.gpu_type[0] && strncmp(aid.gpu_type, BENCH_GPU_VENDOR,
                                     sizeof(BENCH_GPU_VENDOR) - 1) != 0) {
         fprintf(stderr,
                 "BOINC: this is a %s application but the client assigned a"
                 " '%s' device (index %d); ignoring the assignment. The app"
-                " version's plan class is not a %s one.\n",
-                BENCH_GPU_VENDOR, aid.gpu_type, aid.gpu_device_num,
-                BENCH_GPU_VENDOR);
+                " version's plan class is not %s one.\n",
+                BENCH_GPU_APP, aid.gpu_type, aid.gpu_device_num,
+                BENCH_GPU_AN);
         return -1;
     }
     return aid.gpu_device_num;
 #undef BENCH_GPU_VENDOR
+#undef BENCH_GPU_APP
+#undef BENCH_GPU_AN
 #else
     return -1;
 #endif
@@ -333,24 +340,15 @@ extern "C" int bench_boinc_resolve_path(const char *option,
     return 0;
 }
 
-extern "C" void bench_boinc_progress_suspend(int on)
-{
-#ifdef HAVE_BOINC
-    progress_suspended = on ? 1 : 0;
-#else
-    (void)on;
-#endif
-}
-
 extern "C" void bench_boinc_fraction_done(double fraction_done)
 {
 #ifdef HAVE_BOINC
     int rc;
 
     if (boinc_state != BOINC_READY || !std::isfinite(fraction_done)) return;
-    /* Dropped before the monotonic high-water mark below, deliberately: a
-     * throwaway calibration band must not leave 0.99 behind for the real band
-     * to be clamped up to. See bench_boinc_progress_suspend(). */
+    /* Dropped, and last_fraction_done deliberately NOT advanced: a suspended
+     * report must leave no trace, or the monotonic clamp below would make a
+     * probe band's 1/1 the floor for the whole work unit. */
     if (progress_suspended) return;
     if (fraction_done < 0.0) fraction_done = 0.0;
     if (fraction_done > 1.0) fraction_done = 1.0;
@@ -374,6 +372,15 @@ extern "C" void bench_boinc_fraction_done(double fraction_done)
     }
 #else
     (void)fraction_done;
+#endif
+}
+
+extern "C" void bench_boinc_progress_suspend(int on)
+{
+#ifdef HAVE_BOINC
+    progress_suspended = on ? 1 : 0;
+#else
+    (void)on;
 #endif
 }
 

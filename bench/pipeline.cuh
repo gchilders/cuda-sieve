@@ -19,16 +19,24 @@
 #define CUDA_SIEVE_PIPELINE_CUH
 
 #include "td.cuh"      /* ss_magic_build, SS_KSHIFT */
-#include <thread>
-#include <chrono>
-#include <functional>
-#include <mutex>
+#include <thread>       /* --cof-async's flush thread, --instances */
+#include <mutex>        /* --instances: the setup/report lock */
 #include <atomic>
-#include <utility>
+#include <utility>      /* std::swap, for cofq_swap_buffers */
+#include "vram_model.h"  /* pipe_est_records, and the free-VRAM slab chooser */
 #include "ckpt.h"
 #include "runlog.h"
 #include "watchdog.h"
 #include <signal.h>
+#ifndef _WIN32
+#include <pthread.h>    /* the flush thread starts with every signal blocked */
+#endif
+#include <type_traits>  /* std::remove_pointer, for the h_rb layout check */
+
+/* The pipeline's apply cell width. One constant for the k_apply instances it
+ * launches, their shared-memory size and the survbits-clear guard
+ * (apply_scan_stores), so the three cannot disagree. */
+#define PIPE_CELLBITS 16
 
 /* ---- clean stop -------------------------------------------------------- *
  *
@@ -48,7 +56,9 @@ static volatile sig_atomic_t g_pipe_stop = 0;
 /* run_pipeline_impl -> run_pipeline only: the bucket array did not fit or
  * could not be allocated, before anything was opened or consumed. Negative,
  * so every `rc < 0` test treats it as the failure it is; run_pipeline retries
- * an up-sized slab plan once at the default and maps it to PIPE_RC_FAIL. */
+ * an up-sized slab plan once at the default and maps it to PIPE_RC_FAIL. It
+ * is deliberately NOT in bench.h's enum: nothing outside this file may see
+ * it, because it is a request to retry rather than a band outcome. */
 #define PIPE_RC_NOVRAM (-2)
 
 /* ---- --instances: what a pipeline thread knows about its siblings ------ *
@@ -116,21 +126,14 @@ static void pipe_report_fraction(double f)
 }
 #endif
 
-/* The per-q sync of the q loop. Device-wide by default; under --cof-async the
- * loop's own work is all on the legacy stream, and a device-wide sync would
- * wait for the in-flight cofactor flush (on g_cof_stream) and undo the
- * overlap. See cofa_start. */
-static cudaError_t pipe_qsync(void)
-{
-    /* Stream 0 is this thread's own default stream (the build uses
-     * --default-stream per-thread), and never the device-wide form: under
-     * --q-pipeline the next q is sieving on another stream (finding 108),
-     * under --instances so are the other pipelines, and under --cof-async a
-     * flush is running on its own. Every launch this sync stands for is on
-     * stream 0; --fill-concurrent's side streams are joined by event first. */
-    return cudaStreamSynchronize(0);
-}
-
+#ifdef PIPE_NOVRAM_FORCE
+/* TEST ONLY. File scope on purpose: run_pipeline_impl is a template on
+ * SLABBED, so a static inside it is ONE COUNTER PER INSTANTIATION -- the
+ * up-sized plan is unslabbed and the retry at the default plan is slabbed,
+ * so a function-local flag fires the fault twice and the retry "fails"
+ * against a correct product. */
+static int g_pipe_novram_forced = 0;
+#endif
 
 /* Called from signal context on POSIX and from the console-control thread on
  * Windows, so it touches nothing but the flag. The ++ is not atomic against
@@ -152,8 +155,34 @@ static void pipe_request_stop(void)
  * A file static because the skip is raised three call levels down inside
  * pipe_side_prepare_q, whose return value is already a three-way code; the
  * alternative was an out-parameter threaded through the per-q path for a value
- * only the cap ever reads. Reset at the top of every band. */
+ * only the cap ever reads. Reset at the top of every band.
+ *
+ * thread_local since --instances: "every band" became several bands at once
+ * in one process, and run_pipeline_impl zeroes this on entry. A sibling
+ * finishing its setup would otherwise wipe a band's accumulated width while
+ * it was still sieving, so the one number the cap exists to put on stderr --
+ * stderr.txt being what a project gets back from a failed result -- could
+ * come out as another instance's, or as 0, which the report tests for and
+ * prints nothing at all for. */
 static thread_local int g_pipe_need_limbs = 0;
+
+/* The band's wall clock per q -- the summary's "wall clock per q", acc_wall
+ * over nqdone -- or -1 where the band retired no q. Published for
+ * slabcal.cuh, whose probe bands print no summary.
+ *
+ * WALL, not the sieve stage, and the difference decides answers. The slab
+ * plan's cost does not stop at the sieve: trial division, resieve and
+ * classify run once per slab, so more slabs cost more there, and the sieve
+ * figure also credits a multi-slab probe with slab-under-TD overlap that a
+ * one-slab probe cannot earn. Ranked on the sieve alone, rungs near a tie
+ * lean toward more slabs. The usual objection to wall -- it carries the
+ * cofactoriser, the noisiest stage in a band -- does not apply to a probe,
+ * which runs with the cofactoriser off.
+ *
+ * thread_local for g_pipe_need_limbs's reason -- --instances runs several
+ * bands in one process -- though calibration itself runs before any split,
+ * on the thread that will do the splitting. */
+static thread_local double g_pipe_band_wall_ms = -1.0;
 
 /* Record a resume point.
  *
@@ -171,7 +200,7 @@ static int pipe_checkpoint(const poly_t *P, const bench_cfg_t *cfg, ckpt_t *ck,
                            FILE *fr, FILE *fc, const qsel_t *next,
                            unsigned long long nrel, unsigned long long nqdone)
 {
-    static thread_local int warned_no_id = 0;
+    static int warned_no_id = 0;
     int64_t ro, co = 0;
     bench_file_id_t cid;
     if (!fr || !cfg->relations) return 0;
@@ -220,13 +249,28 @@ static int pipe_checkpoint(const poly_t *P, const bench_cfg_t *cfg, ckpt_t *ck,
     return ckpt_write(cfg->relations, P, cfg, ck);
 }
 
-/* A missed checkpoint costs at most one flush of re-sieving on the next
+/* The least time between periodic checkpoints, on both paths: without
+ * --cofactor at a q boundary, under it at a flush that lands on one. Each pays
+ * an fsync of the relation file, and a c135 flushes about every 3 s -- one
+ * fsync per flush was ~1% of its wall (finding 138) to bound a crash's loss at
+ * 3 s of sieving where 30 s is plenty. The stops still checkpoint
+ * unconditionally; this only spaces out the ones a running band takes.
+ *
+ * Under BOINC a suspend is a crash: the client quits a GPU task whenever it
+ * suspends it, and the runtime exits without letting this checkpoint. So a
+ * volunteer's suspend costs up to this much sieving too (at I16, where only a
+ * slab-0 flush may checkpoint, about a minute). Kyle's call, finding 138.
+ * Not a -D knob: a -D goes through DEFS, which marks a pricing build, and a
+ * pricing build refuses --relations, so no checkpoint could see it. */
+#define PIPE_CKPT_MS 30000.0
+
+/* A missed checkpoint costs one more PIPE_CKPT_MS of re-sieving on the next
  * resume. Aborting the band costs everything produced since the last
  * successful one, so a full disk, a read-only remount or an fsync EIO warns
  * and the sieve keeps going. Only the FIRST failure is reported: a persistent
  * one would otherwise print on every flush for days. */
 static void pipe_try_checkpoint(const poly_t *P, const bench_cfg_t *cfg,
-                                ckpt_t *ck, FILE *fr, FILE *fc,
+                                ckpt_t *ck, cofq_out_t *O, FILE *fr, FILE *fc,
                                 const qsel_t *next, unsigned long long nrel,
                                 unsigned long long nqdone,
                                 int *written, int *warned)
@@ -235,6 +279,9 @@ static void pipe_try_checkpoint(const poly_t *P, const bench_cfg_t *cfg,
      * phase that can legitimately block for seconds on a busy disk -- name it
      * so a stall report can say so. */
     wd_phase("q.checkpoint");
+    /* nrel counts the relation writer's batch in flight: its lines must be in
+     * the file before the fflush, fsync and tell (cofac.cuh, the writer) */
+    cofq_writer_wait(O);
     if (pipe_checkpoint(P, cfg, ck, fr, fc, next, nrel, nqdone) == 0) {
         *written = 1;
         return;
@@ -258,9 +305,11 @@ typedef struct {
     uint64_t *walk_cur, *walk_next;
     /* --fill-rows: the first nrow bucketed entries (q < fill_rows * I) are
      * filled by k_fill_rows from their transformed roots, written here by
-     * k_transform; k_fill_atomic walks the rest. nrow == 0 is the old fill. */
+     * k_transform; k_fill_atomic walks the rest. nrow == 0 is the old fill.
+     * --fill-merge takes the fill's own tier further, to nrow_fill entries,
+     * whose roots rowrt holds; --resieve-rows stays at nrow. */
     uint32_t *rowrt;
-    uint32_t  nrow;
+    uint32_t  nrow, nrow_fill;
     /* --q-pipeline: the next q's transform output, written while this q's
      * trial division still reads plat/rowrt. pside_swap_alt trades the two
      * sets at the point the next q is issued. NULL when single-queued.
@@ -274,37 +323,101 @@ typedef struct {
     plat_t   *plat_alt;
     uint32_t *rowrt_alt;
     uint64_t *walk_spare;
+    /* --slab-fill-ahead, side 1 only: the fourth walk-cursor buffer. The
+     * next slab's fill runs ahead, beside this slab's apply, so four are
+     * live: the previous slab's start (its TD), this slab's start (its TD,
+     * next), this slab's output (the ahead fill's input) and the ahead
+     * fill's output, which is walk_x. pside_rotate_walk turns four when it
+     * is set. NULL otherwise. */
+    uint64_t *walk_x;
     uint32_t *survbits;
-    /* Fine slices (pipe_build_fine): per-entry 18-bit id, and the first entry
-     * of each id. NULL when log_region > 14 keeps the original slices. */
-    uint32_t *fine, *fine_start;
-    uint32_t  nfine, fineF;
-    int       lut_shift;   /* apply's LUT index: rec >> lut_shift */
-    uint16_t *slice, *slice_logp;
+    uint8_t  *logp;             /* each entry's log, which fill writes into its bucket records */
     uint32_t *sp, *srt, *sg;
     uint32_t *smag;             /* ss_first reciprocals; see ss_magic_build */
     uint16_t *slp;
-    uint32_t  nslice_pow2, nsmall, nblk, nwrp, nsplit, nfb;
+    uint32_t  nsmall, nblk, nwrp, nsplit, nfold, ntab, nfb;
+    unsigned long long tab_q, prep_q;   /* --tiny-table: q it was used for, of q prepared */
+    unsigned long long sp_slabs[3];     /* --sparse-apply: joined slabs [0]=dense, [1]=1-row, [2]=2-row */
+    unsigned long long sp_ovf_blocks;   /* --sparse-apply: joined blocks that overflowed to dense */
+    int       last_sp_mode;             /* --sparse-apply: mode of in-flight side-0 slab, or -1 */
     size_t    apply_smem;
     norm_t    N;
     uint32_t  CINIT, BOUND, tconst, nsurv;
-    /* persistent across special-q */
+    /* persistent across special-q: one contiguous pinned buffer and one
+     * contiguous device buffer pack sp/srt/sg/smag/slp (256-B aligned) so each
+     * side uploads in a single cudaMemcpyAsync. */
+    uint8_t  *hss_buf, *dss_buf;
+    size_t    ss_bytes;
     uint32_t *hsp, *hsrt, *hsg; uint16_t *hslp;
     uint32_t *hsmag;
+    /* 2-slot (q, rho)-keyed raw transform cache so td_fill_small reuses
+     * pipe_side_prepare_q's transforms across single-queued, --q-pipeline,
+     * across-q --slab-fill-ahead, and 2-ahead --fill-ahead (where q+2's sieve
+     * is prepared before q+1's TD tables). */
+    uint32_t *xf_m[2], *xf_rt[2], *xf_g[2];
+    uint64_t  xf_q[2], xf_rho[2];
+    int       xf_valid[2], xf_next;
+    /* Band-persistent sort scratch (5 * fbs->n words) and band-invariant
+     * small-sieve reciprocals (for g == 1, single-step & two-step) and odd
+     * Montgomery qinv table. */
+    uint32_t *sort_scratch;
+    uint32_t *pre_smag[2];
+    uint32_t *pre_qinv;
     uint32_t *d_nsurv, *d_nproj;
+    uint32_t *d_novf, *d_ovf_rows;      /* --sparse-apply overflow row queue */
     unsigned long long *d_nlost;
     /* PINNED readback slot, filled by async copies queued right behind each
      * slab's k_apply. The join reads it after ev[5] instead of making two
      * synchronous cudaMemcpy round trips per side, which cost 35-70 us each
      * under WSL2 and sat on the critical path between q (finding 113). */
-    struct { uint32_t nsurv, overflow; } *h_rb;
+    struct { uint32_t nsurv, overflow, sp_ovf; } *h_rb;
     /* ev[0..3] are the transform/fill/apply boundaries. ev[4] is the
      * transform END, kept separate because pipe_side_sieve_issue re-records
      * ev[1] once per slab and would clobber it. ev[5] follows the h_rb
      * copies, after ev[3], so the apply timing does not include them; it is
      * only waited on, never timed, so it is created without timing. */
     cudaEvent_t ev[6];
+    /* Follows a q's table uploads on the stream they ran on. ev[4] used to
+     * imply it, when the transform ran behind them on the same stream; under
+     * --fill-ahead it runs on its own, and the drains that guard the pinned
+     * staging wait on this as well. */
+    cudaEvent_t ev_up;
+    /* --fill-ahead (two q ahead): three transform sets, each with its own
+     * transform events, so the q prepared two ahead writes neither the set
+     * the q in TD reads nor the one the next q's sieve reads, and does not
+     * overwrite their transform timing. [0] and [1] are plat/plat_alt (and
+     * rowrt/rowrt_alt, ev[0]/ev[4]) as allocated; pside_use_set points the
+     * side at one. Empty unless granted; pside_release_sets undoes it. */
+    plat_t     *xplat[3];
+    uint32_t   *xrowrt[3];
+    cudaEvent_t xev0[3], xev4[3];
 } pside_t;
+
+static void pside_use_set(pside_t *S, int t)
+{
+    S->plat = S->xplat[t];
+    S->rowrt = S->xrowrt[t];
+    S->ev[0] = S->xev0[t];
+    S->ev[4] = S->xev4[t];
+}
+
+/* Back to the two-set layout pside_free expects, and the third set freed. */
+static void pside_release_sets(pside_t *S)
+{
+    if (!S->xplat[0]) return;
+    S->plat = S->xplat[0];   S->plat_alt = S->xplat[1];
+    S->rowrt = S->xrowrt[0]; S->rowrt_alt = S->xrowrt[1];
+    S->ev[0] = S->xev0[0];   S->ev[4] = S->xev4[0];
+    cudaFree(S->xplat[2]); cudaFree(S->xrowrt[2]);
+    for (int t = 1; t < 3; t++) {
+        if (S->xev0[t]) cudaEventDestroy(S->xev0[t]);
+        if (S->xev4[t]) cudaEventDestroy(S->xev4[t]);
+    }
+    memset(S->xplat, 0, sizeof S->xplat);
+    memset(S->xrowrt, 0, sizeof S->xrowrt);
+    memset(S->xev0, 0, sizeof S->xev0);
+    memset(S->xev4, 0, sizeof S->xev4);
+}
 
 static void pside_free(pside_t *S)
 {
@@ -312,19 +425,22 @@ static void pside_free(pside_t *S)
     cudaFree(S->walk_cur); cudaFree(S->walk_next);
     cudaFree(S->rowrt);
     cudaFree(S->plat_alt); cudaFree(S->rowrt_alt); cudaFree(S->walk_spare);
-    cudaFree(S->survbits); cudaFree(S->slice); cudaFree(S->slice_logp);
-    cudaFree(S->fine); cudaFree(S->fine_start);
-    cudaFree(S->sp); cudaFree(S->srt); cudaFree(S->sg); cudaFree(S->slp);
-    cudaFree(S->smag);
+    cudaFree(S->walk_x);
+    cudaFree(S->survbits); cudaFree(S->logp);
+    cudaFree(S->dss_buf);       /* sp, srt, sg, smag, slp point into it */
     cudaFree(S->d_nsurv);
     cudaFree(S->d_nproj); cudaFree(S->d_nlost);
-    if (S->hsp)  cudaFreeHost(S->hsp);
-    if (S->hsrt) cudaFreeHost(S->hsrt);
-    if (S->hsg)  cudaFreeHost(S->hsg);
-    if (S->hslp) cudaFreeHost(S->hslp);
-    if (S->hsmag) cudaFreeHost(S->hsmag);
+    cudaFree(S->d_novf); cudaFree(S->d_ovf_rows);
+    if (S->hss_buf) cudaFreeHost(S->hss_buf);
+    for (int sl = 0; sl < 2; sl++) {
+        free(S->xf_m[sl]); free(S->xf_rt[sl]); free(S->xf_g[sl]);
+    }
+    free(S->sort_scratch);
+    free(S->pre_smag[0]); free(S->pre_smag[1]);
+    free(S->pre_qinv);
     if (S->h_rb) cudaFreeHost(S->h_rb);
     for (int k = 0; k < 6; k++) if (S->ev[k]) cudaEventDestroy(S->ev[k]);
+    if (S->ev_up) cudaEventDestroy(S->ev_up);
     memset(S, 0, sizeof(*S));
 }
 
@@ -341,12 +457,46 @@ static void pside_swap_alt(pside_t *S)
  * next q's first) starts from this slab's output cursor and writes into the
  * spare, while the cursor this slab started from stays with its trial
  * division. The caller takes TD's view of the side BEFORE turning them. The
- * single-queued advance is the two-buffer swap in run_pipeline_impl. */
+ * single-queued advance is the two-buffer swap in run_pipeline_impl.
+ *
+ * Under --slab-fill-ahead (walk_x set) the next slab's fill has already run,
+ * from walk_next into walk_x, so four turn: (cur, next, x, spare) becomes
+ * (next, x, spare, cur). The new walk_cur is the next slab's start, walk_next
+ * its output (complete or being written by its ahead fill), walk_x the buffer
+ * the slab after it fills into (the previous slab's start, whose TD reader is
+ * ordered before reuse by the etd waits on st_sv and st_sfa), and walk_spare
+ * this slab's start, for its TD. At the
+ * q boundary the same turn leaves walk_cur, which the next q's k_transform
+ * writes, on this slab's output, which nothing reads once the q is over --
+ * except side 1 when the next q's slab 0 was already transformed and filled
+ * across the boundary (slab_fill_ahead_next_q, STATUS row 50): that q's
+ * transform wrote walk_x, so pside_rotate_walk_sfa_q below turns them. */
 static void pside_rotate_walk(pside_t *S)
 {
     uint64_t *const started = S->walk_cur;
     S->walk_cur = S->walk_next;
-    S->walk_next = S->walk_spare;
+    if (S->walk_x) {
+        S->walk_next = S->walk_x;
+        S->walk_x = S->walk_spare;
+    } else {
+        S->walk_next = S->walk_spare;
+    }
+    S->walk_spare = started;
+}
+
+/* --slab-fill-ahead across a q boundary (STATUS row 50): the next q's
+ * side-1 k_transform wrote into walk_x and its slab-0 ahead fill read
+ * walk_x and wrote into walk_next (this q's dead last-slab output).
+ * Moving into the next q keeps this q's last-slab start (walk_cur) in
+ * walk_spare for its TD, promotes walk_x to walk_cur (next q slab 0's
+ * start, for its TD), keeps walk_next as next q slab 0's output, and
+ * recycles the old walk_spare (previous slab's TD, ordered ahead of reuse by
+ * st_sv's etd wait) into walk_x for next q slab 1's ahead fill. */
+static void pside_rotate_walk_sfa_q(pside_t *S)
+{
+    uint64_t *const started = S->walk_cur;
+    S->walk_cur   = S->walk_x;
+    S->walk_x     = S->walk_spare;
     S->walk_spare = started;
 }
 
@@ -371,13 +521,10 @@ static int pipe_fb_bounds_ok(const fb_t *fb, uint32_t lo, uint32_t hi,
     return 1;
 }
 
-/* Records the fill will produce, for sizing the bucket array. */
-static uint64_t pipe_est_records(const fb_t *fb, uint32_t xmax)
-{
-    double acc = 0;
-    for (uint32_t i = 0; i < fb->n; i++) acc += (double)xmax / fb->primes[i];
-    return (uint64_t)(acc * 1.15) + 4096;
-}
+/* pipe_est_records, which sizes the bucket array here, lives in vram_model.h
+ * with the free-VRAM slab chooser that has to predict this same array at
+ * other slab sizes. One definition, so the prediction cannot drift from the
+ * allocation. */
 
 /* One progress estimator shared by the terminal reporter and BOINC.  Its
  * priority matches the user-visible progress line: a relation target is the
@@ -426,170 +573,46 @@ static double pipe_progress_fraction(const bench_cfg_t *cfg, int streaming,
     return fraction > 1.0 ? 1.0 : fraction;
 }
 
-/* Everything that does NOT depend on the special-q: the factor base upload,
- * the slice tables, and the pinned staging. Hoisted out of the per-q path so a
+/* --fill-merge's row cut, never below --fill-rows' */
+static inline int pipe_fill_merge_cut(const bench_cfg_t *cfg)
+{
+    const int cut = cfg->fill_merge_cut ? cfg->fill_merge_cut : FILL_MERGE_CUT_DEFAULT;
+    return cut > cfg->fill_rows ? cut : cfg->fill_rows;
+}
+
+/* Whether a side's fill is one launch, k_fill_merged: it takes both tiers */
+template <bool SLABBED>
+static inline bool pipe_fill_one_launch(const bench_cfg_t *cfg, uint32_t nrow, uint32_t n)
+{
+    return !SLABBED && cfg->fill_merge && nrow && n > nrow;
+}
+
+/* k_fill_merged's grid: rblocks of row work and fwalk of walk, bt threads each.
+ * fthreads is the walk's width without the merge, so the walk has as many
+ * threads either way (bench.h). */
+typedef struct { uint32_t bt, rblocks, fwalk; } fill_merge_grid_t;
+static inline fill_merge_grid_t pipe_fill_merge_grid(const bench_cfg_t *cfg, uint32_t nrow,
+                                                     uint32_t nband, int fblocks, int fthreads)
+{
+    fill_merge_grid_t g;
+    g.bt = cfg->fill_threads ? (uint32_t)cfg->fill_threads : FILL_MERGE_THREADS;
+    const uint32_t wblk = g.bt >> 5;
+    g.rblocks = (((nrow + 31u) >> 5) * nband + wblk - 1u) / wblk;
+    g.fwalk = (uint32_t)(((uint64_t)fblocks * fthreads + g.bt - 1u) / g.bt);
+    return g;
+}
+
+/* --fill-skip57, resolved: by default it follows the plan, since fill is on the
+ * sieve chain at several slabs per q and beside it on a one-slab plan. */
+template <bool SLABBED>
+static inline int pipe_fill_skip57(const bench_cfg_t *cfg)
+{
+    return cfg->sieve_skip == 2 && (cfg->fill_skip57 < 0 ? SLABBED : cfg->fill_skip57);
+}
+
+/* Everything that does NOT depend on the special-q: the factor base upload
+ * (primes, roots, each entry's log), and the pinned staging. Hoisted out of the per-q path so a
  * band of q measures sieving rather than allocation churn. */
-/* ---- fine slices: the bucket record names its factor-base entry -------- *
- *
- * A bucket record is (offset in region | slice << 16), and the slice only told
- * apply which log p to add: up to 262,144 entries shared one. The bucket
- * resieve (k_resieve_bucket) has to get from a record back to its prime, so
- * the pipeline gives each record an 18-bit FINE slice id at bit 14 instead --
- * a run of at most F consecutive entries, F chosen so the ids fit -- and apply
- * reads log p from a 256-entry COARSE table indexed by id >> 10. A coarse
- * group never spans a change of log p (the id skips to the next group when
- * log p changes), so every record still adds exactly its entry's log p; only
- * the index arithmetic moved. Needs log_region <= 14; above that the pipeline
- * keeps the original slices and the walking resieve. */
-#define FINE_SHIFT     14u
-#define FINE_BITS      18u
-#define FINE_PER_GROUP 1024u    /* fine ids per coarse log-p group */
-
-static int pipe_build_fine(const fb_t *fb, uint32_t **fine_out,
-                           uint32_t **start_out, uint16_t **coarse_out,
-                           uint32_t *nfine_out, uint32_t *F_out)
-{
-    const uint32_t maxid = 1u << FINE_BITS;
-    const uint32_t ngroup = maxid / FINE_PER_GROUP;
-    for (uint32_t F = 32; F <= (1u << 26); F <<= 1) {
-        uint32_t id = 0, fill = 0;
-        int cur = -1, ok = 1;
-        for (uint32_t k = 0; k < fb->n && ok; k++) {
-            const int lp = fb->logp[k];
-            if (cur < 0) cur = lp;
-            else if (lp != cur) {
-                id = (id / FINE_PER_GROUP + 1) * FINE_PER_GROUP; fill = 0; cur = lp;
-            } else if (fill == F) { id++; fill = 0; }
-            if (id >= maxid) ok = 0;
-            fill++;
-        }
-        if (!ok) continue;
-        const uint32_t nfine = id + 1;
-        uint32_t *fine = (uint32_t *)malloc((size_t)fb->n * 4);
-        uint32_t *start = (uint32_t *)malloc((size_t)(nfine + 1) * 4);
-        uint16_t *coarse = (uint16_t *)calloc(ngroup, 2);
-        if (!fine || !start || !coarse) {
-            free(fine); free(start); free(coarse);
-            fprintf(stderr, "pipe_build_fine: out of memory\n");
-            return -1;
-        }
-        id = 0; fill = 0; cur = -1;
-        for (uint32_t k = 0; k < fb->n; k++) {
-            const int lp = fb->logp[k];
-            if (cur < 0) cur = lp;
-            else if (lp != cur) {
-                id = (id / FINE_PER_GROUP + 1) * FINE_PER_GROUP; fill = 0; cur = lp;
-            } else if (fill == F) { id++; fill = 0; }
-            fill++;
-            fine[k] = id;
-            coarse[id / FINE_PER_GROUP] = (uint16_t)lp;
-        }
-        for (uint32_t f = 0; f <= nfine; f++) start[f] = fb->n;
-        for (uint32_t k = fb->n; k-- > 0; ) start[fine[k]] = k;
-        for (uint32_t f = nfine; f-- > 0; )
-            if (start[f] > start[f + 1]) start[f] = start[f + 1];
-        *fine_out = fine; *start_out = start; *coarse_out = coarse;
-        *nfine_out = nfine; *F_out = F;
-        return 0;
-    }
-    fprintf(stderr, "pipe_build_fine: %u entries do not fit %u fine ids\n",
-            fb->n, maxid);
-    return -1;
-}
-
-/* Recover each bucketed prime hitting a two-sided survivor from the side's
- * bucket records rather than by re-walking its lattice (k_resieve_scatter),
- * after glas. One block per region. A record at a survivor names its fine
- * slice; every entry in that slice is tested at the survivor's (a, b) --
- * p | a - r*b for an affine root, p | r'*a - b for a projective one (the
- * convention pl_transform_gen uses) -- skipping the lattice-degenerate entries
- * the walk also skips. Two hitting entries in one slice are each appended once
- * per record, i.e. twice: harmless, k_td divides a listed prime out
- * completely, and the factor list it records is the same. */
-__device__ __forceinline__ uint32_t rb_mod(int64_t a, uint32_t p)
-{
-    int64_t m = a % (int64_t)p;
-    return (uint32_t)(m < 0 ? m + p : m);
-}
-
-/* One block per region. The region's slice of the two-sided survivor bitmap
- * (2 KB at --region 14) is staged in shared memory once, so the test every
- * record faces is a shared-memory read rather than a global load that waits
- * on the record just loaded.
- *
- * A HIT IS HANDLED BY THE WHOLE WARP. Most of this kernel's time was never
- * the record scan: it was the hits, each one walking its fine slice -- ~120
- * factor-base entries on 2,1147+ -- in ONE lane, three dependent random loads
- * per entry, while the rest of the warp waited. The warp now finds its hits
- * with a ballot and takes them one at a time, lane l testing entries
- * start+l, start+l+32, ...: the slice is contiguous, so the loads coalesce,
- * and 120 serial steps become 4. Several primes of one slice can land in the
- * same survivor's list in any order; the emitters sort, so the relations do
- * not change. */
-__global__ void k_resieve_bucket(const uint32_t *__restrict bucket,
-                                 const uint32_t *__restrict cnt, uint32_t cap,
-                                 int log_region,
-                                 const uint32_t *__restrict bits,
-                                 const uint32_t *__restrict gbase,
-                                 const int64_t *__restrict A,
-                                 const int64_t *__restrict B,
-                                 const uint32_t *__restrict fine_start,
-                                 const uint32_t *__restrict primes,
-                                 const uint32_t *__restrict roots,
-                                 const plat_t *__restrict plat,
-                                 uint32_t *__restrict plist,
-                                 uint32_t *__restrict pcnt, uint32_t K,
-                                 unsigned long long *__restrict noverflow)
-{
-    __shared__ uint32_t sbits[(1u << FINE_SHIFT) >> 5];  /* log_region <= 14 */
-    const uint32_t b = blockIdx.x, nth = blockDim.x;     /* a multiple of 32 */
-    const uint32_t lane = threadIdx.x & 31u, nwarp = nth >> 5;
-    const uint32_t ncell = 1u << log_region, offmask = ncell - 1;
-    const uint32_t w0 = (b << log_region) >> 5, nw = ncell >> 5;
-    int any = 0;
-    for (uint32_t w = threadIdx.x; w < nw; w += nth) {
-        const uint32_t v = bits[w0 + w];
-        sbits[w] = v;
-        any |= v != 0u;
-    }
-    if (!__syncthreads_or(any)) return;
-    uint32_t n = cnt[b];
-    if (n > cap) n = cap;
-    const uint32_t *rec = bucket + (size_t)b * cap;
-    unsigned long long ovf = 0;
-    /* Warp-uniform trip count: every lane takes part in every ballot. */
-    for (uint32_t base = (threadIdx.x >> 5) * 32u; base < n; base += nwarp * 32u) {
-        const uint32_t i = base + lane;
-        const uint32_t r = i < n ? rec[i] : 0u;
-        const uint32_t off = r & offmask;
-        const bool hit = i < n && ((sbits[off >> 5] >> (off & 31u)) & 1u);
-        uint32_t m = __ballot_sync(0xffffffffu, hit);
-        while (m) {
-            const int src = __ffs((int)m) - 1;
-            m &= m - 1u;
-            const uint32_t rr = __shfl_sync(0xffffffffu, r, src);
-            const uint32_t x = (b << log_region) | (rr & offmask);
-            const uint32_t f = rr >> FINE_SHIFT;
-            const uint32_t idx = td_rank(bits, gbase, x);
-            const int64_t a = A[idx], bb = B[idx];
-            for (uint32_t k = fine_start[f] + lane, ke = fine_start[f + 1];
-                 k < ke; k += 32u) {
-                if (plat[k].inc_warp == PL_INVALID) continue;
-                const uint32_t p = primes[k], re = roots[k];
-                const uint64_t am = rb_mod(a, p), bm = rb_mod(bb, p);
-                const uint64_t t = re < p
-                    ? (am + p - ((uint64_t)re * bm) % p) % p
-                    : (((uint64_t)(re - p) * am) % p + p - bm) % p;
-                if (t) continue;
-                const uint32_t slot = atomicAdd(&pcnt[idx], 1u);
-                if (slot < K) plist[(size_t)idx * K + slot] = p;
-                else ovf++;
-            }
-        }
-    }
-    if (ovf) atomicAdd(noverflow, ovf);
-}
-
 template <bool SLABBED>
 static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
                           const bench_cfg_t *cfg, uint32_t bound,
@@ -597,8 +620,6 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
                           pside_t *S)
 {
     const uint32_t nbitword = xmax_alloc >> 5;
-    uint16_t *hslice = NULL, *hlogp = NULL;
-    uint32_t *hfine = NULL, *hstart = NULL;
     int rc = -1;
 
 #define SIDE_INIT_CK(x) do { if (CUDA_CHECKED(x)) goto done; } while (0)
@@ -632,42 +653,38 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
          * has not passed it. */
         const uint64_t rb = (uint64_t)cfg->fill_rows << cfg->logI;
         while (S->nrow < fb->n && fb->primes[S->nrow] < rb) S->nrow++;
-        if (S->nrow) SIDE_INIT_CK(cudaMalloc(&S->rowrt, (size_t)S->nrow * 4));
+        S->nrow_fill = S->nrow;
+        if constexpr (!SLABBED) if (cfg->fill_merge) {
+            const int cut = pipe_fill_merge_cut(cfg);
+            const uint64_t rf = (uint64_t)cut << cfg->logI;
+            while (S->nrow_fill < fb->n && fb->primes[S->nrow_fill] < rf) S->nrow_fill++;
+        }
+        if (S->nrow_fill) SIDE_INIT_CK(cudaMalloc(&S->rowrt, (size_t)S->nrow_fill * 4));
     }
     SIDE_INIT_CK(cudaMemcpy(S->primes, fb->primes, (size_t)fb->n * 4,
                             cudaMemcpyHostToDevice));
     SIDE_INIT_CK(cudaMemcpy(S->roots, fb->roots, (size_t)fb->n * 4,
                             cudaMemcpyHostToDevice));
 
-    S->lut_shift = 16;
-    /* Fine slices when they fit; otherwise -- log_region > 14, or a base with
-     * more log-p changes than 256 coarse groups hold -- the original slices
-     * and the walking resieve, exactly as before. Never a reason to fail. */
-    if (cfg->log_region <= (int)FINE_SHIFT &&
-        !pipe_build_fine(fb, &hfine, &hstart, &hlogp, &S->nfine, &S->fineF)) {
-        S->nslice_pow2 = (1u << FINE_BITS) / FINE_PER_GROUP;
-        S->lut_shift = (int)(FINE_SHIFT + 10u);   /* log2(FINE_PER_GROUP) */
-        SIDE_INIT_CK(cudaMalloc(&S->fine, (size_t)fb->n * 4));
-        SIDE_INIT_CK(cudaMalloc(&S->fine_start, (size_t)(S->nfine + 1) * 4));
-        SIDE_INIT_CK(cudaMemcpy(S->fine, hfine, (size_t)fb->n * 4,
-                                cudaMemcpyHostToDevice));
-        SIDE_INIT_CK(cudaMemcpy(S->fine_start, hstart,
-                                (size_t)(S->nfine + 1) * 4,
-                                cudaMemcpyHostToDevice));
-        free(hfine); hfine = NULL;
-        free(hstart); hstart = NULL;
-    } else if (fb_build_slices(fb, &hslice, &hlogp, &S->nslice_pow2) < 0) {
-        report_slice_build_error();
+    /* Each bucket record carries its prime's log in the high 16 bits (finding
+     * 130): fill reads it from here, one byte per entry, and k_apply adds
+     * `r >> 16`. So apply's shared memory (k_apply_smem) is the cells and,
+     * under --tiny-table, its 208 B of tables, whatever the factor base. */
+    if (!fb->logp || !fb->n) {
+        fprintf(stderr, "  pipeline: %s\n", fb->n ? "factor base has no log table"
+                : "no bucket-sieved primes (the factor base ends below --bkthresh)");
         goto done;
     }
     {
-        const size_t smem = ((size_t)1 << cfg->log_region) * 2 +
-                            (size_t)S->nslice_pow2 * sizeof(*hlogp);
+        /* --tiny-table's two tables sit past the cells; sized whenever the
+         * option is on, since which q have tabled entries is not known yet. */
+        const size_t smem = k_apply_smem(cfg->log_region, PIPE_CELLBITS,
+                                         cfg->tiny_table && cfg->small_sieve &&
+                                         fbs && fbs->n);
         if (smem > optin_smem_limit) {
-            fprintf(stderr, "  apply needs %zu B of shared memory for %u"
-                    " padded slices; selected device supports at most %zu B"
-                    " opt-in per block\n",
-                    smem, S->nslice_pow2, optin_smem_limit);
+            fprintf(stderr, "  apply needs %zu B of shared memory; selected device"
+                    " supports at most %zu B opt-in per block\n",
+                    smem, optin_smem_limit);
             goto done;
         }
         /* cudaFuncSetAttribute is a property of the kernel specialization, not
@@ -675,52 +692,79 @@ static int pipe_side_init(const fb_t *fb, const fb_t *fbs,
          * k_apply once, after both sides are initialized, to the larger value. */
         S->apply_smem = smem;
     }
-    if (!S->fine) {
-        SIDE_INIT_CK(cudaMalloc(&S->slice, (size_t)fb->n * 2));
-        SIDE_INIT_CK(cudaMemcpy(S->slice, hslice, (size_t)fb->n * 2,
-                                cudaMemcpyHostToDevice));
-    }
-    SIDE_INIT_CK(cudaMalloc(&S->slice_logp, (size_t)S->nslice_pow2 * 2));
-    SIDE_INIT_CK(cudaMemcpy(S->slice_logp, hlogp,
-                            (size_t)S->nslice_pow2 * 2,
+    SIDE_INIT_CK(cudaMalloc(&S->logp, (size_t)fb->n));
+    SIDE_INIT_CK(cudaMemcpy(S->logp, fb->logp, (size_t)fb->n,
                             cudaMemcpyHostToDevice));
-    free(hslice); hslice = NULL;
-    free(hlogp); hlogp = NULL;
 
     /* PINNED staging for the per-q small-sieve tables, allocated ONCE. The
      * 2026-08-04 review measured pageable staging here at 6.2 ms per side for
-     * 54 KB; cudaHostAlloc per special-q would be worse than either. */
+     * 54 KB; cudaHostAlloc per special-q would be worse than either. All five
+     * arrays are packed 256-B aligned into one pinned and one device buffer so
+     * pipe_side_prepare_q uploads them in a single cudaMemcpyAsync. */
     if (cfg->small_sieve && fbs && fbs->n) {
-        SIDE_INIT_CK(cudaHostAlloc((void **)&S->hsp, (size_t)fbs->n * 4,
+        const size_t n = (size_t)fbs->n;
+        auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~(size_t)255u; };
+        const size_t off_sp   = 0u;
+        const size_t off_srt  = off_sp   + align256(n * 4u);
+        const size_t off_sg   = off_srt  + align256(n * 4u);
+        const size_t off_smag = off_sg   + align256(n * 4u);
+        const size_t off_slp  = off_smag + align256(n * 4u);
+        S->ss_bytes = off_slp + align256(n * 2u);
+        SIDE_INIT_CK(cudaHostAlloc((void **)&S->hss_buf, S->ss_bytes,
                                    cudaHostAllocDefault));
-        SIDE_INIT_CK(cudaHostAlloc((void **)&S->hsrt, (size_t)fbs->n * 4,
-                                   cudaHostAllocDefault));
-        SIDE_INIT_CK(cudaHostAlloc((void **)&S->hslp, (size_t)fbs->n * 2,
-                                   cudaHostAllocDefault));
-        SIDE_INIT_CK(cudaHostAlloc((void **)&S->hsg, (size_t)fbs->n * 4,
-                                   cudaHostAllocDefault));
-        SIDE_INIT_CK(cudaHostAlloc((void **)&S->hsmag, (size_t)fbs->n * 4,
-                                   cudaHostAllocDefault));
-        SIDE_INIT_CK(cudaMalloc(&S->sp,  (size_t)fbs->n * 4));
-        SIDE_INIT_CK(cudaMalloc(&S->srt, (size_t)fbs->n * 4));
-        SIDE_INIT_CK(cudaMalloc(&S->sg,  (size_t)fbs->n * 4));
-        SIDE_INIT_CK(cudaMalloc(&S->slp, (size_t)fbs->n * 2));
-        SIDE_INIT_CK(cudaMalloc(&S->smag, (size_t)fbs->n * 4));
+        memset(S->hss_buf, 0, S->ss_bytes);
+        SIDE_INIT_CK(cudaMalloc(&S->dss_buf, S->ss_bytes));
+        S->hsp   = (uint32_t *)(S->hss_buf + off_sp);
+        S->hsrt  = (uint32_t *)(S->hss_buf + off_srt);
+        S->hsg   = (uint32_t *)(S->hss_buf + off_sg);
+        S->hsmag = (uint32_t *)(S->hss_buf + off_smag);
+        S->hslp  = (uint16_t *)(S->hss_buf + off_slp);
+        S->sp    = (uint32_t *)(S->dss_buf + off_sp);
+        S->srt   = (uint32_t *)(S->dss_buf + off_srt);
+        S->sg    = (uint32_t *)(S->dss_buf + off_sg);
+        S->smag  = (uint32_t *)(S->dss_buf + off_smag);
+        S->slp   = (uint16_t *)(S->dss_buf + off_slp);
+        for (int sl = 0; sl < 2; sl++) {
+            S->xf_m[sl]  = (uint32_t *)malloc(n * 4u);
+            S->xf_rt[sl] = (uint32_t *)malloc(n * 4u);
+            S->xf_g[sl]  = (uint32_t *)malloc(n * 4u);
+            if (!S->xf_m[sl] || !S->xf_rt[sl] || !S->xf_g[sl]) {
+                fprintf(stderr, "  pipeline: out of memory for small-sieve transform cache\n");
+                goto done;
+            }
+        }
+        S->sort_scratch = (uint32_t *)malloc(n * 5u * 4u);
+        S->pre_smag[0]  = (uint32_t *)malloc(n * 4u);
+        S->pre_smag[1]  = (uint32_t *)malloc(n * 4u);
+        S->pre_qinv     = (uint32_t *)malloc(n * 4u);
+        if (!S->sort_scratch || !S->pre_smag[0] || !S->pre_smag[1] || !S->pre_qinv) {
+            fprintf(stderr, "  pipeline: out of memory for small-sieve prep tables\n");
+            goto done;
+        }
+        for (uint32_t i = 0; i < fbs->n; i++) {
+            const uint32_t p = fbs->primes[i];
+            ss_magic_build(p, cfg->J, cfg->logI, 0, &S->pre_smag[0][i]);
+            ss_magic_build(p, cfg->J, cfg->logI, 1, &S->pre_smag[1][i]);
+            S->pre_qinv[i] = pl_qinv32(p);
+        }
     }
     SIDE_INIT_CK(cudaMalloc(&S->d_nsurv, 4));
     SIDE_INIT_CK(cudaMalloc(&S->d_nproj, 4));
     SIDE_INIT_CK(cudaMalloc(&S->d_nlost, 8));
+    S->last_sp_mode = -1;
+    if (cfg->sparse_apply) {
+        const uint32_t max_rows = (xmax_alloc >> cfg->logI) ? (xmax_alloc >> cfg->logI) : 1u;
+        SIDE_INIT_CK(cudaMalloc(&S->d_novf, 4));
+        SIDE_INIT_CK(cudaMalloc(&S->d_ovf_rows, (size_t)max_rows * 4));
+    }
     for (int k = 0; k < 5; k++) SIDE_INIT_CK(cudaEventCreate(&S->ev[k]));
     SIDE_INIT_CK(cudaEventCreateWithFlags(&S->ev[5], cudaEventDisableTiming));
+    SIDE_INIT_CK(cudaEventCreateWithFlags(&S->ev_up, cudaEventDisableTiming));
     SIDE_INIT_CK(cudaHostAlloc((void **)&S->h_rb, sizeof(*S->h_rb),
                                cudaHostAllocDefault));
     rc = 0;
 
 done:
-    free(hslice);
-    free(hlogp);
-    free(hfine);
-    free(hstart);
 #undef SIDE_INIT_CK
     return rc;
 }
@@ -734,9 +778,16 @@ enum { PIPE_Q_SKIP = 1 };
 /* Rate-limit budgets for the per-slab soft-skip warnings; see the note at the
  * bucket-overflow site for why these are not static locals. Like the other
  * file statics here they are never reset, so a second band in one process
- * inherits the first band's spend and sees only the end-of-band totals. */
-static thread_local int g_warned_bucket_ovf = 0;
-static thread_local int g_warned_td_trunc   = 0;
+ * inherits the first band's spend and sees only the end-of-band totals.
+ *
+ * ATOMIC because --instances runs N pipelines on N host threads and both of
+ * these are read-modify-written from the sieve path of every one of them. A
+ * plain int loses increments, which overspends a budget whose whole purpose
+ * is to bound how many identical lines reach stderr.txt, and can step past
+ * the `== 8` equality below so the "summarised at end of band" note never
+ * prints -- or prints twice. Relaxed: they order nothing, they only count. */
+static std::atomic<int> g_warned_bucket_ovf{0};
+static std::atomic<int> g_warned_td_trunc{0};
 
 /* Skips that end the run. Past this the build is simply too narrow for the job
  * and the band would emit systematically deficient output; ./normscan says so
@@ -802,6 +853,118 @@ static thread_local int g_warned_td_trunc   = 0;
 #define PIPE_SLAB_SKIP_MAX 1000
 #endif
 
+/* One side's k_transform for the q whose lattice is L, on `st`, between the
+ * timing events e0 and e1: the two counters it adds to (it writes them
+ * unconditionally; NULL is an illegal access), the launch, and a check for
+ * launch-configuration failures. It writes plat, rowrt and the first slab's
+ * walk as given: the side's own for a q prepared in order
+ * (pipe_side_prepare_q), or plat_alt, rowrt_alt and walk_x when side 1's
+ * next q runs ahead across the q boundary (slab_fill_ahead_next_q, STATUS
+ * row 50). The one copy of the launch for both, so a change reaches both. */
+template <bool SLABBED>
+static int pipe_side_transform(pside_t *S, const fb_t *fb, const qlat_t *L,
+                               const bench_cfg_t *cfg, int blocks,
+                               plat_t *plat, uint32_t *rowrt, uint64_t *walk,
+                               cudaEvent_t e0, cudaEvent_t e1, cudaStream_t st)
+{
+    if (CUDA_CHECKED(cudaMemsetAsync(S->d_nproj, 0, 4, st)) ||
+        CUDA_CHECKED(cudaMemsetAsync(S->d_nlost, 0, 8, st)) ||
+        CUDA_CHECKED(cudaEventRecord(e0, st)))
+        return -1;
+    k_transform<SLABBED><<<blocks, cfg->threads, 0, st>>>(S->primes, S->roots, plat, fb->n,
+        cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1,
+        S->d_nproj, S->d_nlost, walk, rowrt, S->nrow_fill);
+    if (CUDA_CHECKED(cudaEventRecord(e1, st)) ||
+        CUDA_CHECKED(cudaGetLastError()))
+        return -1;
+    return 0;
+}
+
+/* Look up raw unsorted transforms cached by pipe_side_prepare_q for (q, rho). */
+static int pside_xf_find(const pside_t *S, const qlat_t *L,
+                         const uint32_t **m_out, const uint32_t **rt_out,
+                         const uint32_t **g_out)
+{
+    if (!S) return 0;
+    for (int sl = 0; sl < 2; sl++) {
+        if (S->xf_valid[sl] && S->xf_q[sl] == L->q && S->xf_rho[sl] == L->rho) {
+            *m_out = S->xf_m[sl];
+            *rt_out = S->xf_rt[sl];
+            *g_out = S->xf_g[sl];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Linear-time stable ordering matching std::stable_sort(idx, ss_order_before)
+ * bit-for-bit. Because fbs->primes is already sorted and >99% of entries have
+ * g == 1 (m == p), splitting group 2 into its monotonic backbone `bs` and the
+ * ~30-50 out-of-order entries `bo` reduces sorting to O(k) + one merge. */
+static void ss_stable_order(const uint32_t *m, uint32_t k, int fold, int tab,
+                            uint32_t *scratch, uint32_t *out_idx)
+{
+    uint32_t *b0 = scratch;
+    uint32_t *b1 = scratch + k;
+    uint32_t *bs = scratch + 2u * k;
+    uint32_t *bo = scratch + 3u * k;
+    uint32_t n0 = 0, n1 = 0, ns = 0, no = 0;
+    uint32_t max_m = 0;
+    for (uint32_t i = 0; i < k; i++) {
+        const uint32_t v = m[i];
+        const int grp = ss_group(v, fold, tab);
+        if (grp == 0) {
+            b0[n0++] = i;
+        } else if (grp == 1) {
+            b1[n1++] = i;
+        } else {
+            if (v >= max_m) {
+                bs[ns++] = i;
+                max_m = v;
+            } else {
+                bo[no++] = i;
+            }
+        }
+    }
+    auto sort_by_m = [&](uint32_t *arr, uint32_t cnt) {
+        if (cnt <= 1u) return;
+        if (cnt <= 64u) {
+            for (uint32_t a = 1u; a < cnt; a++) {
+                const uint32_t key = arr[a];
+                const uint32_t mv = m[key];
+                uint32_t b = a;
+                while (b > 0u && m[arr[b - 1u]] > mv) {
+                    arr[b] = arr[b - 1u];
+                    b--;
+                }
+                arr[b] = key;
+            }
+        } else {
+            std::stable_sort(arr, arr + cnt,
+                             [m](uint32_t x, uint32_t y) { return m[x] < m[y]; });
+        }
+    };
+    sort_by_m(b0, n0);
+    sort_by_m(b1, n1);
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < n0; i++) out_idx[pos++] = b0[i];
+    for (uint32_t i = 0; i < n1; i++) out_idx[pos++] = b1[i];
+    if (!no) {
+        for (uint32_t i = 0; i < ns; i++) out_idx[pos++] = bs[i];
+    } else {
+        sort_by_m(bo, no);
+        uint32_t a = 0, b = 0;
+        while (a < ns && b < no) {
+            const uint32_t ia = bs[a], ib = bo[b];
+            const uint32_t ma = m[ia], mb = m[ib];
+            if (ma < mb || (ma == mb && ia < ib)) out_idx[pos++] = bs[a++];
+            else                                  out_idx[pos++] = bo[b++];
+        }
+        while (a < ns) out_idx[pos++] = bs[a++];
+        while (b < no) out_idx[pos++] = bo[b++];
+    }
+}
+
 /* Per-special-q work that is independent of the slab: transform the small
  * line-sieve tables, set up the norm over the FULL J range, and transform the
  * bucketed factor base once.  In SLABBED mode k_transform also seeds the first
@@ -811,10 +974,13 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
                                const qlat_t *L, const poly_t *POLY,
                                const bench_cfg_t *cfg, int side, double scale,
                                int blocks, pside_t *S, double *t_host,
-                               cudaStream_t st = 0, int quiet_skip = 0)
+                               cudaStream_t st = 0, int quiet_skip = 0,
+                               cudaStream_t stx = 0, int skip_transform = 0)
 {
-    uint32_t *idx = NULL, *tp = NULL, *trt = NULL, *tg = NULL;
-    uint16_t *tlp = NULL;
+    /* --fill-ahead: the transform runs on its own stream (stx), so the next
+     * q's fill can start under this q's apply; the uploads stay on `st`,
+     * behind the apply that reads the tables they overwrite. */
+    const cudaStream_t sx = stx ? stx : st;
     double h0 = host_ms();
     int rc = -1;
     /* PIPE_Q_SKIP is a THIRD outcome, distinct from both success and failure:
@@ -825,62 +991,62 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
     if (cfg->small_sieve && fbs && fbs->n) {
         uint32_t *hsp = S->hsp, *hsrt = S->hsrt, *hsg = S->hsg;
         uint16_t *hslp = S->hslp;
-        uint32_t k = 0;
-        for (uint32_t i = 0; i < fbs->n; i++) {
-            uint32_t rt, g, m = pl_transform_enc(fbs->primes[i], fbs->roots[i],
-                                                 L->a0, L->a1, L->b0, L->b1,
-                                                 &rt, &g);
-            hsp[k] = m;
-            hsrt[k] = rt;
-            hsg[k] = g;
-            hslp[k] = fbs->logp[i];
-            k++;
-        }
+        const uint32_t k = fbs->n;
+        /* Write raw unsorted transforms into the 2-slot cache so TD's
+         * small-prime table prep reuses them, then scatter into pinned staging
+         * in ss_order_before order using band-persistent scratch. */
+        const int sl = S->xf_next;
+        S->xf_next ^= 1;
+        S->xf_valid[sl] = 0;
+        uint32_t *xm = S->xf_m[sl];
+        uint32_t *xrt = S->xf_rt[sl];
+        uint32_t *xg = S->xf_g[sl];
+        pl_transform_batch8(fbs->primes, fbs->roots, S->pre_qinv, k,
+                            L->a0, L->a1, L->b0, L->b1, xm, xrt, xg);
+        S->xf_q[sl] = L->q;
+        S->xf_rho[sl] = L->rho;
+        S->xf_valid[sl] = 1;
         S->nsmall = k;
-        if (k) {
-            idx = (uint32_t *)malloc((size_t)k * sizeof(*idx));
-            tp  = (uint32_t *)malloc((size_t)k * sizeof(*tp));
-            trt = (uint32_t *)malloc((size_t)k * sizeof(*trt));
-            tg  = (uint32_t *)malloc((size_t)k * sizeof(*tg));
-            tlp = (uint16_t *)malloc((size_t)k * sizeof(*tlp));
-            if (!idx || !tp || !trt || !tg || !tlp) {
-                fprintf(stderr,
-                        "pipe_side_prepare_q: out of memory sorting %u small-sieve entries\n",
-                        k);
-                goto done;
-            }
-            for (uint32_t i = 0; i < k; i++) idx[i] = i;
-            std::stable_sort(idx, idx + k,
-                             [hsp](uint32_t x, uint32_t y) {
-                                 return hsp[x] < hsp[y];
-                             });
-            for (uint32_t i = 0; i < k; i++) {
-                const uint32_t z = idx[i];
-                tp[i] = hsp[z];
-                trt[i] = hsrt[z];
-                tg[i] = hsg[z];
-                tlp[i] = hslp[z];
-            }
-            memcpy(hsp, tp, (size_t)k * sizeof(*hsp));
-            memcpy(hsrt, trt, (size_t)k * sizeof(*hsrt));
-            memcpy(hsg, tg, (size_t)k * sizeof(*hsg));
-            memcpy(hslp, tlp, (size_t)k * sizeof(*hslp));
-            free(idx); idx = NULL;
-            free(tp); tp = NULL;
-            free(trt); trt = NULL;
-            free(tg); tg = NULL;
-            free(tlp); tlp = NULL;
+        uint32_t *ord_idx = S->sort_scratch + 4u * k;
+        ss_stable_order(xm, k, cfg->tiny_fold, cfg->tiny_table,
+                        S->sort_scratch, ord_idx);
+        const uint8_t *fblogp = fbs->logp;
+        for (uint32_t i = 0; i < k; i++) {
+            const uint32_t z = ord_idx[i];
+            hsp[i]  = xm[z];
+            hsrt[i] = xrt[z];
+            hsg[i]  = xg[z];
+            hslp[i] = fblogp[z];
         }
         /* Reciprocals AFTER the sort, same as the standalone path: the sort
          * key is the modulus, so building them earlier would only mean
          * permuting them too. And after the tiers: the thread tier's
          * two-step range starts at nsplit, and each magic is proved for the
-         * form its index gets (ss_bound_ok in td.cuh). */
-        ss_tiers(hsp, k, &S->nblk, &S->nwrp);
+         * form its index gets (ss_bound_ok in td.cuh). The sort put the
+         * entries k_apply adds at init first (--tiny-fold's, then
+         * --tiny-table's): ss_order_before. Whenever g == 1, m == p so the
+         * band-invariant reciprocal from pre_smag[0/1] matches identically. */
+        S->nfold = ss_fold_count(hsp, k, cfg->tiny_fold);
+        S->ntab = ss_tab_count(hsp, hsg, k, S->nfold, cfg->tiny_table,
+                               cfg->sieve_skip);
+        S->tab_q += S->ntab > 0;
+        S->prep_q++;
+        ss_tiers(hsp, k, cfg, &S->nblk, &S->nwrp);
         S->nsplit = ss_two_step_from(hsp, k, S->nwrp, cfg->J, cfg->logI);
-        for (uint32_t i = 0; i < k; i++)
-            ss_magic_build(hsp[i], hsg[i] > 1 ? cfg->J / hsg[i] : cfg->J,
-                           cfg->logI, i >= S->nsplit, &S->hsmag[i]);
+        {
+            const uint32_t ns = S->nsplit;
+            const uint32_t *pm0 = S->pre_smag[0];
+            const uint32_t *pm1 = S->pre_smag[1];
+            uint32_t *hsm = S->hsmag;
+            for (uint32_t i = 0; i < ns; i++) {
+                if (hsg[i] == 1u) hsm[i] = pm0[ord_idx[i]];
+                else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 0, &hsm[i]);
+            }
+            for (uint32_t i = ns; i < k; i++) {
+                if (hsg[i] == 1u) hsm[i] = pm1[ord_idx[i]];
+                else ss_magic_build(hsp[i], cfg->J / hsg[i], cfg->logI, 1, &hsm[i]);
+            }
+        }
         /* ASYNC on purpose. A synchronous cudaMemcpy on the legacy default
          * stream cannot begin until prior stream work drains, so once the
          * transform sync was removed from the end of this function these
@@ -890,13 +1056,13 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
          * running ahead and issuing the next launch.
          *
          * `st` is the legacy stream unless --q-pipeline was granted, when it
-         * is the sieve stream; either way these copies precede this q's
+         * is the sieve stream; either way this copy precedes this q's
          * transform, fill and apply on it.
          *
-         * Safe because hsp/hsrt/hsg/hslp/hsmag are PINNED (cudaHostAlloc, see
-         * pipe_side_init) and are only rewritten by the NEXT q's call, which
-         * must not start before these copies have run. FOUR paths provide
-         * that drain and ALL FOUR are load-bearing:
+         * Safe because hss_buf (holding hsp/hsrt/hsg/hsmag/hslp) is PINNED
+         * (cudaHostAlloc, see pipe_side_init) and is only rewritten by the
+         * NEXT q's call, which must not start before this copy has run. FOUR
+         * paths provide that drain and ALL FOUR are load-bearing:
          *
          *   normal            single-queued, the slab loop's join, which waits
          *                     on ev[5] -- later in stream order. Under
@@ -904,7 +1070,7 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
          *                     q's last slab, before its join (finding 114),
          *                     and prepare_next_q first reads this q's
          *                     transform time, which waits on ev[4] -- recorded
-         *                     after these copies;
+         *                     after this copy;
          *   prepared, not issued
          *                     a next q prepared that way and then not issued
          *                     (stop, a soft skip of this q, its own skip) is
@@ -917,20 +1083,30 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
          *                     reaches the slab loop but may never sync side 0
          *                     (a side-1 skip short-circuits side 0), and is
          *                     covered by the post-loop cudaEventSynchronize
-         *                     on ev[4] -- which is recorded AFTER these copies
-         *                     and so subsumes them.
+         *                     on ev[4] -- which is recorded AFTER this copy
+         *                     and so subsumes it. NOT under --fill-ahead:
+         *                     ev[4] is then recorded on stx and does not
+         *                     follow it. There (one slab per q) side 1's
+         *                     join covers it -- its ev[5] follows both
+         *                     sides' copies on `st`, and a q that soft-skips
+         *                     still reaches it -- and both ahead preparations
+         *                     wait on ev_up, recorded after this copy,
+         *                     before they rewrite the staging
+         *                     (pipe_read_transform, prepare_after_next).
+         *
+         * Across-q --slab-fill-ahead (STATUS row 50) breaks ev[4] for both
+         * sides: side 1 returns at skip_transform below, before any ev[4]
+         * (its transform already ran on st_sfa, timed by sfa_tr0/sfa_tr1),
+         * and side 0's ev[4] is recorded on st_sfa. Neither follows this
+         * copy, so there ev_up, recorded right after it, is the drain:
+         * pipe_read_transform waits on both sides' ev_up even when it skips
+         * side 1's ev[4] (t1 == NULL), and the end-of-q block waits on them
+         * for a next q prepared and not issued. Those two ev_up waits are
+         * load-bearing for this case; keep them if either path is reshaped.
          *
          * A new early return added between here and that ev[4] synchronise
-         * needs the same treatment, or these must go back to synchronous. */
-        PERQ_CK(cudaMemcpyAsync(S->sp, hsp, (size_t)k * sizeof(*hsp),
-                                cudaMemcpyHostToDevice, st));
-        PERQ_CK(cudaMemcpyAsync(S->srt, hsrt, (size_t)k * sizeof(*hsrt),
-                                cudaMemcpyHostToDevice, st));
-        PERQ_CK(cudaMemcpyAsync(S->sg, hsg, (size_t)k * sizeof(*hsg),
-                                cudaMemcpyHostToDevice, st));
-        PERQ_CK(cudaMemcpyAsync(S->slp, hslp, (size_t)k * sizeof(*hslp),
-                                cudaMemcpyHostToDevice, st));
-        PERQ_CK(cudaMemcpyAsync(S->smag, S->hsmag, (size_t)k * sizeof(*S->hsmag),
+         * needs the same treatment, or this must go back to synchronous. */
+        PERQ_CK(cudaMemcpyAsync(S->dss_buf, S->hss_buf, S->ss_bytes,
                                 cudaMemcpyHostToDevice, st));
     }
 
@@ -982,6 +1158,7 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
                  * prepares it again, loudly, if and when it is consumed. */
                 if (quiet_skip) {
                     PERQ_CK(cudaStreamSynchronize(st));
+                    if (sx != st) PERQ_CK(cudaStreamSynchronize(sx));
                     rc = PIPE_Q_SKIP;
                     goto done;
                 }
@@ -1022,6 +1199,7 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
                  * next q's first CUDA call. Skips are rare and capped at
                  * PIPE_SKIP_MAX, so the cost here is irrelevant. */
                 PERQ_CK(cudaStreamSynchronize(st));
+                if (sx != st) PERQ_CK(cudaStreamSynchronize(sx));
                 rc = PIPE_Q_SKIP;
                 goto done;
             }
@@ -1038,17 +1216,16 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
     }
 
     *t_host = host_ms() - h0;
-    /* k_transform writes these unconditionally; NULL is an illegal access */
+    PERQ_CK(cudaEventRecord(S->ev_up, st));
+    if (skip_transform) {
+        rc = 0;
+        goto done;
+    }
     /* st is 0 (the legacy default stream) unless --q-pipeline was granted,
      * so the single-queued path issues exactly what it always did. */
-    PERQ_CK(cudaMemsetAsync(S->d_nproj, 0, 4, st));
-    PERQ_CK(cudaMemsetAsync(S->d_nlost, 0, 8, st));
-
-    PERQ_CK(cudaEventRecord(S->ev[0], st));
-    k_transform<SLABBED><<<blocks, cfg->threads, 0, st>>>(S->primes, S->roots, S->plat, fb->n,
-        cfg->logI, cfg->J, L->a0, L->a1, L->b0, L->b1,
-        S->d_nproj, S->d_nlost, S->walk_cur, S->rowrt, S->nrow);
-    PERQ_CK(cudaEventRecord(S->ev[4], st));
+    if (pipe_side_transform<SLABBED>(S, fb, L, cfg, blocks, S->plat, S->rowrt,
+                                     S->walk_cur, S->ev[0], S->ev[4], sx))
+        goto done;
     /* NO SYNCHRONIZE HERE. This function used to block on the transform purely
      * to read t_transform, and nothing after that read touches device data --
      * it is cudaGetLastError, an elapsed-time read and five host free()s. The
@@ -1060,17 +1237,16 @@ static int pipe_side_prepare_q(const fb_t *fb, const fb_t *fbs,
      * under --q-pipeline when the next q is prepared -- by
      * pipe_read_transform, which waits on ev[4] itself.
      *
-     * cudaGetLastError still catches launch-configuration failures, which is
-     * what it was for. An error raised DURING execution now surfaces at the
-     * next sync, inside pipe_side_sieve_join -- normal async CUDA practice. */
-    PERQ_CK(cudaGetLastError());
+     * pipe_side_transform's cudaGetLastError still catches launch-
+     * configuration failures, which is what it was for. An error raised
+     * DURING execution now surfaces at the next sync, inside
+     * pipe_side_sieve_join -- normal async CUDA practice. */
     /* The transform time is NOT produced here any more. ev[0] and ev[4] are
      * left for run_pipeline_impl to subtract after the slab loop, which is
      * the only place they are known to be complete. */
     rc = 0;
 
 done:
-    free(idx); free(tp); free(trt); free(tg); free(tlp);
 #undef PERQ_CK
     return rc;
 }
@@ -1087,8 +1263,22 @@ typedef struct {
     uint8_t     *bucket;
     uint32_t    *cursor;
     uint32_t    *overflow;
-    uint32_t     cap;
+    bklay_t      lay;           /* each region's slots (--row-cap, slab.h) */
     cudaStream_t stream;        /* 0 = legacy default stream */
+    /* --resieve-scan, side 0 only: each record's factor-base index, in the
+     * bucket's layout, and the count of records that found no slot
+     * (fill_store_index). icap is a region's index slots, UINT32_MAX for all
+     * of them; a test's --resieve-scan-cap gives fewer. NULL everywhere else. */
+    uint32_t    *index, *index_ovf;
+    uint32_t     icap;
+    /* Dedicated slabbed gated side-0 fill (k_fill_s0_dyn): 1-wave confined
+     * dynamic grid, its own 4-byte work counter (never shared with TD's
+     * d_rs_next because fill_s0 and TD run concurrently on different streams),
+     * and u2 = 1 when index holds interleaved uint2 {rec, fbi} records (bucket
+     * is then unused on side 0). */
+    int          u2;
+    uint32_t     s0_grid;
+    uint32_t    *s0_next;
 } pbkt_t;
 
 /* Area-dependent work for one side and one slab, ISSUED but not awaited.
@@ -1118,21 +1308,110 @@ static uint32_t pipe_row_bands(const bench_cfg_t *cfg, uint32_t rows)
     return nb ? nb : 1;
 }
 
+/* --fill-ahead: one side's slab issued in two parts, on two streams. FILL
+ * waits on `after` (the workspace's previous reader), fills, and brackets
+ * itself with t0/t1 instead of ev[1]/ev[2] -- the side's own events belong to
+ * the q still being joined. APPLY waits on `after` (that fill's t1) and
+ * records ev[1] and ev[2] together, so the join reads a zero fill and the
+ * caller adds t0..t1. */
+enum { PIPE_PART_FILL = 1, PIPE_PART_APPLY = 2 };
+typedef struct {
+    int part;
+    cudaEvent_t after, t0, t1;
+} pipe_part_t;
+
+/* The pipeline's k_apply instances, by --norm-gate (NGATE, side 0's launches),
+ * the two-step tail (SSTAIL, ss_needs_tail), and --norm interp (side 1's
+ * guarded 128-cell quadratic log-norm interpolation, NGATE always false). The
+ * launch, the shared-memory opt-in and the occupancy banner all pick from here,
+ * so an instance cannot launch without its MaxDynamicSharedMemorySize or escape
+ * the banner's check. */
+template <bool SLABBED>
+static auto pipe_apply_kern(int ngate, int tail, int interp = 0)
+{
+    if (interp)
+        return tail ? k_apply<PIPE_CELLBITS, 1, NORM_INTERP, SLABBED, true, false>
+                    : k_apply<PIPE_CELLBITS, 1, NORM_INTERP, SLABBED, false, false>;
+    return ngate
+        ? (tail ? k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, true, true>
+                : k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, true>)
+        : (tail ? k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, true, false>
+                : k_apply<PIPE_CELLBITS, 1, NORM_HORNER, SLABBED, false, false>);
+}
+
+/* Row 53 sparse side-0 apply kernels and their dense overflow fallback.
+ * All instances share the same helper-dispatch pattern as pipe_apply_kern so
+ * MaxDynamicSharedMemorySize registration stays in sync with launches. */
+template <bool SLABBED>
+static auto pipe_apply_ovf_kern(int tail)
+{
+    return tail ? k_apply_ovf_dense<SLABBED, true>
+                : k_apply_ovf_dense<SLABBED, false>;
+}
+
+template <bool SLABBED>
+static auto pipe_apply_sparse_kern(int nrows, int tail)
+{
+    return (nrows == 2)
+        ? (tail ? k_apply_sparse<2, 3328, SLABBED, true>
+                : k_apply_sparse<2, 3328, SLABBED, false>)
+        : (tail ? k_apply_sparse<1, 9728, SLABBED, true>
+                : k_apply_sparse<1, 9728, SLABBED, false>);
+}
+
+/* --sym: where this slab's algebraic sieve is kept for the rest of the orbit.
+ * surv is the slab's slice of the whole-grid survivor bitmap; walk is its
+ * side-1 walk cursors, which the FOLLOWER's trial division needs because the
+ * resieve replays them and only a fill advances them.  Both are taken on the
+ * sieve stream, inside the window that produced them, so no host wait and no
+ * later launch can come between. */
+typedef struct { uint32_t *surv; uint64_t *walk; } sym_snap_t;
+
 template <bool SLABBED>
 static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                  int side, uint32_t xmax, uint32_t j_base,
                                  const pbkt_t *bk, int fblocks, int fthreads,
                                  pside_t *S, const uint32_t *gate_bits = NULL,
-                                 uint32_t *gate_fold = NULL)
+                                 uint32_t *gate_fold = NULL,
+                                 const pipe_part_t *part = NULL,
+                                 double s1_mean_row = -1.0,
+                                 const sym_snap_t *snap = NULL)
 {
     const int log_region = cfg->log_region;
     const uint32_t nregion = xmax >> log_region;
     const uint32_t nbitword = xmax >> 5;
     const int athr = cfg->apply_threads ? cfg->apply_threads : 512;
     const cudaStream_t st = bk->stream;
+    const int do_fill = !part || part->part == PIPE_PART_FILL;
+    const int do_apply = !part || part->part == PIPE_PART_APPLY;
+    /* the layout at this slab, whose rows are pos_row's: global under
+     * SLABBED only */
+    const bklay_t lay = bklay_at(bk->lay, SLABBED ? j_base : 0u);
+    /* Single decision shared by fill and apply so the bucket layout can never
+     * disagree between them: interleaved uint2 (use_u2) is legal only on a
+     * slabbed side-0 fill with an unbounded index and no row tier, where the
+     * walk runs in k_fill_s0_dyn or k_fill_atomic (both have a uint2 form;
+     * k_fill_atomic's since finding 179 section 8). */
+    const int use_s0_dyn = SLABBED && side == 0 && gate_bits != NULL &&
+                           bk->s0_grid != 0 && bk->s0_next != NULL &&
+                           (!bk->index || bk->icap == UINT32_MAX);
+    const int use_u2 = (side == 0 && bk->u2 != 0);
     int rc = -1;
 
+    if (use_u2 && (!SLABBED || !bk->index || bk->icap != UINT32_MAX ||
+                   S->nrow_fill != 0 || !do_fill)) {
+        fprintf(stderr, "  internal error: side-0 u2 layout requires a slabbed"
+                " fill with unbounded index and no row tier\n");
+        return -1;
+    }
+
 #define SLAB_CK(x) do { if (CUDA_CHECKED(x)) goto done; } while (0)
+    if (part && part->after) SLAB_CK(cudaStreamWaitEvent(st, part->after, 0));
+    if (!do_fill) {
+        SLAB_CK(cudaEventRecord(S->ev[1], st));
+        SLAB_CK(cudaEventRecord(S->ev[2], st));
+        goto apply;
+    }
     /* Preserve the pre-slab timing boundary: fill includes clearing the bucket
      * cursors/overflow counter, just as pipe_side_perq did. */
     wd_phase(side ? "slab.fill.side1" : "slab.fill.side0");
@@ -1149,9 +1428,10 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
      * end event instead, so the dependency is stated rather than inherited.
      * Costs nothing on stream 0, or on the stream the transform ran on. */
     if (st) SLAB_CK(cudaStreamWaitEvent(st, S->ev[4], 0));
-    SLAB_CK(cudaEventRecord(S->ev[1], st));
+    SLAB_CK(cudaEventRecord(part ? part->t0 : S->ev[1], st));
     SLAB_CK(cudaMemsetAsync(bk->cursor, 0, (size_t)nregion * 4, st));
     SLAB_CK(cudaMemsetAsync(bk->overflow, 0, 4, st));
+    if (bk->index) SLAB_CK(cudaMemsetAsync(bk->index_ovf, 0, 4, st));
     {
         /* --fill-gate: gate_bits is the OTHER side's survivor bitmap for this
          * slab, already complete (the serial arm joins it first). The fold
@@ -1167,89 +1447,230 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
                                                              gshift, ngword, nbw);
             gate = gate_fold;
         }
-        const uint32_t nrow = S->nrow;
-        if (nrow) {
-            const uint32_t rows = xmax >> cfg->logI;
-            const uint32_t nband = pipe_row_bands(cfg, rows);
-            const uint64_t nthr = (uint64_t)((nrow + 31u) >> 5) * nband * 32u;
-            /* Fine-slice ids when the side has them (the bucket resieve
-             * reads them back), the original slices otherwise. */
-            if (S->fine)
-                k_fill_rows<SLABBED, uint32_t><<<(unsigned)((nthr + 255) / 256),
-                                                 256, 0, st>>>(
-                    S->primes, S->rowrt, S->fine, nrow, nband, rows, cfg->logI,
-                    log_region, bk->cursor, bk->bucket, bk->cap, bk->overflow,
-                    cfg->sieve_skip, j_base, gate, gshift, (int)FINE_SHIFT);
-            else
-                k_fill_rows<SLABBED><<<(unsigned)((nthr + 255) / 256), 256, 0, st>>>(
-                    S->primes, S->rowrt, S->slice, nrow, nband, rows, cfg->logI,
-                    log_region, bk->cursor, bk->bucket, bk->cap, bk->overflow,
-                    cfg->sieve_skip, j_base, gate, gshift);
-            /* Only k_resieve_scatter reads the row tier's walk state, and only
-             * when --resieve-rows is off; nothing else needs it. */
-            if (SLABBED && !cfg->resieve_rows)
-                k_rows_walk_next<<<(nrow + 255) / 256, 256, 0, st>>>(
-                    S->primes, S->rowrt, nrow, j_base + rows, cfg->logI,
-                    S->walk_cur, S->walk_next);
+        const uint32_t nrow = S->nrow_fill;
+        const int skip57 = pipe_fill_skip57<SLABBED>(cfg);
+        const uint32_t rows = xmax >> cfg->logI;
+        const uint32_t nband = pipe_row_bands(cfg, rows);
+        if (pipe_fill_one_launch<SLABBED>(cfg, nrow, fb->n)) {
+            const fill_merge_grid_t g = pipe_fill_merge_grid(cfg, nrow, nband, fblocks, fthreads);
+            auto *const merged = bk->index ? k_fill_merged<true> : k_fill_merged<false>;
+            merged<<<g.rblocks + g.fwalk, g.bt, 0, st>>>(
+                S->primes, S->rowrt, S->logp, S->plat, nrow, fb->n - nrow, nband, rows,
+                xmax, cfg->logI, log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                cfg->sieve_skip, gate, gshift, bk->index, bk->icap, bk->index_ovf,
+                g.rblocks, g.fwalk, skip57);
+        } else {
+            if (nrow) {
+                const uint64_t nthr = (uint64_t)((nrow + 31u) >> 5) * nband * 32u;
+                auto *const rows_kern = bk->index ? k_fill_rows<SLABBED, true>
+                                                  : k_fill_rows<SLABBED, false>;
+                rows_kern<<<(unsigned)((nthr + 255) / 256), 256, 0, st>>>(
+                    S->primes, S->rowrt, S->logp, nrow, nband, rows, cfg->logI,
+                    log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                    cfg->sieve_skip, j_base, gate, gshift,
+                    bk->index, bk->icap, bk->index_ovf, skip57);
+                /* Only k_resieve_scatter reads the row tier's walk state, and only
+                 * when --resieve-rows is off; nothing else needs it. */
+                if (SLABBED && !cfg->resieve_rows)
+                    k_rows_walk_next<<<(nrow + 255) / 256, 256, 0, st>>>(
+                        S->primes, S->rowrt, nrow, j_base + rows, cfg->logI,
+                        S->walk_cur, S->walk_next);
+            }
+            /* The rest by pointer offset: k_fill_atomic indexes every per-entry
+             * array by the same k. On slabbed gated side-0 fills with --fill-s0-dyn
+             * and unbounded index, run k_fill_s0_dyn (1-wave confined dynamic grid
+             * that leaves 512 threads + 24K regs + 100 KB SMEM/SM for concurrent
+             * stream-0 TD, with optional interleaved uint2 output). */
+            if (fb->n > nrow) {
+                if constexpr (SLABBED) {
+                    if (use_s0_dyn) {
+                        SLAB_CK(cudaMemsetAsync(bk->s0_next, 0, 4, st));
+                        if (use_u2) {
+                            k_fill_s0_dyn<true, true><<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
+                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                                log_region, bk->cursor, bk->bucket, (uint2 *)bk->index, lay,
+                                bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
+                                cfg->sieve_skip, j_base, gate, gshift, NULL, nrow,
+                                skip57, bk->s0_next);
+                        } else {
+                            auto *const s0_kern = bk->index ? k_fill_s0_dyn<true, false>
+                                                            : k_fill_s0_dyn<false, false>;
+                            s0_kern<<<bk->s0_grid, FILL_S0_THREADS, 0, st>>>(
+                                S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                                log_region, bk->cursor, bk->bucket, NULL, lay,
+                                bk->overflow, S->walk_cur + nrow, S->walk_next + nrow,
+                                cfg->sieve_skip, j_base, gate, gshift, bk->index, nrow,
+                                skip57, bk->s0_next);
+                        }
+                    } else if (use_u2) {
+                        /* --no-fill-s0-dyn with --fill-u2: the card's grid
+                         * and one 8-byte store per hit (finding 179 section 8) */
+                        k_fill_atomic<4, true, true, true><<<fblocks, fthreads, 0, st>>>(
+                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                            S->walk_cur + nrow, S->walk_next + nrow,
+                            cfg->sieve_skip, j_base, gate, gshift,
+                            NULL, bk->icap, nrow, bk->index_ovf, skip57,
+                            (uint2 *)bk->index);
+                    } else {
+                        auto *const fill_kern = bk->index ? k_fill_atomic<4, true, true>
+                                                          : k_fill_atomic<4, true, false>;
+                        fill_kern<<<fblocks, fthreads, 0, st>>>(
+                            S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                            log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                            S->walk_cur + nrow, S->walk_next + nrow,
+                            cfg->sieve_skip, j_base, gate, gshift,
+                            bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr);
+                    }
+                } else {
+                    auto *const fill_kern = bk->index ? k_fill_atomic<4, false, true>
+                                                      : k_fill_atomic<4, false, false>;
+                    fill_kern<<<fblocks, fthreads, 0, st>>>(
+                        S->plat + nrow, S->logp + nrow, fb->n - nrow, xmax, cfg->logI,
+                        log_region, bk->cursor, bk->bucket, lay, bk->overflow,
+                        NULL, NULL,
+                        cfg->sieve_skip, j_base, gate, gshift,
+                        bk->index, bk->icap, nrow, bk->index_ovf, skip57, nullptr);
+                }
+            }
         }
-        /* The rest by pointer offset: k_fill_atomic indexes every per-entry
-         * array by the same k. */
-        if (fb->n > nrow && S->fine)
-            k_fill_atomic<4, SLABBED, uint32_t><<<fblocks, fthreads, 0, st>>>(
-                S->plat + nrow, S->fine + nrow, fb->n - nrow, xmax, cfg->logI,
-                log_region, bk->cursor, bk->bucket, bk->cap, bk->overflow,
-                SLABBED ? S->walk_cur + nrow : NULL,
-                SLABBED ? S->walk_next + nrow : NULL,
-                cfg->sieve_skip, j_base, gate, gshift, (int)FINE_SHIFT);
-        else if (fb->n > nrow)
-            k_fill_atomic<4, SLABBED><<<fblocks, fthreads, 0, st>>>(
-                S->plat + nrow, S->slice + nrow, fb->n - nrow, xmax, cfg->logI,
-                log_region, bk->cursor, bk->bucket, bk->cap, bk->overflow,
-                SLABBED ? S->walk_cur + nrow : NULL,
-                SLABBED ? S->walk_next + nrow : NULL,
-                cfg->sieve_skip, j_base, gate, gshift);
+    }
+    /* --sym: the cursors this slab STARTED from, which is what the follower's
+     * resieve replays.  The fill reads walk_cur and writes walk_next, so the
+     * copy races nothing -- two readers -- and it has to be queued here
+     * rather than after the join, because pside_rotate_walk turns the buffers
+     * at the next issue point and the q-pipeline's issue point is inside this
+     * slab. */
+    if (SLABBED && snap && snap->walk)
+        SLAB_CK(cudaMemcpyAsync(snap->walk, S->walk_cur,
+                                (size_t)fb->n * sizeof(uint64_t),
+                                cudaMemcpyDeviceToDevice, st));
+    if (!do_apply) {
+        SLAB_CK(cudaEventRecord(part->t1, st));
+        rc = 0;
+        goto done;
     }
     SLAB_CK(cudaEventRecord(S->ev[2], st));
+apply:
     SLAB_CK(cudaMemsetAsync(S->d_nsurv, 0, 4, st));
-    /* Provably redundant on every production geometry: k_apply's warp-ballot
-     * path stores every word of the slab bitmap unconditionally, and this
-     * function has both inputs its guard tests (log_region and athr, above), so
-     * `if (cfg->log_region < 5 || (athr & 31))` would skip the clear safely.
-     * Measured cost of keeping it: ~512 MB of device writes per q at I16/J32768
-     * x 4 slabs x 2 sides, about 0.7 ms against ~440, i.e. 0.16%.
-     *
-     * It stays anyway, and the honest reason is not "avoiding coupling" -- the
-     * coupling already exists implicitly. It is that the guard would restate
-     * k_apply's launch-shape condition in a second place, where it can rot out
-     * of sync with the kernel's, and the payoff is 0.16%. Revisit if the clear
-     * ever shows up in a profile. */
-    SLAB_CK(cudaMemsetAsync(S->survbits, 0, (size_t)nbitword * 4, st));
+    /* Only when k_apply's scan will not overwrite every word itself. Its store
+     * path writes each word of the regions it covers, and the regions cover
+     * the slab whenever xmax is a whole number of them (always under
+     * --pipeline, where the region lies in one row). The condition is
+     * apply_scan_stores, the kernel's own, so it cannot rot out of sync with
+     * the kernel -- which was the reason this clear used to stay
+     * unconditional. 512 MiB of writes per q at I16/J32768 (4 slabs x 2
+     * sides). */
+    if (!apply_scan_stores<PIPE_CELLBITS>(cfg->logI, log_region, (uint32_t)athr)
+        || ((uint64_t)nregion << log_region) != xmax)
+        SLAB_CK(cudaMemsetAsync(S->survbits, 0, (size_t)nbitword * 4, st));
     wd_phase(side ? "slab.apply.side1" : "slab.apply.side0");
     {   /* The instance with the two-step tail only when this q has one: at
          * logI <= 15 it never does, and that instance's thread tier is the
          * one-step loop alone (sieve_small, SSTAIL; finding 111). The choice
          * is ss_needs_tail, never a geometry test: the one-step instance on a
          * table with a tail would give silently wrong residues, and traps.
-         * Its own scope, so the SLAB_CK gotos above do not jump past it. */
-        auto *const apply_kern = ss_needs_tail(S->nsplit, S->nsmall)
-            ? k_apply<16, 1, NORM_HORNER, SLABBED, true>
-            : k_apply<16, 1, NORM_HORNER, SLABBED, false>;
-        apply_kern<<<nregion, athr, S->apply_smem, st>>>(
-            (const uint32_t *)bk->bucket, bk->cursor, bk->cap, cfg->logI, log_region,
-            S->slice_logp, S->nslice_pow2, S->N, S->CINIT, S->CINIT - S->BOUND,
-            S->tconst, NULL, S->d_nsurv, NULL, 0xFFFFFFFFu,
-            S->sp, S->srt, S->sg, S->slp, S->smag,
-            S->nsmall, S->nblk, S->nwrp, S->nsplit,
-            0xFFFFFFFFu, NULL, S->survbits, cfg->not_both_even, cfg->sieve_skip,
-            j_base, S->lut_shift);
+         * Its own scope, so the SLAB_CK gotos above do not jump past it.
+         * --norm-gate: side 0's instance reads the unfolded bitmap, one bit
+         * a position, complete by the same stream order as the fill's gate;
+         * every other launch is the ungated instance (NGATE, finding 141).
+         * Both choices go through pipe_apply_kern. */
+        const uint32_t *const ngate = cfg->norm_gate ? gate_bits : NULL;
+        const int tail = ss_needs_tail(S->nsplit, S->nsmall);
+        const uint32_t rows = xmax >> cfg->logI;
+        const int can_sparse = (side == 0 && ngate != NULL && cfg->sparse_apply &&
+                                S->d_novf && S->d_ovf_rows &&
+                                PIPE_CELLBITS == 16 && athr == 512 &&
+                                cfg->logI >= SPARSE_APPLY_LOGI_MIN &&
+                                cfg->logI <= SPARSE_APPLY_LOGI_MAX &&
+                                log_region >= SPARSE_APPLY_REGION_MIN &&
+                                log_region <= cfg->logI &&
+                                ((uint64_t)nregion << log_region) == xmax &&
+                                apply_scan_stores<PIPE_CELLBITS>(cfg->logI, log_region,
+                                                                 (uint32_t)athr));
+        int sp_mode = 0; /* 0 = dense k_apply, 1 = 1-row sparse, 2 = 2-row sparse */
+        if (can_sparse) {
+            if (cfg->sparse_apply_rows == 1) {
+                sp_mode = 1;
+            } else if (cfg->sparse_apply_rows == 2) {
+                sp_mode = ((rows & 1u) == 0u) ? 2 : 1;
+            } else {
+                /* Auto per-slab selection from side 1's per-row survivor mean:
+                 *   <= SPARSE_APPLY_AUTO_2ROW (750)  -> 2-row (MAX_NS=3328)
+                 *   <= SPARSE_APPLY_AUTO_1ROW (4200) -> 1-row (MAX_NS=9728)
+                 *   >  SPARSE_APPLY_AUTO_1ROW (4200) -> dense k_apply
+                 * Cold start (s1_mean_row < 0) uses 1-row, safe everywhere. */
+                if (s1_mean_row < 0.0)
+                    sp_mode = 1;
+                else if (s1_mean_row <= SPARSE_APPLY_AUTO_2ROW && (rows & 1u) == 0u)
+                    sp_mode = 2;
+                else if (s1_mean_row <= SPARSE_APPLY_AUTO_1ROW)
+                    sp_mode = 1;
+                else
+                    sp_mode = 0;
+            }
+        }
+        S->last_sp_mode = (side == 0 && cfg->sparse_apply) ? sp_mode : -1;
+        const uint32_t *const app_bkt = use_u2
+            ? (const uint32_t *)bk->index : (const uint32_t *)bk->bucket;
+        const int rec_shift = use_u2 ? 1 : 0;
+        if (sp_mode) {
+            const uint32_t nrows = (uint32_t)sp_mode;
+            SLAB_CK(cudaMemsetAsync(S->d_novf, 0, 4, st));
+            auto *const sp_kern = pipe_apply_sparse_kern<SLABBED>(sp_mode, tail);
+            sp_kern<<<rows / nrows, 512, 0, st>>>(
+                app_bkt, bk->cursor, lay, cfg->logI, log_region,
+                S->N, S->CINIT, S->CINIT - S->BOUND,
+                S->d_nsurv,
+                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->nsmall, S->nblk, S->nwrp, S->nsplit,
+                S->survbits, cfg->not_both_even, cfg->sieve_skip,
+                j_base, ngate, S->d_novf, S->d_ovf_rows, rec_shift);
+            const uint32_t ovf_grid = (nregion < 1024u) ? nregion : 1024u;
+            auto *const ovf_kern = pipe_apply_ovf_kern<SLABBED>(tail);
+            ovf_kern<<<ovf_grid, 512, S->apply_smem, st>>>(
+                S->d_novf, S->d_ovf_rows, nrows,
+                app_bkt, bk->cursor, lay, cfg->logI, log_region,
+                S->N, S->CINIT, S->CINIT - S->BOUND, S->tconst,
+                S->d_nsurv,
+                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
+                S->survbits, cfg->not_both_even, cfg->sieve_skip,
+                j_base, ngate, rec_shift);
+        } else {
+            const int use_interp = (side == 1 && ngate == NULL &&
+                                    cfg->norm_mode == NORM_INTERP &&
+                                    norm_interp_shape_ok(cfg->logI, log_region,
+                                                         (uint32_t)athr));
+            auto *const apply_kern = pipe_apply_kern<SLABBED>(ngate != NULL, tail,
+                                                              use_interp);
+            apply_kern<<<nregion, athr, S->apply_smem, st>>>(
+                app_bkt, bk->cursor, lay, cfg->logI, log_region,
+                S->N, S->CINIT, S->CINIT - S->BOUND,
+                S->tconst, NULL, S->d_nsurv, NULL, 0xFFFFFFFFu,
+                S->sp, S->srt, S->sg, S->slp, S->smag,
+                S->nsmall, S->nblk, S->nwrp, S->nsplit, S->nfold, S->ntab,
+                0xFFFFFFFFu, NULL, S->survbits, cfg->not_both_even, cfg->sieve_skip,
+                j_base, ngate, rec_shift);
+        }
     }
     SLAB_CK(cudaEventRecord(S->ev[3], st));
-    /* The join's two counts, queued behind apply on the same stream: the
+    /* --sym: the survivor bitmap this slab just produced, kept for the rest
+     * of the orbit.  Behind the apply on its own stream, so it sees the
+     * finished bitmap and precedes anything that would overwrite it -- the
+     * next q's apply under --q-pipeline, or the next slab's. */
+    if (snap && snap->surv)
+        SLAB_CK(cudaMemcpyAsync(snap->surv, S->survbits, (size_t)nbitword * 4,
+                                cudaMemcpyDeviceToDevice, st));
+    /* The join's counts, queued behind apply on the same stream: the
      * join then waits once (ev[5]) and reads host memory. */
     SLAB_CK(cudaMemcpyAsync(&S->h_rb->nsurv, S->d_nsurv, 4,
                             cudaMemcpyDeviceToHost, st));
     SLAB_CK(cudaMemcpyAsync(&S->h_rb->overflow, bk->overflow, 4,
                             cudaMemcpyDeviceToHost, st));
+    if (S->last_sp_mode > 0)
+        SLAB_CK(cudaMemcpyAsync(&S->h_rb->sp_ovf, S->d_novf, 4,
+                                cudaMemcpyDeviceToHost, st));
     SLAB_CK(cudaEventRecord(S->ev[5], st));
     rc = 0;
 done:
@@ -1269,6 +1690,21 @@ done:
  * every blocking stream, so join(1) used to wait for side 0 as well. Now each
  * join waits for its own side only; the callers join both sides before using
  * either, which is all they relied on. */
+/* TEST-ONLY (0 everywhere else): every Nth side-1 join of the process
+ * reports a one-record bucket overflow, so the slab-skip path runs on a real
+ * job at slabs of its choosing. No natural lever reaches it (degradecheck.sh
+ * says why). The count is in join order, which every arm of one binary shares,
+ * so arms of a test build compare against each other: under --slab-fill-ahead
+ * the skipped slab's apply has the next slab's fill beside it, still in
+ * flight. Set through DEFS, so a build that sets it is marked a pricing build
+ * and can be compared on --candidates only. */
+#ifndef PIPE_TEST_OVF_EVERY
+#define PIPE_TEST_OVF_EVERY 0
+#endif
+#if PIPE_TEST_OVF_EVERY
+static unsigned long long g_test_ovf_joins = 0;
+#endif
+
 static int pipe_side_sieve_join(int side, pside_t *S,
                                 float *t_fill, float *t_apply,
                                 int concurrent_join)
@@ -1288,7 +1724,12 @@ static int pipe_side_sieve_join(int side, pside_t *S,
     *t_apply = time_kernel(S->ev[2], S->ev[3]);
     S->nsurv = S->h_rb->nsurv;
     {
+#if PIPE_TEST_OVF_EVERY
+        const uint32_t hov = S->h_rb->overflow ? S->h_rb->overflow
+            : (side == 1 && ++g_test_ovf_joins % (PIPE_TEST_OVF_EVERY) == 0) ? 1u : 0u;
+#else
         const uint32_t hov = S->h_rb->overflow;
+#endif
         if (hov) {
             /* SOFT failure: rc = 1, not -1. Dropped bucket records can only
              * LOWER a position's log sum, so an overflow costs survivors it
@@ -1309,17 +1750,29 @@ static int pipe_side_sieve_join(int side, pside_t *S,
              * reason is gone now that the overflow branch sits in a
              * non-template function; the budget being process-wide is not.
              * Do not "simplify" it back to a static local. */
-            if (g_warned_bucket_ovf < 8)
-                runlog_warn("  side %d: bucket array OVERFLOWED by %u records"
-                            " -- slab skipped%s", side, hov,
-                            ++g_warned_bucket_ovf == 8
-                                ? " (further overflows summarised"
-                                  " at end of band)" : "");
-            else
-                g_warned_bucket_ovf++;
+            /* One fetch_add, then decide from the value it returned: the
+             * old form incremented in one branch and tested in the other,
+             * which is two accesses and a window between them. `nw` is this
+             * overflow's 1-based index, so the first 8 print and the 8th
+             * carries the note, exactly as before. */
+            {
+                const int nw = g_warned_bucket_ovf.fetch_add(
+                                   1, std::memory_order_relaxed) + 1;
+                if (nw <= 8)
+                    runlog_warn("  side %d: bucket array OVERFLOWED by %u"
+                                " records -- slab skipped%s", side, hov,
+                                nw == 8 ? " (further overflows summarised"
+                                          " at end of band)" : "");
+            }
+            S->last_sp_mode = -1;
             rc = 1;
             goto done;
         }
+    }
+    if (side == 0 && S->last_sp_mode >= 0) {
+        S->sp_slabs[S->last_sp_mode]++;
+        if (S->last_sp_mode > 0) S->sp_ovf_blocks += S->h_rb->sp_ovf;
+        S->last_sp_mode = -1;
     }
     rc = 0;
 
@@ -1382,18 +1835,71 @@ done:
 #define PIPE_CAP_PCT 100
 #endif
 
-/* TD's three per-slab counters, as ONE device allocation (pipe_td_t.d_ctr)
- * so the host reads them with one copy. Order is the copy's layout; the
+/* TEST-ONLY (0 everywhere else): every growth of the --resieve-scan pair
+ * list fails, to drive the branch that turns the scan off mid-band. No real
+ * job reaches it: the list starts at PIPE_RS_PAIRS_INIT, ~5x the largest
+ * slab measured. Set through DEFS, so a build that sets it is marked a
+ * pricing build. */
+#ifndef PIPE_RS_TEST_GROW_FAIL
+#define PIPE_RS_TEST_GROW_FAIL 0
+#endif
+
+/* Test builds only: the candidate list's first allocation holds this many
+ * instead of 8,192 plus slack (13,312), so the first slab with more takes
+ * the grow-and-scatter-again branch in pipe_td_perq -- under --q-pipeline,
+ * with the record pass queued ahead (finding 135), the branch that drains
+ * and joins it first, which then says so on stderr (qhcheck.sh). No real
+ * job reaches that branch: 13,312 candidates in one slab. Set through DEFS,
+ * so a build that sets it is marked a pricing build. */
+#ifndef PIPE_TD_TEST_CCAP
+#define PIPE_TD_TEST_CCAP 0
+#endif
+
+/* TD's per-slab counters, as ONE device allocation (pipe_td_t.d_ctr) so
+ * the host reads them with one copy. Order is the copy's layout; the
  * 64-bit word is 8-byte aligned in both the device block and the pinned
  * mirror (pipe_td_t.h_rb). */
 typedef struct {
     uint32_t flags, nacc;
     unsigned long long ovf;
+    /* the record pass's count when it is queued ahead of this block's copy
+     * (k_scatter_sel's spec, finding 135); the host reads it only to check
+     * it against its own decision */
+    uint32_t spec;
 } td_ctr_t;
+
+/* k_resieve_scatter's coarse filter (td.cuh), measured 2026-10-16 with
+ * relations byte-identical throughout. Pipelined wall against the same build
+ * without it: NFS@Home I16 -8.3%, C194 -6.7%, c183 -7.3% (all 2^29-position
+ * slabs); C143's 2^26 single slab +0.6%. At 2^27 and 2^28 (C143 at I14) the
+ * pipelined wall still gained 1-6%, but single-queued the resieve ran 45-50%
+ * SLOWER, so it switches on only at PIPE_RS_COARSE_MIN positions per slab,
+ * where every arm measured faster. Shared memory: PIPE_RS_COARSE words, 32 KB,
+ * one bit per summary word (2048 positions) up to 2^29-position slabs and
+ * coarser beyond. 512 threads keep 48 warps per SM at three such blocks; 256
+ * left 24 and gave back two thirds of the gain. */
+/* --resieve-scan: the pair list's first capacity (it grows on demand) and
+ * k_record_scan's block. Measured pairs per slab: ~75K at NFS@Home I16,
+ * ~210K at c183 I15 (finding 118). */
+#define PIPE_RS_PAIRS_INIT  (1u << 20)
+#define PIPE_SCAN_THREADS   256
+#define PIPE_RS_COARSE      8192u
+#define PIPE_RS_COARSE_MIN  (1u << 29)
+#define PIPE_RS_THREADS     512
+#define PIPE_RS_CHUNK       4u
+static_assert(PIPE_RS_THREADS == 512, "k_resieve_scatter_coarse launch_bounds");
+
+/* Words of the coarse filter for nsw summary words at 2^cshift summary words
+ * per bit. The one definition behind the filter's sizing, its build
+ * (k_build_summary_g with wper = 2^cshift computes the same count) and the
+ * resieve's shared-memory size and copy length. */
+static inline uint32_t pipe_rs_ncoarse(uint32_t nsw, int cshift)
+{
+    return (((nsw + (1u << cshift) - 1u) >> cshift) + 31u) / 32u;
+}
 
 typedef struct {
     double rank, emit, summary, resieve, td, classify, compact, record;
-    double resieve0;    /* side 0's share of resieve, reported beside it */
     double readback, join, hostq, cofac;
 } pipe_tm_t;
 
@@ -1402,6 +1908,14 @@ typedef struct {
     uint32_t scap, ccap;          /* survivors, joint candidates */
     /* shared by both sides: functions of the two-sided bitmap alone */
     uint32_t *d_cnt, *d_gbase, *d_bsum, *d_sum;
+    /* k_resieve_scatter's shared-memory filter (k_build_summary_g over the
+     * summary): one bit per 2^rs_cshift summary words, rs_cshift the least
+     * that fits PIPE_RS_COARSE words; rs_blocks[SLABBED] is the resident grid
+     * at PIPE_RS_THREADS with that much shared memory, 0 when that instance
+     * cannot be resident at all (the plain resieve then runs). NULL when no
+     * slab reaches PIPE_RS_COARSE_MIN. */
+    uint32_t *d_coarse, *d_rs_next;
+    int rs_cshift, rs_blocks[2], rs_nsm;
     uint32_t *d_x;  int64_t *d_a, *d_b;
     uint32_t *d_flags;  unsigned long long *d_ovf;
     /* d_flags, d_nacc and d_ovf are views into ONE device block, d_ctr, so
@@ -1417,17 +1931,47 @@ typedef struct {
         uint32_t base, cnt;     /* last group's scan base and count */
         td_ctr_t ctr;           /* flags, accepted count, overflow word */
         uint32_t isect;         /* the intersection's survivor count */
+        uint32_t isect_row0;    /* and its dropped row-0 points; d_n[1],
+                                 * copied with isect, so keep it next */
+        uint32_t rscan[2];      /* --resieve-scan: {pairs, index overflow} */
     } *h_rb;
     /* joint acceptance */
-    uint32_t *d_aflag, *d_aoff, *d_absum, *d_sel, *d_nacc;
+    uint32_t *d_aflag, *d_aoff, *d_absum, *d_sel, *d_nacc, *d_spec;
+    /* Row 60: small-prime hit-index buffer (shared across side 1 & side 0);
+     * grown on its own tighter slack (smcap = n + n/8 + 1024) rather than
+     * scap's 1.5x to keep peak VRAM growth modest (~49 B/slot). */
+    uint16_t *d_smhit;
+    uint8_t  *d_smcnt;
+    uint32_t  smcap;
     /* per side */
     uint32_t  *d_plist[2], *d_pcnt[2];
     bn_t      *d_cof[2];
     uint8_t   *d_cofbits[2], *d_status[2];
     tdpoly_t  *d_poly[2];
     uint32_t  *d_stats;          /* {already-relations, candidates, overflows} */
+    /* Both sides' small-prime direct-test tables (tdsmall_t + uint4) are packed
+     * 256-B aligned into one contiguous pinned/device buffer per set so each q
+     * uploads in a single cudaMemcpyAsync. d_sm[s], h_sm[s], d_sm_fast[s],
+     * h_sm_fast[s] (and *_next) are sub-pointers into these allocations. */
+    uint8_t   *d_sm_all, *h_sm_all;
+    uint8_t   *d_sm_next_all, *h_sm_next_all;
+    size_t     sm_all_bytes;
+    td_pre_t  *pre_td[2];
     tdsmall_t *d_sm[2], *h_sm[2];
-    uint32_t   nsm[2], nsmcap[2];
+    uint4     *d_sm_fast[2], *h_sm_fast[2];
+    uint32_t   nsm[2], nfast[2], nsmcap[2];
+    /* --q-pipeline: the next q's small-prime tables, built when that q is
+     * prepared (pipe_td_prepare_next) instead of at its loop top, where the
+     * card waits on the build (~120 us of C143's q boundary, finding 120).
+     * Swapped in by pipe_td_take_next. ev_sm follows their upload on the
+     * sieve stream; the next build into the same pinned staging waits on
+     * it. sm_next_* name the (q, rho) they were built for. */
+    tdsmall_t *d_sm_next[2], *h_sm_next[2];
+    uint4     *d_sm_fast_next[2], *h_sm_fast_next[2];
+    uint32_t   nsm_next[2], nfast_next[2];
+    cudaEvent_t ev_sm;
+    int        sm_next_ok;
+    uint64_t   sm_next_q, sm_next_rho;
     tdpoly_t   hpoly[2];
     /* compacted candidate records, device then pinned host */
     int64_t  *d_ca, *d_cb, *h_ca, *h_cb;
@@ -1435,33 +1979,61 @@ typedef struct {
     uint8_t  *d_cbits[2], *h_cbits[2];
     uint32_t *d_cfac[2], *h_cfac[2], *d_cfn[2], *h_cfn[2];
     cudaEvent_t ev[16];
+    /* The record pass's wait (ev[13]) is owed: pipe_td_perq returned without
+     * it so the caller could queue k_cof_enqueue first. pipe_td_record_join
+     * pays it. Under --q-pipeline it stays owed into the next slab (finding
+     * 135); otherwise only the error exits that end the band leave it owed.
+     * rec_swapped: and the tables that pass reads were swapped out to
+     * d_sm_next since (pipe_td_take_next), where the next q's are uploaded
+     * (pipe_td_prepare_next). */
+    int rec_pending, rec_swapped;
+    /* Intra-q deferred E[14] join (--q-pipeline --td-ahead --cofactor on
+     * slabs 0..nslab-2): pipe_td_perq returns once the speculative record pass
+     * and k_cof_enqueue are queued, leaving the E[14] counter-block sync owed
+     * until the next slab's TD (or end of the slab loop). Lets the host move
+     * immediately to the next slab's sieve join and intersection while this
+     * slab's phase 2 runs. e14_n and e14_j_base preserve the slab's inputs in
+     * case the rare nacc > ccap growth path must re-scatter and re-record. */
+    int      e14_pending;
+    uint32_t e14_n, e14_j_base;
 } pipe_td_t;
+/* The intersection's readback copies d_n's two words into isect and isect_row0
+ * with one 8-byte copy, so they must stay adjacent. */
+typedef std::remove_pointer<decltype(pipe_td_t::h_rb)>::type pipe_rb_t;
+static_assert(offsetof(pipe_rb_t, isect_row0) == offsetof(pipe_rb_t, isect) + 4,
+              "one 8-byte copy fills h_rb->isect and h_rb->isect_row0");
 
 static void pipe_td_free(pipe_td_t *C)
 {
     cudaFree(C->d_cnt); cudaFree(C->d_gbase); cudaFree(C->d_bsum);
     cudaFree(C->d_sum); cudaFree(C->d_x); cudaFree(C->d_a); cudaFree(C->d_b);
+    cudaFree(C->d_coarse); cudaFree(C->d_rs_next);
     cudaFree(C->d_ctr);     /* d_flags, d_nacc, d_ovf point into it */
     cudaFree(C->d_aflag); cudaFree(C->d_aoff); cudaFree(C->d_absum);
+    cudaFree(C->d_smhit); cudaFree(C->d_smcnt);
     cudaFree(C->d_sel);
     cudaFree(C->d_ca); cudaFree(C->d_cb);
     if (C->h_ca) cudaFreeHost(C->h_ca);
     if (C->h_cb) cudaFreeHost(C->h_cb);
     if (C->h_rb) cudaFreeHost(C->h_rb);
     cudaFree(C->d_stats);
+    cudaFree(C->d_sm_all); cudaFree(C->d_sm_next_all);
+    if (C->h_sm_all) cudaFreeHost(C->h_sm_all);
+    if (C->h_sm_next_all) cudaFreeHost(C->h_sm_next_all);
     for (int s = 0; s < 2; s++) {
+        free(C->pre_td[s]);
         cudaFree(C->d_plist[s]); cudaFree(C->d_pcnt[s]);
         cudaFree(C->d_cof[s]); cudaFree(C->d_cofbits[s]); cudaFree(C->d_status[s]);
-        cudaFree(C->d_poly[s]); cudaFree(C->d_sm[s]);
+        cudaFree(C->d_poly[s]);
         cudaFree(C->d_ccof[s]); cudaFree(C->d_cbits[s]);
         cudaFree(C->d_cfac[s]); cudaFree(C->d_cfn[s]);
-        if (C->h_sm[s])   cudaFreeHost(C->h_sm[s]);
         if (C->h_ccof[s]) cudaFreeHost(C->h_ccof[s]);
         if (C->h_cbits[s]) cudaFreeHost(C->h_cbits[s]);
         if (C->h_cfac[s]) cudaFreeHost(C->h_cfac[s]);
         if (C->h_cfn[s])  cudaFreeHost(C->h_cfn[s]);
     }
     for (int k = 0; k < 16; k++) if (C->ev[k]) cudaEventDestroy(C->ev[k]);
+    if (C->ev_sm) cudaEventDestroy(C->ev_sm);
     memset(C, 0, sizeof(*C));
 }
 
@@ -1469,10 +2041,17 @@ static void pipe_td_free(pipe_td_t *C)
  * own count plus half, and in practice nothing after it reallocates. */
 static int pipe_td_grow(pipe_td_t *C, uint32_t n)
 {
-    uint32_t cap, nab;
+    if (n > C->smcap) {
+        const uint32_t smcap = n + n / 8u + 1024u;
+        cudaFree(C->d_smhit); cudaFree(C->d_smcnt);
+        C->d_smhit = NULL; C->d_smcnt = NULL;
+        CK(cudaMalloc(&C->d_smhit, (size_t)smcap * TD_SMHIT_K * sizeof(uint16_t)));
+        CK(cudaMalloc(&C->d_smcnt, (size_t)smcap));
+        C->smcap = smcap;
+    }
     if (n <= C->scap) return 0;
-    cap = n + n / 2 + 1024;
-    nab = (cap + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
+    const uint32_t cap = n + n / 2 + 1024;
+    const uint32_t nab = (cap + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
     cudaFree(C->d_x); cudaFree(C->d_a); cudaFree(C->d_b);
     cudaFree(C->d_aflag); cudaFree(C->d_aoff); cudaFree(C->d_absum);
     C->d_x = NULL; C->d_a = NULL; C->d_b = NULL;
@@ -1503,7 +2082,8 @@ static int pipe_td_grow_cand(pipe_td_t *C, uint32_t n)
 {
     uint32_t cap;
     if (n <= C->ccap) return 0;
-    cap = n + n / 2 + 1024;
+    cap = PIPE_TD_TEST_CCAP && !C->ccap ? (uint32_t)PIPE_TD_TEST_CCAP
+                                        : n + n / 2 + 1024;
     cudaFree(C->d_sel); cudaFree(C->d_ca); cudaFree(C->d_cb);
     C->d_sel = NULL; C->d_ca = C->d_cb = NULL;
     if (C->h_ca) cudaFreeHost(C->h_ca);
@@ -1543,7 +2123,7 @@ static int pipe_td_grow_cand(pipe_td_t *C, uint32_t n)
 /* q-independent setup: the exact polynomials, the rank tables sized by the
  * bitmap, and the pinned staging for the per-q small-prime table. */
 static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
-                        const poly_t *POLY, uint32_t nbitword)
+                        const poly_t *POLY, uint32_t nbitword, int logI)
 {
     const fb_t *fbs[2];
     memset(C, 0, sizeof(*C));
@@ -1558,17 +2138,37 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
     C->nb = (C->ngroup + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
     C->nsumword = ((nbitword / 2) + 31) / 32;
     for (int k = 0; k < 16; k++) CK(cudaEventCreate(&C->ev[k]));
+    CK(cudaEventCreateWithFlags(&C->ev_sm, cudaEventDisableTiming));
     CK(cudaHostAlloc((void **)&C->h_rb, sizeof(*C->h_rb), cudaHostAllocDefault));
     CK(cudaMalloc(&C->d_cnt, (size_t)C->ngroup * 4));
     CK(cudaMalloc(&C->d_gbase, (size_t)C->ngroup * 4));
     CK(cudaMalloc(&C->d_bsum, (size_t)C->nb * 4));
     CK(cudaMalloc(&C->d_sum, (size_t)C->nsumword * 4));
+    if ((uint64_t)nbitword * 32u >= PIPE_RS_COARSE_MIN) {
+        int dev = 0, nsm = 0, nbk = 0;
+        while (pipe_rs_ncoarse(C->nsumword, C->rs_cshift) > PIPE_RS_COARSE)
+            C->rs_cshift++;
+        CK(cudaMalloc(&C->d_coarse, (size_t)PIPE_RS_COARSE * 4));
+        CK(cudaMalloc(&C->d_rs_next, 4));
+        CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+        C->rs_nsm = nsm;
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk,
+               k_resieve_scatter_coarse<4, false>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
+        C->rs_blocks[0] = nbk > 0 ? nsm * nbk : 0;
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nbk,
+               k_resieve_scatter_coarse<4, true>, PIPE_RS_THREADS, PIPE_RS_COARSE * 4));
+        C->rs_blocks[1] = nbk > 0 ? nsm * nbk : 0;
+    }
     CK(cudaMalloc(&C->d_ctr, sizeof(td_ctr_t)));
     C->d_flags = &C->d_ctr->flags;
     C->d_nacc  = &C->d_ctr->nacc;
     C->d_ovf   = &C->d_ctr->ovf;
+    C->d_spec  = &C->d_ctr->spec;
     CK(cudaMalloc(&C->d_stats, 12));
     CK(cudaMemset(C->d_stats, 0, 12));      /* accumulates over the whole band */
+    auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~(size_t)255u; };
+    size_t off_sm[2] = {0, 0}, off_fast[2] = {0, 0}, tot = 0;
     for (int s = 0; s < 2; s++) {
         if (td_build_poly(&C->hpoly[s], POLY, s)) {
             fprintf(stderr, "  pipeline: could not parse side %d coefficients\n", s);
@@ -1579,46 +2179,145 @@ static int pipe_td_init(pipe_td_t *C, const fb_t *fbs1, const fb_t *fbs0,
                       cudaMemcpyHostToDevice));
         C->nsmcap[s] = (fbs[s] && fbs[s]->n) ? fbs[s]->n : 0;
         if (C->nsmcap[s]) {
-            CK(cudaHostAlloc((void **)&C->h_sm[s],
-                             (size_t)C->nsmcap[s] * sizeof(tdsmall_t),
-                             cudaHostAllocDefault));
-            CK(cudaMalloc(&C->d_sm[s], (size_t)C->nsmcap[s] * sizeof(tdsmall_t)));
+            off_sm[s] = tot;
+            tot += align256((size_t)C->nsmcap[s] * sizeof(tdsmall_t));
+            off_fast[s] = tot;
+            tot += align256((size_t)C->nsmcap[s] * sizeof(uint4));
+            C->pre_td[s] = td_pre_build(fbs[s], logI);
+            if (!C->pre_td[s]) {
+                fprintf(stderr, "  pipeline: out of memory for TD precompute side %d\n", s);
+                return -1;
+            }
+        }
+    }
+    C->sm_all_bytes = tot;
+    if (tot) {
+        /* two sets: the next q's are built while this q's are in use */
+        CK(cudaHostAlloc((void **)&C->h_sm_all, tot, cudaHostAllocDefault));
+        memset(C->h_sm_all, 0, tot);
+        CK(cudaMalloc(&C->d_sm_all, tot));
+        CK(cudaHostAlloc((void **)&C->h_sm_next_all, tot, cudaHostAllocDefault));
+        memset(C->h_sm_next_all, 0, tot);
+        CK(cudaMalloc(&C->d_sm_next_all, tot));
+        for (int s = 0; s < 2; s++) {
+            if (!C->nsmcap[s]) continue;
+            C->h_sm[s]           = (tdsmall_t *)(C->h_sm_all + off_sm[s]);
+            C->d_sm[s]           = (tdsmall_t *)(C->d_sm_all + off_sm[s]);
+            C->h_sm_fast[s]      = (uint4 *)(C->h_sm_all + off_fast[s]);
+            C->d_sm_fast[s]      = (uint4 *)(C->d_sm_all + off_fast[s]);
+            C->h_sm_next[s]      = (tdsmall_t *)(C->h_sm_next_all + off_sm[s]);
+            C->d_sm_next[s]      = (tdsmall_t *)(C->d_sm_next_all + off_sm[s]);
+            C->h_sm_fast_next[s] = (uint4 *)(C->h_sm_next_all + off_fast[s]);
+            C->d_sm_fast_next[s] = (uint4 *)(C->d_sm_next_all + off_fast[s]);
         }
     }
     return pipe_td_grow_cand(C, 8192);
 }
 
-/* Per-q, per-side host work: retransform the small-prime direct-test table
- * into the pinned buffer and upload it. Everything else about the side is
- * already resident. */
+/* Per-q, per-side host work: fill the small-prime direct-test table into the
+ * pinned buffer, reusing pipe_side_prepare_q's raw transforms when cached for
+ * this (q, rho). Upload is performed once for both sides in pipe_td_prepare_q. */
 static int pipe_td_small(pipe_td_t *C, int side, const fb_t *fbs,
-                         const qlat_t *L, int logI)
+                         const qlat_t *L, int logI, const pside_t *S = NULL)
 {
-    if (!C->nsmcap[side]) { C->nsm[side] = 0; return 0; }
-    C->nsm[side] = td_fill_small(fbs, L, logI, C->h_sm[side]);
+    if (!C->nsmcap[side]) { C->nsm[side] = 0; C->nfast[side] = 0; return 0; }
+    const uint32_t *xm = NULL, *xrt = NULL, *xg = NULL;
+    pside_xf_find(S, L, &xm, &xrt, &xg);
+    C->nsm[side] = td_fill_small(fbs, L, logI, C->h_sm[side],
+                                 C->h_sm_fast[side], &C->nfast[side],
+                                 xm, xrt, xg, C->pre_td[side]);
     if (!C->nsm[side]) return -1;
-    /* Async for the same reason as the four uploads in pipe_side_prepare_q,
-     * and safe on the same grounds: h_sm is pinned and the stream drains
-     * every q. */
-    CK(cudaMemcpyAsync(C->d_sm[side], C->h_sm[side],
-                       (size_t)C->nsm[side] * sizeof(tdsmall_t),
-                       cudaMemcpyHostToDevice, 0));
     return 0;
 }
 
-/* Build the two direct-test tables once per special-q.  In slabbed mode their
- * congruence constants are then translated between slabs by the tiny
- * pipe_td_advance_small() kernel, keeping the billions-of-tests inner loop
- * unchanged. */
+/* Build the two direct-test tables once per special-q and upload both in one
+ * contiguous async copy. In slabbed mode their congruence constants are then
+ * translated between slabs by pipe_td_advance_small(), keeping the
+ * billions-of-tests inner loop unchanged. */
 static int pipe_td_prepare_q(pipe_td_t *C, const fb_t *fbs1,
                              const fb_t *fbs0, const qlat_t *L,
-                             const bench_cfg_t *cfg, pipe_tm_t *tm)
+                             const bench_cfg_t *cfg, pipe_tm_t *tm,
+                             const pside_t *S1 = NULL, const pside_t *S0 = NULL)
 {
     const double h0 = host_ms();
-    if (pipe_td_small(C, 1, fbs1, L, cfg->logI) ||
-        pipe_td_small(C, 0, fbs0, L, cfg->logI)) return -1;
+    if (pipe_td_small(C, 1, fbs1, L, cfg->logI, S1) ||
+        pipe_td_small(C, 0, fbs0, L, cfg->logI, S0)) return -1;
+    /* Async for the same reason as the upload in pipe_side_prepare_q, and safe
+     * on the same grounds: h_sm_all is pinned and the stream drains every q. */
+    if (C->sm_all_bytes)
+        CK(cudaMemcpyAsync(C->d_sm_all, C->h_sm_all, C->sm_all_bytes,
+                           cudaMemcpyHostToDevice, 0));
     tm->hostq += host_ms() - h0;
     return 0;
+}
+
+/* --q-pipeline: the same two tables for the q being prepared ahead, into the
+ * spare set, uploaded on `st`: the sieve stream, ahead of that q's sieve,
+ * whose join (waiting on its sieve's events, later on `st`) comes before its
+ * TD reads them; or, when --fill-ahead builds them a q later (next_tables),
+ * the legacy stream, ahead of that q's TD kernels on it. The pinned staging
+ * is rewritten only once the previous upload from it has run (ev_sm). */
+static int pipe_td_prepare_next(pipe_td_t *C, const fb_t *fbs1,
+                                const fb_t *fbs0, const qlat_t *L,
+                                const bench_cfg_t *cfg, pipe_tm_t *tm,
+                                cudaStream_t st,
+                                const pside_t *S1 = NULL, const pside_t *S0 = NULL)
+{
+    const fb_t *fbs[2] = {fbs0, fbs1};
+    const pside_t *Ss[2] = {S0, S1};
+    const double h0 = host_ms();
+    C->sm_next_ok = 0;
+    CK(cudaEventSynchronize(C->ev_sm));
+    /* The spare set was the current q's predecessor's, which an owed record
+     * pass may still be reading (rec_swapped). On the legacy stream the
+     * uploads queue behind it; on the sieve stream they wait for it. */
+    if (C->rec_pending && C->rec_swapped && st)
+        CK(cudaStreamWaitEvent(st, C->ev[13], 0));
+    for (int s = 1; s >= 0; s--) {
+        C->nsm_next[s] = 0;
+        C->nfast_next[s] = 0;
+        if (!C->nsmcap[s]) continue;
+        const uint32_t *xm = NULL, *xrt = NULL, *xg = NULL;
+        pside_xf_find(Ss[s], L, &xm, &xrt, &xg);
+        C->nsm_next[s] = td_fill_small(fbs[s], L, cfg->logI, C->h_sm_next[s],
+                                       C->h_sm_fast_next[s], &C->nfast_next[s],
+                                       xm, xrt, xg, C->pre_td[s]);
+        if (!C->nsm_next[s]) return -1;
+    }
+    if (C->sm_all_bytes)
+        CK(cudaMemcpyAsync(C->d_sm_next_all, C->h_sm_next_all, C->sm_all_bytes,
+                           cudaMemcpyHostToDevice, st));
+    CK(cudaEventRecord(C->ev_sm, st));
+    C->sm_next_ok = 1;
+    C->sm_next_q = L->q;
+    C->sm_next_rho = L->rho;
+    tm->hostq += host_ms() - h0;
+    return 0;
+}
+
+/* At a q's loop top: 1 if its tables were built ahead and are now the
+ * current set, 0 if the caller must build them (pipe_td_prepare_q). Only a
+ * q that was ISSUED ahead may take them: its sieve was queued on the sieve
+ * stream behind their upload, so its join orders them before its TD. A q
+ * prepared and not issued is sieved afresh and builds its own. */
+static int pipe_td_take_next(pipe_td_t *C, const qlat_t *L, int issued)
+{
+    const int take = issued && C->sm_next_ok && C->sm_next_q == L->q &&
+                     C->sm_next_rho == L->rho;
+    C->sm_next_ok = 0;
+    if (!take) return 0;
+    C->rec_swapped = C->rec_pending;
+    std::swap(C->d_sm_all, C->d_sm_next_all);
+    std::swap(C->h_sm_all, C->h_sm_next_all);
+    for (int s = 0; s < 2; s++) {
+        std::swap(C->d_sm[s], C->d_sm_next[s]);
+        std::swap(C->h_sm[s], C->h_sm_next[s]);
+        std::swap(C->nsm[s], C->nsm_next[s]);
+        std::swap(C->d_sm_fast[s], C->d_sm_fast_next[s]);
+        std::swap(C->h_sm_fast[s], C->h_sm_fast_next[s]);
+        std::swap(C->nfast[s], C->nfast_next[s]);
+    }
+    return 1;
 }
 
 static int pipe_td_advance_small(pipe_td_t *C, uint32_t delta_j,
@@ -1627,7 +2326,8 @@ static int pipe_td_advance_small(pipe_td_t *C, uint32_t delta_j,
     if (!delta_j) return 0;
     for (int s = 0; s < 2; s++) {
         if (!C->nsm[s]) continue;
-        k_tdsmall_advance<<<blocks, threads>>>(C->d_sm[s], C->nsm[s], delta_j);
+        k_tdsmall_advance<<<blocks, threads>>>(C->d_sm[s], C->d_sm_fast[s],
+                                               C->nsm[s], C->nfast[s], delta_j);
         CK(cudaGetLastError());
     }
     return 0;
@@ -1650,14 +2350,26 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
 {
     uint32_t *d_fac = NULL, *d_faccnt = NULL;
     uint32_t *hfac = NULL, *hfn = NULL;
-    uint8_t *hstat = NULL;
-    bn_t *hcof = NULL;
+    uint8_t *hstat = NULL, *hbits_prod = NULL, *hbits_ref = NULL;
+    bn_t *hcof_prod = NULL, *hcof_ref = NULL;
     int64_t *ha = NULL, *hb = NULL;
-    uint32_t checked = 0, bad = 0, overflowed = 0, maxfac = 0;
+    uint32_t checked = 0, bad = 0, prod_mismatch = 0, overflowed = 0, maxfac = 0;
     const tdpoly_t *P = &C->hpoly[side];
     int rc = 0;
 
 #define VERIFY_CK(x) do { if (CUDA_CHECKED(x)) { rc = -1; goto out; } } while (0)
+    /* Snapshot the production TD output (k_td_scan_* + k_td_norm_and_div)
+     * BEFORE k_td<1,1,0> overwrites C->d_cof / C->d_cofbits, so this gate
+     * cross-checks every survivor against the independent scalar reference
+     * and reconstructs norms from the production cofactors. */
+    hcof_prod = (bn_t *)malloc((size_t)n * sizeof(bn_t));
+    hbits_prod = (uint8_t *)malloc((size_t)n);
+    if (!hcof_prod || !hbits_prod) { rc = -1; goto out; }
+    VERIFY_CK(cudaMemcpy(hcof_prod, C->d_cof[side], (size_t)n * sizeof(bn_t),
+                         cudaMemcpyDeviceToHost));
+    VERIFY_CK(cudaMemcpy(hbits_prod, C->d_cofbits[side], (size_t)n,
+                         cudaMemcpyDeviceToHost));
+
     VERIFY_CK(cudaMalloc(&d_fac, (size_t)n * TD_FMAX * 4));
     VERIFY_CK(cudaMalloc(&d_faccnt, (size_t)n * 4));
     k_td<1, 1, 0, SLABBED><<<blocks, threads>>>(C->d_a, C->d_b, C->d_x, NULL, n, logI,
@@ -1676,17 +2388,20 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
     hfac = (uint32_t *)malloc((size_t)n * TD_FMAX * 4);
     hfn = (uint32_t *)malloc((size_t)n * 4);
     hstat = (uint8_t *)malloc((size_t)n);
-    hcof = (bn_t *)malloc((size_t)n * sizeof(bn_t));
+    hcof_ref = (bn_t *)malloc((size_t)n * sizeof(bn_t));
+    hbits_ref = (uint8_t *)malloc((size_t)n);
     ha = (int64_t *)malloc((size_t)n * 8);
     hb = (int64_t *)malloc((size_t)n * 8);
-    if (!hfac || !hfn || !hstat || !hcof || !ha || !hb) { rc = -1; goto out; }
+    if (!hfac || !hfn || !hstat || !hcof_ref || !hbits_ref || !ha || !hb) { rc = -1; goto out; }
     VERIFY_CK(cudaMemcpy(hfac, d_fac, (size_t)n * TD_FMAX * 4,
                          cudaMemcpyDeviceToHost));
     VERIFY_CK(cudaMemcpy(hfn, d_faccnt, (size_t)n * 4,
                          cudaMemcpyDeviceToHost));
     VERIFY_CK(cudaMemcpy(hstat, C->d_status[side], (size_t)n,
                          cudaMemcpyDeviceToHost));
-    VERIFY_CK(cudaMemcpy(hcof, C->d_cof[side], (size_t)n * sizeof(bn_t),
+    VERIFY_CK(cudaMemcpy(hcof_ref, C->d_cof[side], (size_t)n * sizeof(bn_t),
+                         cudaMemcpyDeviceToHost));
+    VERIFY_CK(cudaMemcpy(hbits_ref, C->d_cofbits[side], (size_t)n,
                          cudaMemcpyDeviceToHost));
     VERIFY_CK(cudaMemcpy(ha, C->d_a, (size_t)n * 8,
                          cudaMemcpyDeviceToHost));
@@ -1696,6 +2411,8 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
     for (uint32_t k = 0; k < n; k++) {
         bns_t acc; bn_t t;
         int64_t a, b; uint64_t ua, ub; int sa, sb;
+        if (bn_cmp(&hcof_prod[k], &hcof_ref[k]) != 0 ||
+            hbits_prod[k] != hbits_ref[k]) prod_mismatch++;
         if (hstat[k] != COF_ACCEPT && hstat[k] != COF_SPLIT) continue;
         if (hfn[k] > maxfac) maxfac = hfn[k];
         if (hfn[k] > TD_FMAX) { overflowed++; continue; }
@@ -1712,14 +2429,20 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
             for (int e = 0; e < P->deg - d; e++) { bn_mul_u64(&t, ub); sgn *= sb; }
             bns_addmag(&acc, &t, sgn);
         }
-        t = hcof[k];
+        t = hcof_prod[k];
         for (uint32_t z = 0; z < hfn[k]; z++)
             bn_mul_u64(&t, (uint64_t)hfac[(size_t)k * TD_FMAX + z]);
         if (bn_cmp(&t, &acc.m) != 0) bad++;
     }
     printf("    side %d: factors x cofactor == norm  %u of %u  %s"
            "   (most factors %u of %d)\n",
-           side, checked - bad, checked, bad ? "FAIL" : "PASS", maxfac, TD_FMAX);
+           side, checked - bad, checked, (bad || prod_mismatch) ? "FAIL" : "PASS",
+           maxfac, TD_FMAX);
+    if (prod_mismatch) {
+        fprintf(stderr, "    side %d: production TD vs reference k_td mismatch"
+                " on %u of %u survivors\n", side, prod_mismatch, n);
+        rc = -1;
+    }
     if (bad) rc = -1;
     if (overflowed) {
         fprintf(stderr, "    side %d: %u candidates had more than %d factors;"
@@ -1727,11 +2450,13 @@ static int pipe_td_verify(pipe_td_t *C, int side, uint32_t n, int logI,
         rc = -1;
     }
     if (cfg->cofgate &&
-        td_gate_cofactors_part(cfg->cofgate, n, ha, hb, hcof, side,
+        td_gate_cofactors_part(cfg->cofgate, n, ha, hb, hcof_prod, side,
                                gate_found) != 0) rc = -1;
 
 out:
-    free(hfac); free(hfn); free(hstat); free(hcof); free(ha); free(hb);
+    free(hfac); free(hfn); free(hstat);
+    free(hcof_prod); free(hbits_prod); free(hcof_ref); free(hbits_ref);
+    free(ha); free(hb);
     cudaFree(d_fac); cudaFree(d_faccnt);
 #undef VERIFY_CK
     return rc;
@@ -1752,9 +2477,6 @@ typedef struct {
     const uint32_t *primes, *rowrt;
     const uint64_t *walk_cur;
     uint32_t        nfb, nrow;
-    /* The bucket resieve's tables: fixed for the band, like primes. fine is
-     * NULL when the side keeps the original slices (no bucket resieve). */
-    const uint32_t *fine, *fine_start, *roots;
 } ptd_side_t;
 
 static inline ptd_side_t pipe_td_side(const pside_t *S)
@@ -1762,20 +2484,230 @@ static inline ptd_side_t pipe_td_side(const pside_t *S)
     ptd_side_t v;
     v.plat = S->plat; v.primes = S->primes; v.rowrt = S->rowrt;
     v.walk_cur = S->walk_cur; v.nfb = S->nfb; v.nrow = S->nrow;
-    v.fine = S->fine; v.fine_start = S->fine_start; v.roots = S->roots;
     return v;
 }
 
+/* --resieve-scan: side 0's (position, prime) pairs for one slab, copied out
+ * of its bucket records by k_record_scan before the next fill reused them. */
+typedef struct {
+    const uint32_t *x, *p;
+    uint32_t n;
+} pipe_rpairs_t;
+
+/* The record pass's wait, when pipe_td_perq left it owed. Under inline
+ * cofactorisation nothing on the host reads the candidates, so the caller
+ * queues k_cof_enqueue behind the record pass first and waits here after:
+ * the card goes straight from one to the other instead of idling through the
+ * host's wake-up and two launches (0.7% of C143's wall idle, finding 120).
+ * Under --q-pipeline the caller does not wait at all: the next slab's
+ * pipe_td_perq pays it first (finding 135).
+ * The wait and tm->record are charged where they were, to trial division. */
+static int pipe_td_record_join(pipe_td_t *C, pipe_tm_t *tm)
+{
+    if (!C->rec_pending) return 0;
+    C->rec_pending = C->rec_swapped = 0;
+    CK(cudaEventSynchronize(C->ev[13])); CK(cudaGetLastError());
+    tm->record += time_kernel(C->ev[12], C->ev[13]);
+    return 0;
+}
+
+/* Phase 2 event elapsed times, shared by pipe_td_perq and pipe_td_e14_join
+ * so the two cannot drift. */
+static inline void pipe_td_record_phase2_times(const pipe_td_t *C, pipe_tm_t *tm)
+{
+    const cudaEvent_t *E = C->ev;
+    tm->emit     += time_kernel(E[2], E[3]);
+    tm->summary  += time_kernel(E[3], E[4]);
+    /* E[4]->E[5]: side-0 resieve/pair_scatter; E[5]->E[6]: side-1 resieve
+     * (both run before two_free/etd so the next slab's intersect/sieve can
+     * overlap both sides' TD/classify). E[6]->E[7]/E[7]->E[8]: side-1 TD +
+     * classify; E[8]->E[9]/E[9]->E[10]: side-0 TD + classify. */
+    tm->resieve  += time_kernel(E[4], E[5]) + time_kernel(E[5], E[6]);
+    tm->td       += time_kernel(E[6], E[7]) + time_kernel(E[8], E[9]);
+    tm->classify += time_kernel(E[7], E[8]) + time_kernel(E[9], E[10]);
+    tm->compact  += time_kernel(E[10], E[11]);
+    tm->rank     += time_kernel(E[0], E[1]);
+}
+
+/* Verify that k_scatter_sel's device-gated speculative count matches the
+ * host's decision (0 when refused or overflowed, nacc otherwise). */
+static inline int pipe_td_spec_disagrees(const pipe_td_t *C, uint32_t want)
+{
+    if (C->h_rb->ctr.spec == want) return 0;
+    fprintf(stderr, "  pipeline: TD's device count %u, the host's %u:"
+            " k_scatter_sel's TDF_REFUSE and pipe_td_perq's refusals"
+            " have drifted apart\n", C->h_rb->ctr.spec, want);
+    return 1;
+}
+
+/* Phase 3: record the joint candidates only (ncand candidates, or with dn the
+ * device's count of at most ncand). One copy shared by pipe_td_perq and
+ * pipe_td_e14_join's rare ccap-growth path. */
 template <bool SLABBED>
+static int pipe_td_queue_record(pipe_td_t *C, const qlat_t *L,
+                                const bench_cfg_t *cfg, uint32_t ncand,
+                                const uint32_t *dn, uint32_t j_base,
+                                int blocks, int threads, int accumulate_stats)
+{
+    static_assert(TD_RECORD_THREADS >= 32 && TD_RECORD_THREADS <= 1024 &&
+                  (TD_RECORD_THREADS % 32) == 0,
+                  "TD_RECORD_THREADS must be a whole number of warps: "
+                  "k_td_record_warp maps one warp to one candidate and its "
+                  "__ballot_sync assumes a full, converged warp.");
+    cudaEvent_t *E = C->ev;
+    CK(cudaEventRecord(E[12]));
+    k_gather_ab<<<blocks, threads>>>(C->d_a, C->d_b, C->d_sel, ncand,
+                                     C->d_ca, C->d_cb, dn);
+    /* One warp per candidate, and a grid sized to the candidate count --
+     * which is what makes the grid sizing worth doing here and not in
+     * `k_td`. There the per-thread cost is the whole `nsm` march and more
+     * threads cannot shorten it; here more warps do, right up to one warp
+     * per candidate. Beyond that point extra blocks only re-stage the
+     * same shared tile out of L2, so the grid is capped at the candidates
+     * present -- or with dn at the bound, whose blocks past the count
+     * leave before staging anything. On C183 the bound is ~7x the
+     * candidates (1,664 blocks for ~240 live). Capping the grid at the
+     * resident grid (96 blocks, three passes of the tile loop each) made
+     * each record kernel slower (199 -> 216 us) and the run no faster
+     * (finding 136). */
+    const int rthreads = TD_RECORD_THREADS;
+    const int rblocks  = (int)((ncand + (uint32_t)(rthreads / 32) - 1u) /
+                               (uint32_t)(rthreads / 32));
+    for (int si = 0; si < 2; si++) {
+        const int side = si ? 0 : 1;
+        if (cfg->td_record_scalar)          /* never with dn (spec) */
+            k_td<1, 1, 1, SLABBED><<<blocks, threads>>>(
+                C->d_a, C->d_b, C->d_x, C->d_sel, ncand, cfg->logI, C->d_poly[side],
+                side == cfg->sq_side ? (uint32_t)L->q : 0u,
+                C->d_plist[side], C->d_pcnt[side], PIPE_K,
+                C->d_sm[side], C->nsm[side],
+                C->d_ccof[side], C->d_cbits[side], C->d_flags, NULL,
+                C->d_cfac[side], C->d_cfn[side], TD_FMAX, j_base);
+        else
+            k_td_record_warp<SLABBED><<<rblocks, rthreads>>>(
+                C->d_a, C->d_b, C->d_x, C->d_sel, ncand, cfg->logI, C->d_poly[side],
+                side == cfg->sq_side ? (uint32_t)L->q : 0u,
+                C->d_plist[side], C->d_pcnt[side], PIPE_K,
+                C->d_sm[side], C->nsm[side],
+                C->d_sm_fast[side], C->nfast[side],
+                C->d_ccof[side], C->d_cbits[side], C->d_flags,
+                C->d_cfac[side], C->d_cfn[side], TD_FMAX, j_base, dn);
+    }
+    CK(cudaEventRecord(E[13]));
+
+    /* Counts the host loop used to produce, computed where the data
+     * already is. They ACCUMULATE across the band and are read at flush
+     * points, because a blocking 12-byte readback per q costs about as
+     * much as the ~618 bytes per candidate this change removes -- a
+     * device round trip per q is the thing the rest of this pipeline is
+     * built to avoid. Queued behind the record pass, before any wait for
+     * it. */
+    if (accumulate_stats) {
+        k_cand_stats<<<blocks, threads>>>(ncand, C->d_cbits[0], C->d_cbits[1],
+                                          C->d_cfn[0], C->d_cfn[1],
+                                          cfg->lpb0, cfg->lpb, TD_FMAX,
+                                          C->d_stats, dn);
+        CK(cudaGetLastError());
+    }
+    return 0;
+}
+
+/* Pay an intra-q deferred E[14] join (left owed by pipe_td_perq on slabs
+ * 0..nslab-2 under --q-pipeline --td-ahead --cofactor). Must be called before
+ * pipe_td_advance_small advances d_sm and before the next pipe_td_perq
+ * overwrites E[0..14] or h_rb->ctr. Returns 0 on success (*nacc_out set,
+ * *grew_out == 1 if ccap grew and the caller must enqueue *nacc_out into Q),
+ * 1 on TDF_LIST_TRUNCATED soft-skip, -1 on fatal error. */
+template <bool SLABBED>
+static int pipe_td_e14_join(pipe_td_t *C, const qlat_t *L,
+                            const bench_cfg_t *cfg, int blocks, int threads,
+                            int accumulate_stats, pipe_tm_t *tm,
+                            uint32_t *nacc_out, int *grew_out)
+{
+    *nacc_out = 0;
+    *grew_out = 0;
+    if (!C->e14_pending) return 0;
+    C->e14_pending = 0;
+    CK(cudaEventSynchronize(C->ev[14])); CK(cudaGetLastError());
+    pipe_td_record_phase2_times(C, tm);
+
+    const uint32_t hflags = C->h_rb->ctr.flags;
+    const unsigned long long hovf = C->h_rb->ctr.ovf;
+    if (hflags & TDF_NORM_OVERFLOW) {
+        runlog_warn("  ** NORM OVERFLOW: a norm exceeded %d bits during trial"
+                    " division, but pipe_side_prepare_q proved this q's bound"
+                    " fits. That is a BROKEN INVARIANT, not a job that needs"
+                    " tuning: the norm width bound is wrong, or this q reached"
+                    " k_td without being screened. Run ./normscan over the"
+                    " band and report the (q,rho).", BN_LIMBS * 32);
+        return -1;
+    }
+    if (hflags & TDF_LIST_TRUNCATED) {
+        if (g_warned_td_trunc++ < 4)
+            runlog_warn("  ** %llu large-prime records past the %u/survivor"
+                        " cap -- slab skipped", hovf, PIPE_K);
+        return pipe_td_spec_disagrees(C, 0) ? -1 : 1;
+    }
+    const uint32_t nacc = C->h_rb->ctr.nacc;
+    if (nacc > C->ccap) {
+        /* Rare growth path: the speculative pass saw spec == 0 and recorded
+         * nothing; d_sm is still at e14_j_base because advance_slab deferred
+         * pipe_td_advance_small while e14_pending was set. Drain the no-op
+         * pass, grow cand buffers, re-scatter and re-record cleanly. */
+        if (pipe_td_spec_disagrees(C, 0)) return -1;
+        CK(cudaStreamSynchronize(0));
+        if (pipe_td_record_join(C, tm)) return -1;
+#if PIPE_TD_TEST_CCAP
+        fprintf(stderr, "  tb_cc: speculative record pass drained (deferred E14),"
+                " list grows past %u\n", C->ccap);
+#endif
+        if (pipe_td_grow_cand(C, nacc)) return -1;
+        k_scatter_sel<<<blocks, threads>>>(C->d_aflag, C->d_aoff, C->e14_n,
+                                           C->d_sel, C->ccap, C->d_nacc);
+        CK(cudaStreamSynchronize(0)); CK(cudaGetLastError());
+        if (pipe_td_queue_record<SLABBED>(C, L, cfg, nacc, NULL, C->e14_j_base,
+                                          blocks, threads, accumulate_stats))
+            return -1;
+        C->rec_pending = 1;
+        *nacc_out = nacc;
+        *grew_out = 1;
+        return 0;
+    }
+    if (pipe_td_spec_disagrees(C, nacc)) return -1;
+    *nacc_out = nacc;
+    return 0;
+}
+
+/* rp: side 0's pairs from k_record_scan, or NULL to walk side 0's factor base
+ * as side 1's always is. two_free, if not NULL, is recorded on the legacy
+ * stream behind every reader of d_two, C->d_cnt, C->d_sum and rp (after both
+ * resieves, and after phase 1's d_cnt readback on empty slabs), because under
+ * fuse_prep the next slab's k_intersect_bitmap overwrites d_two, C->d_cnt and
+ * C->d_sum and the next record scan overwrites rp (--q-pipeline). busy_wait:
+ * host work for the caller, run once phase 2 is queued and before waiting for
+ * it, the longest stretch of TD the card has to itself; nonzero fails the slab.
+ *
+ * spec (--q-pipeline, --td-ahead): queue the record pass before the host
+ * reads the counter block, on the device's count, and offer the caller the
+ * same for k_cof_enqueue: spec_enqueue(d_count, bound) returns 1 if it
+ * queued it, 0 if not, -1 on failure; *spec_out reports which, and is 0
+ * whenever the count it was given turned out void (a slab refused, or
+ * candidates that outgrew the list).
+ *
+ * defer_e14: when set and spec_enqueue queued k_cof_enqueue, return right
+ * after busy_wait without synchronising E[14] (leaving C->e14_pending = 1 for
+ * pipe_td_e14_join). Keeps the host from stalling behind this slab's phase 2
+ * when the next slab's sieve is ready to join and intersect on st_sv. */
+template <bool SLABBED, class Wait, class Spec>
 static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                         const ptd_side_t *S1, const ptd_side_t *S0,
-                        const uint32_t *d_two, uint32_t xmax,
+                        const uint32_t *d_two, cudaEvent_t two_free, uint32_t xmax,
                         uint32_t j_base, int blocks, int threads, int verify,
                         uint32_t *n_out, uint32_t *nacc_out, pipe_tm_t *tm,
                         double *t_verify, int want_host, int accumulate_stats,
-                        uint32_t gate_found[2],
-                        const pbkt_t *const bkr[2] = NULL,
-                        const std::function<int()> *after_resieve = NULL)
+                        uint32_t gate_found[2], const pipe_rpairs_t *rp,
+                        Wait &&busy_wait, int spec, Spec &&spec_enqueue,
+                        int *spec_out, int defer_e14 = 0, int prep_fused = 0)
 {
     const ptd_side_t *S[2];
     const uint32_t lpb[2] = {cfg->lpb0, cfg->lpb};
@@ -1786,9 +2718,20 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
     unsigned long long hovf = 0;
     const uint32_t nbitword = xmax >> 5;
     const uint32_t ngroup = nbitword / TD_GROUP_W;
-    const uint32_t nb = (ngroup + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
+    const uint32_t nb4 = (ngroup + 1023u) >> 10;
 
     S[0] = S0; S[1] = S1;
+    *spec_out = 0;
+    /* not when the host reads the records (want_host), checks them first
+     * (verify) or records with the scalar kernel */
+    spec = spec && !want_host && !verify && !cfg->td_record_scalar;
+    /* The previous slab's record wait, if its caller left it owed: always
+     * under --q-pipeline, where the host went on to this slab's intersection
+     * instead. Paid before ev[12]/ev[13] are recorded again, or that slab's
+     * tm->record would be lost. Its k_cof_enqueue, which reads the candidate
+     * arrays, is drained by phase 1's wait below, ahead of
+     * pipe_td_grow_cand, the one call here that frees them. */
+    if (pipe_td_record_join(C, tm)) return -1;
 
     if (!ngroup || nbitword % TD_GROUP_W) {
         fprintf(stderr,
@@ -1800,10 +2743,11 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
 
     /* ---- phase 1: rank over the two-sided bitmap (shared) ---- */
     CK(cudaEventRecord(E[0]));
-    k_group_counts<<<blocks, threads>>>(d_two, ngroup, C->d_cnt);
-    k_scan_pass1<<<nb, TD_SCAN_BLK>>>(C->d_cnt, ngroup, C->d_gbase, C->d_bsum);
-    k_scan_pass2<<<1, 1024>>>(C->d_bsum, nb);
-    k_scan_pass3<<<nb, TD_SCAN_BLK>>>(C->d_gbase, ngroup, C->d_bsum);
+    if (!prep_fused)
+        k_group_counts<<<blocks, threads>>>(d_two, ngroup, C->d_cnt);
+    k_scan_pass1_v4<<<nb4, TD_SCAN_BLK>>>(C->d_cnt, ngroup, C->d_gbase, C->d_bsum);
+    k_scan_pass2<<<1, 1024>>>(C->d_bsum, nb4);
+    k_scan_pass3_v4<<<nb4, TD_SCAN_BLK>>>(C->d_gbase, ngroup, C->d_bsum);
     CK(cudaEventRecord(E[1]));
     /* The survivor total, base + count of the last group (two arrays, so two
      * copies), queued after E[1] so the rank-scan timing excludes them, and
@@ -1813,6 +2757,9 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                        cudaMemcpyDeviceToHost, 0));
     CK(cudaMemcpyAsync(&C->h_rb->cnt, C->d_cnt + ngroup - 1, 4,
                        cudaMemcpyDeviceToHost, 0));
+    /* behind phase 1's last reader of d_two/d_cnt (including the cnt readback
+     * above); recorded again behind phase 2's resieves if there are survivors */
+    if (two_free) CK(cudaEventRecord(two_free));
     CK(cudaStreamSynchronize(0)); CK(cudaGetLastError());
     n = C->h_rb->base + C->h_rb->cnt;
     *n_out = n; *nacc_out = 0;
@@ -1823,90 +2770,172 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
     if (pipe_td_grow(C, n)) return -1;
 
     /* ---- phase 2: emit, summary, then both sides ---- */
-    CK(cudaMemset(C->d_flags, 0, 4));
-    CK(cudaMemset(C->d_ovf, 0, 8));
+    CK(cudaMemsetAsync(C->d_flags, 0, 4, 0));
+    CK(cudaMemsetAsync(C->d_ovf, 0, 8, 0));
     CK(cudaEventRecord(E[2]));
-    k_emit_ranked<SLABBED><<<blocks, threads>>>(d_two, C->d_gbase, nbitword, cfg->logI,
-                                       L->a0, L->a1, L->b0, L->b1,
-                                       C->d_x, C->d_a, C->d_b, n, j_base);
+    if (prep_fused) {
+        const uint32_t nsw_e = (nbitword + 63u) >> 6;
+        uint32_t eb = (nsw_e + (uint32_t)threads - 1u) / (uint32_t)threads;
+        if (eb > (uint32_t)blocks) eb = (uint32_t)blocks;
+        if (!eb) eb = 1u;
+        k_emit_ranked_sum<SLABBED><<<eb, threads>>>(
+            d_two, C->d_sum, C->d_gbase, nbitword, cfg->logI,
+            L->a0, L->a1, L->b0, L->b1,
+            C->d_x, C->d_a, C->d_b, n, j_base);
+    } else {
+        k_emit_ranked<SLABBED><<<blocks, threads>>>(d_two, C->d_gbase, nbitword, cfg->logI,
+                                           L->a0, L->a1, L->b0, L->b1,
+                                           C->d_x, C->d_a, C->d_b, n, j_base);
+    }
     CK(cudaEventRecord(E[3]));
-    /* 1 summary bit per 2 bitmap words == per 64 positions, the setting the
-     * resieve sweep selected. */
-    k_build_summary_g<<<blocks, threads>>>(d_two, nbitword, 2u, C->d_sum);
+    /* 1 summary bit per 2 bitmap words == per 64 positions; already written by
+     * k_intersect_bitmap when prep_fused is set. */
+    if (!prep_fused)
+        k_build_summary_g<<<blocks, threads>>>(d_two, nbitword, 2u, C->d_sum);
+    /* the resieve's shared-memory filter, for slabs large enough to gain,
+     * when its instance can be resident, and only if a side's FK walk will
+     * read it (under --resieve-rows the row tier may cover a whole side;
+     * side 0 is not walked at all when rp brings its pairs) */
+    const uint32_t nsw = (nbitword + 63u) / 64u;
+    const uint32_t ncw = pipe_rs_ncoarse(nsw, C->rs_cshift);
+    const uint32_t nr1 = cfg->resieve_rows ? S[1]->nrow : 0;
+    const uint32_t nr0 = cfg->resieve_rows ? S[0]->nrow : 0;
+    const int coarse = C->d_coarse && xmax >= PIPE_RS_COARSE_MIN
+                    && C->rs_blocks[SLABBED ? 1 : 0] > 0
+                    && (S[1]->nfb > nr1 || (!rp && S[0]->nfb > nr0));
+    if (coarse)   /* the same OR-reduction as the summary, one level up */
+        k_build_summary_g<<<(ncw + 255u) / 256u, 256>>>(C->d_sum, nsw,
+                                                         1u << C->rs_cshift,
+                                                         C->d_coarse);
     CK(cudaEventRecord(E[4]));
 
-    /* Both sides' resieves first, then the rest of trial division. The
-     * resieve is the last reader of this slab's bucket records, so the hook
-     * between the two -- --q-pipeline's issue of the next slab or special-q,
-     * whose fill rewrites those arrays -- runs only once they are queued, and
-     * makes its stream wait on E[14]. Same kernels, same inputs, in a
-     * different order: the relations cannot change.
-     *
-     * Events: resieve side 1 E[4]->E[5], side 0 E[5]->E[14]; trial division
-     * side 1 E[15]->E[6], side 0 E[7]->E[9]; classify E[6]->E[7] and
-     * E[9]->E[10]. */
-    for (int si = 0; si < 2; si++) {
-        const int side = si ? 0 : 1;          /* side 1 first, as before */
+    /* Run side-0 resieve (15-40 us k_pair_scatter under --resieve-scan) before
+     * side-1 k_resieve_scatter_coarse, then record two_free (etd) immediately
+     * before either side's TD/classify (row 68). That prevents k_apply_sparse
+     * on st_sv from locking k_pair_scatter out for 1-2 ms and lets the next
+     * slab's intersection + sieve overlap both sides' TD/classify cleanly. */
+    auto run_resieve_side = [&](int side) -> int {
         CK(cudaMemsetAsync(C->d_pcnt[side], 0, (size_t)n * 4));
-        if (bkr && bkr[side] && S[side]->fine) {
-            /* This side's records for this slab are still in its bucket
-             * array -- the --fill-rows tier's included, which writes the same
-             * fine-slice ids: read the primes back from them. */
-            k_resieve_bucket<<<xmax >> cfg->log_region, 256>>>(
-                (const uint32_t *)bkr[side]->bucket, bkr[side]->cursor,
-                bkr[side]->cap, cfg->log_region, d_two, C->d_gbase,
-                C->d_a, C->d_b, S[side]->fine_start, S[side]->primes,
-                S[side]->roots, S[side]->plat, C->d_plist[side],
-                C->d_pcnt[side], PIPE_K, C->d_ovf);
-        } else {
-            /* --resieve-rows: the --fill-rows tier, banded by row; the FK
-             * walk takes the rest by pointer offset, as in the fill. */
-            const uint32_t nr = cfg->resieve_rows ? S[side]->nrow : 0;
-            if (nr) {
-                const uint32_t rows = xmax >> cfg->logI;
-                const uint32_t nband = pipe_row_bands(cfg, rows);
-                const uint64_t nthr = (uint64_t)nr * nband;
-                k_resieve_rows<4, SLABBED><<<(unsigned)((nthr + 255) / 256), 256>>>(
-                    S[side]->primes, S[side]->rowrt, NULL, nr, nband, rows,
-                    cfg->logI, C->d_sum, d_two, C->d_gbase, C->d_plist[side],
-                    C->d_pcnt[side], PIPE_K, C->d_ovf, 6, j_base);
-            }
-            if (S[side]->nfb > nr)
-                k_resieve_scatter<4, SLABBED><<<blocks, threads>>>(
-                    S[side]->plat + nr, S[side]->primes + nr, NULL,
-                    S[side]->nfb - nr, xmax, cfg->logI,
-                    C->d_sum, d_two, C->d_gbase, C->d_plist[side],
-                    C->d_pcnt[side], PIPE_K, C->d_ovf, 6,
-                    SLABBED ? S[side]->walk_cur + nr : NULL);
+        /* --resieve-rows: the --fill-rows tier, banded by row; the FK walk
+         * takes the rest by pointer offset, as in the fill. */
+        const uint32_t nr = cfg->resieve_rows ? S[side]->nrow : 0;
+        /* --resieve-scan: side 0's pairs were already found in its own
+         * records (k_record_scan), so only their append is left. */
+        const int walk = !(side == 0 && rp);
+        if (!walk)
+            k_pair_scatter<<<blocks, threads>>>(rp->x, rp->p, rp->n, d_two,
+                                                C->d_gbase, C->d_plist[0],
+                                                C->d_pcnt[0], PIPE_K, C->d_ovf);
+        if (walk && nr) {
+            const uint32_t rows = xmax >> cfg->logI;
+            const uint32_t nband = pipe_row_bands(cfg, rows);
+            const uint64_t nthr = (uint64_t)nr * nband;
+            k_resieve_rows<4, SLABBED><<<(unsigned)((nthr + 255) / 256), 256>>>(
+                S[side]->primes, S[side]->rowrt, NULL, nr, nband, rows, cfg->logI,
+                C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
+                PIPE_K, C->d_ovf, 6, j_base);
         }
-        CK(cudaEventRecord(E[si ? 14 : 5]));
-    }
-    if (after_resieve && *after_resieve && (*after_resieve)()) return -1;
-    CK(cudaEventRecord(E[15]));
-    for (int si = 0; si < 2; si++) {
-        const int side = si ? 0 : 1;
-        k_td<1, 0, 0, SLABBED><<<blocks, threads>>>(
-            C->d_a, C->d_b, C->d_x, NULL, n, cfg->logI, C->d_poly[side],
-            side == cfg->sq_side ? (uint32_t)L->q : 0u,
-            C->d_plist[side], C->d_pcnt[side], PIPE_K,
-            C->d_sm[side], C->nsm[side],
-            C->d_cof[side], C->d_cofbits[side], C->d_flags, NULL, NULL, NULL, 0,
-            j_base);
-        CK(cudaEventRecord(E[si ? 9 : 6]));
-        k_classify<<<blocks, threads>>>(C->d_cof[side], C->d_cofbits[side],
-                                        C->d_b, n, lpb[side], mfb[side],
-                                        (double)lim[side], C->d_status[side]);
-        CK(cudaEventRecord(E[si ? 10 : 7]));
-    }
+        if (walk && S[side]->nfb > nr && coarse) {
+            CK(cudaMemsetAsync(C->d_rs_next, 0, 4));
+            k_resieve_scatter_coarse<4, SLABBED><<<C->rs_blocks[SLABBED ? 1 : 0],
+                                                   PIPE_RS_THREADS, (size_t)ncw * 4>>>(
+                S[side]->plat + nr, S[side]->primes + nr, NULL,
+                S[side]->nfb - nr, xmax, cfg->logI,
+                C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
+                PIPE_K, C->d_ovf, 6,
+                SLABBED ? S[side]->walk_cur + nr : NULL,
+                C->d_coarse, ncw, C->rs_cshift, C->d_rs_next, PIPE_RS_CHUNK);
+        } else if (walk && S[side]->nfb > nr)
+            k_resieve_scatter<4, SLABBED><<<blocks, threads>>>(
+                S[side]->plat + nr, S[side]->primes + nr, NULL,
+                S[side]->nfb - nr, xmax, cfg->logI,
+                C->d_sum, d_two, C->d_gbase, C->d_plist[side], C->d_pcnt[side],
+                PIPE_K, C->d_ovf, 6,
+                SLABBED ? S[side]->walk_cur + nr : NULL);
+        return 0;
+    };
+    auto run_td_side = [&](int side) -> int {
+        if (C->nsm[side] <= 65535u && C->nfast[side] > 0u) {
+            const uint64_t wave_thr = (uint64_t)blocks * (uint64_t)threads;
+            const uint32_t nfast = C->nfast[side];
+            const uint32_t nslow = C->nsm[side] - nfast;
+            const tdsmall_t *sm_slow = C->d_sm[side] + nfast;
+            if ((uint64_t)n * 20u >= wave_thr * 23u) {
+                /* >= 1.15 waves: 2 survivors/thread amortises LDS.128 & rt*j */
+                const uint32_t b2 = (n + 511u) >> 9;
+                k_td_scan_2x<SLABBED><<<b2, 256>>>(
+                    C->d_x, n, cfg->logI, C->d_sm_fast[side], nfast,
+                    sm_slow, nslow, C->d_smhit, C->d_smcnt, j_base);
+            } else if ((uint64_t)n * 5u >= wave_thr * 2u) {
+                /* 0.40 .. 1.15 waves: 1 survivor/thread avoids 2x wave quant */
+                const uint32_t b1 = (n + 255u) >> 8;
+                k_td_scan_1x<SLABBED><<<b1, 256>>>(
+                    C->d_x, n, cfg->logI, C->d_sm_fast[side], nfast,
+                    sm_slow, nslow, C->d_smhit, C->d_smcnt, j_base);
+            } else {
+                /* < 0.40 waves: 8 lanes per pair of survivors (4 lanes/surv,
+                 * register-buffered, shares LDS.128 & rt*j on same_j) */
+                const uint64_t pairs = ((uint64_t)n + 1u) >> 1;
+                const uint32_t bg = (uint32_t)((pairs * 8u + 255u) >> 8);
+                k_td_scan_subwarp_2x<8, SLABBED><<<bg, 256>>>(
+                    C->d_x, n, cfg->logI, C->d_sm_fast[side], nfast,
+                    sm_slow, nslow, C->d_smhit, C->d_smcnt, j_base);
+            }
+            const uint32_t bdiv = (n + 255u) >> 8;
+            k_td_norm_and_div<SLABBED><<<bdiv, 256>>>(
+                C->d_a, C->d_b, C->d_x, n, cfg->logI, C->d_poly[side],
+                side == cfg->sq_side ? (uint32_t)L->q : 0u,
+                C->d_plist[side], C->d_pcnt[side], PIPE_K,
+                C->d_sm[side], C->d_sm_fast[side], nfast, C->nsm[side],
+                C->d_smhit, C->d_smcnt,
+                C->d_cof[side], C->d_cofbits[side], C->d_flags, j_base);
+        } else {
+            k_td<1, 0, 0, SLABBED><<<blocks, threads>>>(
+                C->d_a, C->d_b, C->d_x, NULL, n, cfg->logI, C->d_poly[side],
+                side == cfg->sq_side ? (uint32_t)L->q : 0u,
+                C->d_plist[side], C->d_pcnt[side], PIPE_K,
+                C->d_sm[side], C->nsm[side],
+                C->d_cof[side], C->d_cofbits[side], C->d_flags, NULL, NULL, NULL, 0,
+                j_base);
+        }
+        return 0;
+    };
+    if (run_resieve_side(0)) return -1;
+    CK(cudaEventRecord(E[5]));
+    if (run_resieve_side(1)) return -1;
+    CK(cudaEventRecord(E[6]));
+    /* Both resieves are the last readers of d_two, d_sum, d_gbase and rp:
+     * k_td, k_classify, the compaction and the record pass read only TD's own
+     * per-survivor buffers. */
+    if (two_free) CK(cudaEventRecord(two_free));
+    if (run_td_side(1)) return -1;
+    CK(cudaEventRecord(E[7]));
+    k_classify<<<blocks, threads>>>(C->d_cof[1], C->d_cofbits[1],
+                                    C->d_b, n, lpb[1], mfb[1],
+                                    (double)lim[1], C->d_status[1]);
+    CK(cudaEventRecord(E[8]));
+    if (run_td_side(0)) return -1;
+    CK(cudaEventRecord(E[9]));
+    k_classify<<<blocks, threads>>>(C->d_cof[0], C->d_cofbits[0],
+                                    C->d_b, n, lpb[0], mfb[0],
+                                    (double)lim[0], C->d_status[0]);
+    CK(cudaEventRecord(E[10]));
+
+    /* ---- phase 3 helper: delegates to pipe_td_queue_record ---- */
+    auto queue_record = [&](uint32_t ncand, const uint32_t *dn) -> int {
+        return pipe_td_queue_record<SLABBED>(C, L, cfg, ncand, dn, j_base,
+                                             blocks, threads, accumulate_stats);
+    };
 
     /* ---- joint acceptance, compacted on device ---- */
-    nab = (n + TD_SCAN_BLK - 1) / TD_SCAN_BLK;
+    nab = (n + 1023u) >> 10;
     k_accept_flags<<<blocks, threads>>>(C->d_status[0], C->d_status[1], n, C->d_aflag);
-    k_scan_pass1<<<nab, TD_SCAN_BLK>>>(C->d_aflag, n, C->d_aoff, C->d_absum);
+    k_scan_pass1_v4<<<nab, TD_SCAN_BLK>>>(C->d_aflag, n, C->d_aoff, C->d_absum);
     k_scan_pass2<<<1, 1024>>>(C->d_absum, nab);
-    k_scan_pass3<<<nab, TD_SCAN_BLK>>>(C->d_aoff, n, C->d_absum);
+    k_scan_pass3_v4<<<nab, TD_SCAN_BLK>>>(C->d_aoff, n, C->d_absum);
     k_scatter_sel<<<blocks, threads>>>(C->d_aflag, C->d_aoff, n, C->d_sel,
-                                       C->ccap, C->d_nacc);
+                                       C->ccap, C->d_nacc,
+                                       C->d_flags, spec ? C->d_spec : NULL);
     CK(cudaEventRecord(E[11]));
     /* flags, the accepted count and the overflow word: the one counter
      * block, one async copy queued after E[11] (so the compact timing
@@ -1915,18 +2944,48 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
      * judged; harmless, and a slab the flags reject never uses it. */
     CK(cudaMemcpyAsync(&C->h_rb->ctr, C->d_ctr, sizeof(td_ctr_t),
                        cudaMemcpyDeviceToHost, 0));
-    CK(cudaStreamSynchronize(0)); CK(cudaGetLastError());
-    tm->emit     += time_kernel(E[2], E[3]);
-    tm->summary  += time_kernel(E[3], E[4]);
-    tm->resieve  += time_kernel(E[4], E[14]);
-    tm->resieve0 += time_kernel(E[5], E[14]);
-    tm->td       += time_kernel(E[15], E[6]) + time_kernel(E[7], E[9]);
-    tm->classify += time_kernel(E[6], E[7]) + time_kernel(E[9], E[10]);
-    tm->compact  += time_kernel(E[10], E[11]);
-    tm->rank     += time_kernel(E[0], E[1]);
+    /* spec: the record pass -- and the caller's k_cof_enqueue, if the queue
+     * has room for every candidate the slab could have -- go behind the copy
+     * now, on the device's count (k_scatter_sel's spec), and the host waits
+     * for the copy alone (E[14]). The card runs them through the host's
+     * wake-up and checks below instead of idling there and through the
+     * launches after (k_scatter_sel -> k_gather_ab, 1.0-1.2% of c135's and
+     * C143's wall, finding 135). That count is the host's decision below,
+     * made on device: 0 for a slab the flags skip or fail, or whose
+     * candidates outgrew sel, so nothing is recorded, counted or enqueued
+     * that the host would not have. The record pass's wait is left owed. */
+    const uint32_t nspec = n < C->ccap ? n : C->ccap;
+    if (spec) {
+        CK(cudaEventRecord(E[14]));
+        if (queue_record(nspec, C->d_spec)) return -1;
+        C->rec_pending = 1;
+        const int r = spec_enqueue((const uint32_t *)C->d_spec, nspec);
+        if (r < 0) return -1;
+        *spec_out = r;
+    }
+    if (busy_wait()) return -1;
+    if (defer_e14 && spec && *spec_out == 1 && !verify && !want_host &&
+        !cfg->cofgate) {
+        C->e14_pending = 1;
+        C->e14_n = n;
+        C->e14_j_base = j_base;
+        *nacc_out = 0;
+        return 0;
+    }
+    CK(spec ? cudaEventSynchronize(E[14]) : cudaStreamSynchronize(0));
+    CK(cudaGetLastError());
+    pipe_td_record_phase2_times(C, tm);
 
     hflags = C->h_rb->ctr.flags;
     hovf = C->h_rb->ctr.ovf;
+    /* spec: what went ahead used k_scatter_sel's count, the decisions below
+     * made on device (TDF_REFUSE, sel's capacity). Each way out checks that
+     * count against the host's own decision: were a flag refused on one side
+     * and not the other, the queue would take a slab the host skipped, or
+     * count slots nothing wrote. Never seen; fatal if it is. */
+    auto spec_disagrees = [&](uint32_t want) -> int {
+        return spec ? pipe_td_spec_disagrees(C, want) : 0;
+    };
     /* The TRUNCATED LIST is SOFT (return 1): it says this slab's trial
      * division is untrustworthy, not that the device or the run is broken.
      * Norm overflow, immediately below, is NOT -- see its own note. It is
@@ -1981,20 +3040,39 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
                     " tuning: the norm width bound is wrong, or this q reached"
                     " k_td without being screened. Run ./normscan over the"
                     " band and report the (q,rho).", BN_LIMBS * 32);
+        *spec_out = 0;
         return -1;
     }
     if (hflags & TDF_LIST_TRUNCATED) {
-        if (g_warned_td_trunc++ < 4)      /* file scope: see bucket overflow */
+        /* file scope and atomic: see bucket overflow */
+        if (g_warned_td_trunc.fetch_add(1, std::memory_order_relaxed) < 4)
             runlog_warn("  ** %llu large-prime records past the %u/survivor"
                         " cap -- slab skipped", hovf, PIPE_K);
-        return 1;
+        /* the pass ahead, if any, recorded and enqueued nothing; it stays
+         * owed like any other */
+        *spec_out = 0;
+        return spec_disagrees(0) ? -1 : 1;
     }
     nacc = C->h_rb->ctr.nacc;
     if (nacc > C->ccap) {           /* the scatter clamped; redo it once, larger */
+        /* spec: what went ahead recorded and enqueued nothing (its count was
+         * 0) but still holds sel and the candidate arrays; it finishes before
+         * they are freed, and the record pass is queued again below */
+        if (spec) {
+            if (spec_disagrees(0)) return -1;
+            CK(cudaStreamSynchronize(0));
+            if (pipe_td_record_join(C, tm)) return -1;
+            spec = 0; *spec_out = 0;
+#if PIPE_TD_TEST_CCAP
+            fprintf(stderr, "  tb_cc: speculative record pass drained, list"
+                    " grows past %u\n", C->ccap);
+#endif
+        }
         if (pipe_td_grow_cand(C, nacc)) return -1;
         k_scatter_sel<<<blocks, threads>>>(C->d_aflag, C->d_aoff, n, C->d_sel,
                                            C->ccap, C->d_nacc);
-        CK(pipe_qsync()); CK(cudaGetLastError());
+        /* legacy stream: under --q-pipeline the next q sieves on another */
+        CK(cudaStreamSynchronize(0)); CK(cudaGetLastError());
     }
     *nacc_out = nacc;
 
@@ -2024,66 +3102,22 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
     }
 
     /* ---- phase 3: record the joint candidates only ---- */
+    if (spec)                           /* queued above, its wait owed */
+        return spec_disagrees(nacc) ? -1 : 0;
     if (!nacc) return 0;
-    CK(cudaEventRecord(E[12]));
-    k_gather_ab<<<blocks, threads>>>(C->d_a, C->d_b, C->d_sel, nacc,
-                                     C->d_ca, C->d_cb);
-    /* One warp per candidate, and a grid sized to the candidate count -- which
-     * is what makes the grid sizing worth doing here and not in `k_td`. There
-     * the per-thread cost is the whole `nsm` march and more threads cannot
-     * shorten it; here more warps do, right up to one warp per candidate.
-     * Beyond that point extra blocks only re-stage the same shared tile out of
-     * L2, so the grid is capped at the candidates present. */
-    static_assert(TD_RECORD_THREADS >= 32 && TD_RECORD_THREADS <= 1024 &&
-                  (TD_RECORD_THREADS % 32) == 0,
-                  "TD_RECORD_THREADS must be a whole number of warps: "
-                  "k_td_record_warp maps one warp to one candidate and its "
-                  "__ballot_sync assumes a full, converged warp.");
-    const int rthreads = TD_RECORD_THREADS;
-    const int rblocks  = (int)((nacc + (uint32_t)(rthreads / 32) - 1u) /
-                               (uint32_t)(rthreads / 32));
-    for (int si = 0; si < 2; si++) {
-        const int side = si ? 0 : 1;
-        if (cfg->td_record_scalar)
-            k_td<1, 1, 1, SLABBED><<<blocks, threads>>>(
-                C->d_a, C->d_b, C->d_x, C->d_sel, nacc, cfg->logI, C->d_poly[side],
-                side == cfg->sq_side ? (uint32_t)L->q : 0u,
-                C->d_plist[side], C->d_pcnt[side], PIPE_K,
-                C->d_sm[side], C->nsm[side],
-                C->d_ccof[side], C->d_cbits[side], C->d_flags, NULL,
-                C->d_cfac[side], C->d_cfn[side], TD_FMAX, j_base);
-        else
-            k_td_record_warp<SLABBED><<<rblocks, rthreads>>>(
-                C->d_a, C->d_b, C->d_x, C->d_sel, nacc, cfg->logI, C->d_poly[side],
-                side == cfg->sq_side ? (uint32_t)L->q : 0u,
-                C->d_plist[side], C->d_pcnt[side], PIPE_K,
-                C->d_sm[side], C->nsm[side],
-                C->d_ccof[side], C->d_cbits[side], C->d_flags,
-                C->d_cfac[side], C->d_cfn[side], TD_FMAX, j_base);
-    }
-    CK(cudaEventRecord(E[13]));
+    if (queue_record(nacc, NULL)) return -1;
+
+    /* `want_host` is false under inline cofactorisation with no candidate file:
+     * the queue takes everything it needs straight from device memory, so the
+     * ~618 bytes per candidate this used to move existed only to be counted
+     * (k_cand_stats counts them in place). Nothing here needs the record pass
+     * finished either, so its wait is left owed: the caller queues
+     * k_cof_enqueue behind it and then pays it (pipe_td_record_join). */
+    if (!want_host) { C->rec_pending = 1; return 0; }
     CK(cudaEventSynchronize(E[13])); CK(cudaGetLastError());
     tm->record += time_kernel(E[12], E[13]);
 
-    /* Counts the host loop used to produce, computed where the data already is.
-     * They ACCUMULATE across the band and are read at flush points, because a
-     * blocking 12-byte readback per q costs about as much as the ~618 bytes per
-     * candidate this change removes -- a device round trip per q is the thing
-     * the rest of this pipeline is built to avoid. */
-    if (accumulate_stats) {
-        k_cand_stats<<<blocks, threads>>>(nacc, C->d_cbits[0], C->d_cbits[1],
-                                          C->d_cfn[0], C->d_cfn[1],
-                                          cfg->lpb0, cfg->lpb, TD_FMAX,
-                                          C->d_stats);
-        CK(cudaGetLastError());
-    }
-
     const double rb0 = host_ms();
-    /* `want_host` is false under inline cofactorisation with no candidate file:
-     * the queue has already taken everything it needs straight from device
-     * memory, so the ~618 bytes per candidate this used to move existed only to
-     * be counted. k_cand_stats counts them in place. */
-    if (!want_host) { tm->readback += host_ms() - rb0; return 0; }
     CK(cudaMemcpy(C->h_ca, C->d_ca, (size_t)nacc * 8, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(C->h_cb, C->d_cb, (size_t)nacc * 8, cudaMemcpyDeviceToHost));
     for (int s = 0; s < 2; s++) {
@@ -2105,20 +3139,19 @@ static int pipe_td_perq(pipe_td_t *C, const qlat_t *L, const bench_cfg_t *cfg,
  * flush. Admission-control queries remain fatal at their call site. */
 /* ---- --cof-async: the cofactor queue flushed off the q loop -------------- *
  *
- * glas overlaps its device ECM with the next special-q's sieve; cuda-sieve's
- * queue flush used to stall the q loop for the whole of it (57 ms/q of 315 on
- * the 2,1147+ job, RTX 4090). Under --cof-async the queue is double-buffered:
- * when the filling set is full it is handed, whole, to a host thread that runs
- * the unchanged cofq_flush on g_cof_stream, and the q loop carries on into the
- * spare set. Flushes stay strictly serialised -- the next one waits for this
- * one -- so relation order, and so the output file, is exactly what the
- * synchronous path writes.
+ * glas overlaps its device ECM with the next special-q's sieve; the queue
+ * flush used to stall the q loop for the whole of it. Under --cof-async the
+ * queue is double-buffered: when the filling set is full it is handed, whole,
+ * to a host thread that runs the unchanged cofq_flush on g_cof_stream, and
+ * the q loop carries on into the spare set. Flushes stay strictly serialised
+ * -- the next one waits for this one -- so relation order, and so the output
+ * file, is exactly what the synchronous path writes.
  *
  * Only the per-batch DEVICE BUFFERS move between the two sets. The schedule
- * tables, the status histogram d_nst and every host statistic and chunk
- * steering field belong to the canonical queue Q: the flush works on a copy
- * (F) and cofa_wait copies them back, which is safe because nothing else
- * writes them while a flush is in flight. */
+ * tables, the ECM device plans, the status histogram d_nst and every host
+ * statistic and chunk-steering field belong to the canonical queue Q: the
+ * flush works on a copy (F) and cofa_wait copies them back, which is safe
+ * because nothing else writes them while a flush is in flight. */
 static void cofq_swap_buffers(cofq_t *a, cofq_t *b)
 {
 #define CQ_SW(f) std::swap(a->f, b->f)
@@ -2129,15 +3162,28 @@ static void cofq_swap_buffers(cofq_t *a, cofq_t *b)
     CQ_SW(d_sp0); CQ_SW(d_sp1); CQ_SW(d_nsp0); CQ_SW(d_nsp1);
     CQ_SW(d_flag); CQ_SW(d_off); CQ_SW(d_bsum); CQ_SW(d_idx); CQ_SW(d_nrel);
     CQ_SW(d_sel); CQ_SW(d_nsel); CQ_SW(d_ovf);
+    /* cf_work_t's per-side abandon marks: per-batch scratch, written by the
+     * flush's own k_cof_selflags. Swapped with the rest rather than shared,
+     * so the rule stays "every per-batch device buffer moves" and no later
+     * use of d_part has to re-derive that sharing it happens to be safe. */
+    CQ_SW(d_part[0]); CQ_SW(d_part[1]);
 #undef CQ_SW
 }
 
 typedef struct {
+    /* The flush's stream. Held HERE and not in cofac.cuh's g_cof_stream,
+     * because g_cof_stream is thread_local and the band thread's copy must
+     * stay 0: the band still runs cofq_flush itself at every drain (a stop,
+     * the norm-width cap, the band's last partial batch), and those must
+     * behave exactly as they do with --no-cof-async -- on the legacy stream
+     * the enqueues already wrote on, needing no barrier. Only the flush
+     * thread adopts it, in cofa_start's lambda. */
+    cudaStream_t stream;
     cofq_t      spare;      /* the second buffer set; only its buffers are used */
     cofq_out_t  spare_out;  /* allocated by cofq_init alongside it, unused      */
     cofq_t      F;          /* the queue as handed to the in-flight flush       */
     std::thread *th;
-    std::atomic<int> *fin;  /* set by the flush thread as its last act         */
+    std::atomic<int> *fin;  /* set by the flush thread as its last act          */
     int         busy, rc;
     double      ms_wait;    /* host time the q loop spent waiting on a flush    */
     /* Each async flush's own wall time, and the spacing of their starts: a
@@ -2153,6 +3199,7 @@ typedef struct {
      * so ck and its flags are never touched by both threads at once. */
     const poly_t *ck_P;
     ckpt_t      *ck;
+    cofq_out_t  *ck_O;
     FILE        *ck_fc;
     unsigned long long ck_base_rel;
     int         *ck_written, *ck_warned;
@@ -2176,6 +3223,7 @@ static int cofa_wait(cofasync_t *A, cofq_t *Q)
     Q->ms_rat = A->F.ms_rat; Q->ms_alg = A->F.ms_alg; Q->ms_host = A->F.ms_host;
     Q->nseen = A->F.nseen; Q->nrel = A->F.nrel;
     memcpy(Q->nst, A->F.nst, sizeof Q->nst);
+    memcpy(Q->nabandon, A->F.nabandon, sizeof Q->nabandon);
     Q->chunk_cur = A->F.chunk_cur; Q->chunk_ceiling = A->F.chunk_ceiling;
     Q->eff_prev_valve = A->F.eff_prev_valve;
     Q->ms_prev_valve = A->F.ms_prev_valve;
@@ -2196,12 +3244,7 @@ static void cofa_start(cofasync_t *A, cofq_t *Q, cofq_out_t *O,
     if (A->nflush) A->ms_interval += A->t_start - A->t_last;
     A->t_last = A->t_start;
     A->nflush++;
-    /* Full width. Launching the flush narrower so the sieve kept SMs to
-     * itself was measured twice: blocks/2, /4 at 278.2, 277.0 ms/q against
-     * 276.5 (2,1147+, RTX 4090), and 256/128/64 blocks against 768 at
-     * 196.8/195.6/203.5 vs 192.5 (and c187 68.6/70.5/69.8 vs 66.9). No
-     * effect, so there is no knob. */
-    const cudaStream_t cs = g_cof_stream;   /* thread_local: hand it over */
+    const cudaStream_t cs = A->stream;  /* g_cof_stream is thread_local there */
     /* The CURRENT DEVICE is per host thread too, and a new thread starts on
      * device 0. On a multi-GPU host whose task was given another card, the
      * flush's events were created on device 0 and recorded on this device's
@@ -2209,12 +3252,27 @@ static void cofa_start(cofasync_t *A, cofq_t *Q, cofq_out_t *O,
      * device 1 of 4, every work unit). Hand the device over with the stream. */
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = -1;
+    /* Every signal blocked across the creation, exactly as cofq_writer_post
+     * does it and for the same reason: a process-directed signal goes to any
+     * thread not blocking it, and BOINC's runtime suspends and quits from a
+     * SIGALRM handler that has to run on the band's thread. The new thread
+     * inherits this mask and keeps it. */
+#ifndef _WIN32
+    sigset_t _all, _old;
+    sigfillset(&_all);
+    pthread_sigmask(SIG_BLOCK, &_all, &_old);
+#endif
+    /* `blocks` is the band's FULL width. Launching the flush narrower so the
+     * sieve kept SMs to itself was measured twice and does nothing: blocks/2
+     * and /4 at 278.2 and 277.0 ms/q against 276.5 (2,1147+, RTX 4090), and
+     * 256/128/64 blocks against 768 at 196.8/195.6/203.5 vs 192.5 (c187
+     * 68.6/70.5/69.8 vs 66.9). So there is no knob. */
     A->th = new std::thread([A, O, cfg, blocks, fr, cs, dev]() {
         g_cof_stream = cs;
         wd_bind(-1);    /* the sieve thread's slot stays the sieve thread's */
         if (dev < 0 || cudaSetDevice(dev) != cudaSuccess) {
-            fprintf(stderr, "  cofactor flush thread: cannot select CUDA"
-                    " device %d\n", dev);
+            fprintf(stderr, "  cofactor flush thread: cannot select the"
+                    " assigned device %d\n", dev);
             A->rc = -1;
             A->fin->store(1, std::memory_order_release);
             return;
@@ -2223,14 +3281,21 @@ static void cofa_start(cofasync_t *A, cofq_t *Q, cofq_out_t *O,
                            cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk,
                            blocks, cfg->threads, fr);
         if (A->rc == 0 && A->ck_pending) {
-            pipe_try_checkpoint(A->ck_P, cfg, A->ck, fr, A->ck_fc, &A->ck_next,
-                                A->ck_base_rel + A->F.nrel, A->ck_nq,
-                                A->ck_written, A->ck_warned);
+            /* pipe_try_checkpoint waits for the relation writer itself, which
+             * is what makes this sound: cofq_flush POSTS its batch and returns
+             * without waiting, so the byte offset would otherwise be taken
+             * short of the relations the same sidecar counts. */
+            pipe_try_checkpoint(A->ck_P, cfg, A->ck, A->ck_O, fr, A->ck_fc,
+                                &A->ck_next, A->ck_base_rel + A->F.nrel,
+                                A->ck_nq, A->ck_written, A->ck_warned);
             A->ck_pending = 0;
         }
         A->ms_flush += host_ms() - A->t_start;
         A->fin->store(1, std::memory_order_release);
     });
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &_old, NULL);
+#endif
 }
 
 static int pipe_mem_info_optional(const char *where,
@@ -2247,18 +3312,21 @@ static int pipe_mem_info_optional(const char *where,
  * whole band and final cofactor flush succeed. Any close or rename failure
  * converts the operation to discard mode and removes whatever temporary files
  * remain. */
-/* commit:       claim the final names. A clean stop is NOT a completed band,
+/* QO:           the relation writer, stopped (its last batch written) before
+ *               the relation file is closed; NULL without one.
+ * commit:       claim the final names. A clean stop is NOT a completed band,
  *               so the caller passes 0 and the .part keeps its staging name.
  * keep_partial: a checkpoint sidecar was actually written, so what is on disk
  *               is resumable work rather than debris. Only ever consulted on
  *               the discard path. */
-static int pipe_finalize_outputs(FILE **frp, FILE **fcp,
+static int pipe_finalize_outputs(cofq_out_t *QO, FILE **frp, FILE **fcp,
                                  const bench_cfg_t *cfg,
                                  const char *rtmp, const char *ctmp,
                                  int commit, int keep_partial)
 {
     int bad = 0;
 
+    cofq_writer_stop(QO);
     if (frp && *frp) {
         const int io_bad = ferror(*frp);
         if (fclose(*frp) || io_bad) bad = 1;
@@ -2326,12 +3394,34 @@ static inline double pipe_ovl_credit(double acc_ovl)
 static int pipe_read_transform(const pside_t *S1, const pside_t *S0,
                                float *t1, float *t0)
 {
-    if (CUDA_CHECKED(cudaEventSynchronize(S1->ev[4])) ||
-        CUDA_CHECKED(cudaEventSynchronize(S0->ev[4])))
+    /* ev_up too: the caller is about to rewrite the pinned staging those
+     * uploads read, and under --fill-ahead (or across-q --slab-fill-ahead)
+     * ev[4] no longer follows them. When t1 is NULL, side 1's transform ran
+     * on st_sfa and was already timed via sfa_tr0/sfa_tr1. */
+    if ((t1 && CUDA_CHECKED(cudaEventSynchronize(S1->ev[4]))) ||
+        CUDA_CHECKED(cudaEventSynchronize(S0->ev[4])) ||
+        CUDA_CHECKED(cudaEventSynchronize(S1->ev_up)) ||
+        CUDA_CHECKED(cudaEventSynchronize(S0->ev_up)))
         return -1;
-    *t1 = time_kernel(S1->ev[0], S1->ev[4]);
+    if (t1) *t1 = time_kernel(S1->ev[0], S1->ev[4]);
     *t0 = time_kernel(S0->ev[0], S0->ev[4]);
     return 0;
+}
+
+/* Whether the work before an event has finished, without waiting. Not ready
+ * is an answer, not a fault: it is cleared from the runtime's last-error slot
+ * in case it was latched there, so the next checked cudaGetLastError cannot
+ * report it. Any real error reads as not done and is left for the next
+ * checked call to report -- including one already latched before the query
+ * (a launch just issued that failed, which nothing has checked yet): then
+ * the query is not made, since clearing its not-ready would wipe that error
+ * too. */
+static int pipe_event_done(cudaEvent_t e)
+{
+    if (cudaPeekAtLastError() != cudaSuccess) return 0;
+    const cudaError_t r = cudaEventQuery(e);
+    if (r == cudaErrorNotReady) (void)cudaGetLastError();
+    return r == cudaSuccess;
 }
 
 template <bool SLABBED>
@@ -2342,7 +3432,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                              const slab_plan_t *slab_plan)
 {
     /* First, ahead of every goto: see pipe_print_guard_t, and cofasync_t's
-     * `fin`, which the memset of A below cannot hold by value. */
+     * `fin`, which cannot hold a std::atomic by value through the memset of
+     * A below. The lock is held across setup and the end-of-band report and
+     * released for the band itself; a no-op without --instances. Serialising
+     * setup also serialises the instances' device allocations, which is what
+     * lets each one's admission check see a free figure the others are not
+     * about to spend. */
     pipe_print_guard_t pg;
     std::atomic<int> cofa_fin(0);
     pg.lock();
@@ -2356,13 +3451,16 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     const uint32_t nbitword_alloc = xmax_alloc >> 5;
     const int blocks = cfg->blocks ? cfg->blocks : 48 * 6;
     /* Fill's grid is absolute, not per-SM -- see FILL_BLOCKS_DEFAULT. */
-    const int fblocks = cfg->fill_blocks ? cfg->fill_blocks : FILL_BLOCKS_DEFAULT;
+    const int fblocks = fill_blocks_auto(cfg);
     const int fthreads = cfg->fill_threads ? cfg->fill_threads : FILL_THREADS_DEFAULT;
 
     pside_t S1, S0;
     pipe_td_t C;
     pipe_tm_t tm;
     cofq_t Q; cofq_out_t QO;
+    /* --cof-async as RESOLVED, not as asked: the second buffer set may not
+     * fit, and everything below must then take the inline path. */
+    int cof_async = 0;
     cofasync_t A;
     uint8_t *d_bucket = NULL;
     double vram_prev = 0;
@@ -2370,6 +3468,18 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     uint32_t *d_cursor = NULL, *d_overflow = NULL, *d_two = NULL;
     /* --fill-gate with --fill-gate-shift > 0: side 1's folded bitmap */
     uint32_t *d_gate = NULL;
+    /* --resieve-scan as GRANTED (finding 118): side 0's record index, the
+     * scan's pair list and its two counters {pairs, index overflow}. rs_on
+     * can turn off mid-band (a pair list that could not grow); rs_granted
+     * says whether the band ever had it, for the summary. */
+    int rs_on = 0, rs_granted = 0, rs_u2 = 0, s0_dyn = 0;
+    uint32_t *d_ridx = NULL, *rp_x = NULL, *rp_p = NULL, *d_rsc = NULL;
+    uint32_t *d_s0_next = NULL;
+    uint32_t s0_grid = 0;
+    uint32_t rs_icap = 0, rs_pcap = 0;
+    cudaEvent_t escan = NULL, escan0 = NULL;   /* the scan alone, bracketed */
+    double acc_rscan = 0;
+    unsigned long long n_rs_scan = 0, n_rs_idx = 0, n_rs_grow = 0;
     /* --q-pipeline as GRANTED, not as requested: the stream the next q is
      * sieved on. Both sides share the bucket array's overflow counter, as in
      * the serial arm: side 1's count is copied to the host in stream order,
@@ -2378,8 +3488,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * read the counter after both sides had run). */
     cudaStream_t st_sv = 0;
     int qpipe = 0;
-    /* Slabs and q actually issued ahead, for the band summary. */
-    unsigned long long n_ahead_slab = 0, n_ahead_q = 0;
+    /* Slabs and q actually issued ahead, for the band summary; of the q, how
+     * many were prepared during trial division (--q-prep). */
+    unsigned long long n_ahead_slab = 0, n_ahead_q = 0, n_ahead_td = 0;
     /* Second bucket workspace, allocated only under --fill-concurrent. The
      * two sides share one today because they run back to back; overlapping
      * them is exactly what that sharing forbids. */
@@ -2387,12 +3498,81 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     uint32_t *d_cursor_c = NULL, *d_overflow_c = NULL;
     cudaStream_t st_side[2] = { 0, 0 };
     int concurrent = 0;         /* the option as GRANTED, not as requested */
-    int dual = 0;               /* serial arm with a second bucket array      */
     pbkt_t bk1, bk0;
+    /* --fill-ahead (finding 123), one slab per q under --q-pipeline: the q
+     * after next is prepared during this q's TD, and its transforms and
+     * side-1 fill run at once on st_fa, beside the next q's sieve (issued
+     * just before) and this q's TD. Prepared only one ahead, the fill met
+     * this q's TD rather than an apply (finding 123's first form, ~1%).
+     *
+     * Workspaces: each q owns one of two bucket workspaces (ws) for both
+     * sides, alternating at the loop top (cur_ws). The q after next takes
+     * this q's, once its records are scanned: a fill into a workspace waits
+     * on ws_free, recorded on the legacy stream at that point. fa_t0/fa_t1
+     * bracket each workspace's ahead fill (the side's own ev[1]/ev[2] belong
+     * to the q still being joined); the issue's side-1 apply waits on fa_t1.
+     *
+     * Transform sets: three per side (pside_t xplat/xrowrt/xev*), since this
+     * q's TD, the next q's side-0 fill and the q after next's transforms are
+     * live at once. Each prepare takes the next set in turn (next_set), which
+     * is distinct from the two before it; q_tset is the q being processed.
+     *
+     * Slots: the spec_* variables are the next q (slot A), spec2 the q after
+     * next. The loop top consumes slot A and promotes spec2 into it.
+     * spec_fa / spec2.fa are the workspace each was filled ahead into (-1 if
+     * none), q_fa the same for the q being processed. A q's TD tables are
+     * still built one ahead (pipe_td_prepare_next for slot A, during this
+     * q's TD): the spare table set is free only once this q has taken its
+     * own. */
+    int fa = 0;                 /* granted */
+    cudaStream_t st_fa = 0;
+    /* the record scan's stream when the early side-1 apply is queued ahead
+     * of it on st_sv: the device's greatest priority, so the scan's blocks
+     * go ahead of the apply's undispatched ones instead of into its tail */
+    cudaStream_t st_rs = 0;
+    /* --slab-fill-ahead (STATUS row 50), plans of several slabs per q: each
+     * slab's side-1 fill after the q's first runs on st_sfa, at the device's
+     * greatest priority, beside the previous slab's side-1 apply. The two
+     * workspaces are ws[] and the fill's events fa_t0/fa_t1, which
+     * --fill-ahead owns on one-slab plans and never has on these (both are
+     * never granted together). Slabs alternate between the workspaces in
+     * issue order: sv_ws is the slab last issued on st_sv; sfa_next the
+     * workspace the next slab's fill ran ahead into, while that slab is not
+     * yet issued (-1: none in flight); sv_sfa the same for the slab last
+     * issued, read at its join (-1: it filled on st_sv). A fill in flight
+     * carries the q and slab it was made for: sv_qseq counts side-1 issues
+     * of slab 0, so a fill left over from an abandoned q, or consumed by the
+     * wrong slab, is an internal error instead of the wrong buckets applied. */
+    int sfa = 0;                /* granted */
+    cudaStream_t st_sfa = 0;
+    int sv_ws = 1, sfa_next = -1, sv_sfa = -1;
+    unsigned long long sv_qseq = 0, sfa_qseq = 0;
+    uint32_t sfa_slab = 0;
+    int sfa_blocks = 0;         /* its grid, x FILL_THREADS_DEFAULT; resolved once */
+    unsigned long long n_slab_fill_ahead = 0;
+    uint8_t  *d_bucket_fa = NULL;
+    uint32_t *d_cursor_fa = NULL, *d_overflow_fa = NULL;
+    pbkt_t ws[2];
+    cudaEvent_t fa_t0[2] = { NULL, NULL }, fa_t1[2] = { NULL, NULL };
+    cudaEvent_t sfa_tr0 = NULL, sfa_tr1 = NULL;
+    cudaEvent_t ws_free[2] = { NULL, NULL };
+    int cur_ws = 1, spec_fa = -1, spec_tset = 0, last_set = 0;
+    qlat_t spec_L;
+    struct {
+        int have, qr, ready, fa, tset;
+        qsel_t raw;
+        qlat_t L;
+        double th1, th0;
+        unsigned long long wq, wrho;
+    } spec2;
+    memset(&spec_L, 0, sizeof spec_L);
+    memset(&spec2, 0, sizeof spec2);
+    unsigned long long n_fill_ahead = 0, n_two_ahead = 0;
     uint32_t *d_n = NULL;
     unsigned long long *d_pre = NULL;
     uint64_t est1, est0, est;
     uint32_t cap, nqdone = 0, bound1 = 0, bound0 = 0;
+    bklay_t lay = bklay_uniform(0u);
     /* Slabs abandoned to a soft failure (bucket overflow, or trial division
      * this slab cannot be trusted). Counted rather than fatal: see
      * pipe_side_sieve_join. Reported at end of band so the rate-limited
@@ -2401,9 +3581,69 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     /* Of nslab_skipped, those dropped for untrustworthy trial division
      * rather than a bucket overflow. */
     unsigned long long ntd_skipped = 0;
+#if COFQ_TEST_HASH
+    /* slabs with candidates whose k_cof_enqueue went in TD (spec) or not */
+    unsigned long long tb_qh_spec = 0, tb_qh_host = 0;
+#endif
     /* q abandoned because every slab of it was skipped. */
     unsigned long long nq_lost = 0;
+    /* q fully sieved with no two-sided survivor, on a DEGENERATE q-lattice
+     * (qlat_degenerate) -- the one zero that is explained by geometry rather
+     * than by a skip. Kept apart from nq_lost, and NOT fed to PIPE_LOST_MAX:
+     * nothing was lost, the q simply has (almost) nothing to find. */
+    unsigned long long nq_degen = 0;
     unsigned long long nqskip = 0;   /* special-q passed over on norm width */
+    /* --sym: ONE algebraic sieve for a whole orbit of special-q.
+     *
+     * The leader is sieved normally and its side-1 result is kept here; every
+     * follower of its orbit is given the leader's basis MAPPED by the
+     * symmetry (sym_map_qlat), which makes the follower's cell (i,j) carry
+     * the same algebraic norm as the leader's cell (i,j).  So the follower
+     * skips side 1 entirely -- transform, fill and apply -- and reads this.
+     *
+     * Three things are kept, and each is needed by a different consumer:
+     *   sym_surv   the whole-grid survivor bitmap, by slab.  --fill-gate and
+     *              --norm-gate read it to gate side 0, and the intersection
+     *              reads it to find two-sided survivors.
+     *   sym_walk   side 1's walk cursors at the start of each slab.  Only a
+     *              fill advances them and the follower runs none, so without
+     *              these the resieve would replay from the wrong row.
+     *   sym_nsurv  the per-slab survivor count the join would have read back.
+     * S1.plat and S1.rowrt are NOT copied: the follower skips side 1's
+     * preparation, so they are still the leader's, which is what the
+     * resieve must walk with these cursors (the follower's own transform
+     * would index the same hits by a PERMUTED factor-base entry, and the
+     * cursors would no longer match it). */
+    uint32_t *sym_surv = NULL;
+    uint64_t *sym_walk = NULL;
+    uint32_t *sym_soff = NULL;          /* host: each slab's word offset */
+    uint32_t *sym_nsurv = NULL;         /* host: each slab's survivor count */
+    int       sym_on = 0;               /* the snapshot exists and may be used */
+    /* ONE SET IS ENOUGH, and the reason is worth stating because the rest of
+     * the pipeline double-buffers (pside_swap_alt) against exactly this.
+     * --q-pipeline issues the NEXT q's slab 0 from inside this q's last slab,
+     * so a new leader's snapshot copy really can be in flight beside a
+     * follower's trial division.  It cannot collide: that copy writes SLAB
+     * 0's slice, the follower is on slab nslab-1 and reads that slice, and
+     * the two are the same slice only when nslab == 1 -- where sym_walk is
+     * not allocated at all and the bitmap write is ordered behind the
+     * follower's intersection (issue_behind_isect waits on eisect, and the
+     * deferred issue_ahead runs after the intersection has been waited for).
+     * A second set would cost another whole-grid bitmap to buy nothing. */
+    uint64_t  sym_q = 0, sym_rho = 0;   /* whose sieve is in it */
+    /* The snapshot is usable once every slab of the leader has been ISSUED
+     * with its copies queued behind the apply, and no slab of it was
+     * abandoned.  ISSUED, not joined: --q-pipeline prepares the next q during
+     * the leader's LAST slab, before that slab's join, and the preparation
+     * has to make the same decision the issue will.  It is safe because the
+     * only thing that can intervene is a soft skip, which breaks out of the
+     * slab loop BEFORE the issue point -- so a q whose leader broke is never
+     * issued as a sharer, and its loop top sees sym_broken and sieves it in
+     * full. */
+    uint32_t  sym_slabs_issued = 0;
+    int       sym_broken = 0;
+    double    sym_th1 = 0;              /* the leader's side-1 threshold */
+    unsigned long long n_sym_shared = 0, n_sym_leader = 0, n_sym_missed = 0;
     size_t optin_smem_limit = 0;
     double acc_isect = 0, acc_host = 0, acc_wall = 0;
     /* The three sieve stages, broken out because the band total alone cannot be
@@ -2413,6 +3653,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * derived, not accumulated separately, so the printed total and its three
      * children cannot drift apart. */
     double acc_tr = 0, acc_fi = 0, acc_ap = 0;
+    /* --slab-fill-ahead's fills, which run beside the previous slab's side-1
+     * apply: their own line, outside "sieve, both sides", which would
+     * otherwise count the overlapped time in full (141 ms/q of sieve inside a
+     * 116 ms wall at I16). Banked per q from a per-q local (tsfa), so a q
+     * rolled back never reaches it. */
+    double acc_sfa = 0;
     /* --fill-concurrent only: fill and apply are still measured PER SIDE, and
      * under concurrency those two spans OVERLAP, so their sum exceeds the wall
      * time the pair actually took. Left uncorrected the band report showed
@@ -2454,6 +3700,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     /* Initialised: the done: block destroys whatever is non-NULL, and a CUDA
      * failure can jump there from any stage before these are created. */
     cudaEvent_t ea = NULL, eb = NULL;
+    /* --q-pipeline: the host's wait on this slab's intersection, record scan
+     * and their copies, recorded on st_sv after them and before the next
+     * sieve (the issue point); and etd, behind every reader of d_two, C.d_cnt,
+     * C.d_sum and the pair list (rp) on the legacy stream -- recorded after
+     * both resieves, and after phase 1's d_cnt readback on empty slabs --
+     * which the next k_intersect_bitmap / record scan waits on before
+     * overwriting them (pipe_td_perq records it) */
+    cudaEvent_t eisect = NULL, etd = NULL;
     /* Resume state. base_rel/base_nq are what earlier sessions already put on
      * disk: they are added to the goal tests and the progress line, and kept
      * OUT of the band summary, whose per-q figures describe this session. */
@@ -2476,6 +3730,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * one's answer. Nothing does that today; the reset costs nothing and the
      * bug it prevents is a wrong width in a failure report. */
     g_pipe_need_limbs = 0;
+    g_pipe_band_wall_ms = -1.0;
 
     /* This must precede pipe_est_records(): that helper divides by every
      * modulus, so a zero modulus in an unvalidated object is already too late
@@ -2508,11 +3763,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     memset(&Q, 0, sizeof Q); memset(&QO, 0, sizeof QO);
     memset(&A, 0, sizeof A);
     A.fin = &cofa_fin;
+    cof_async = cfg->cofactor && cfg->cof_async;
 #define PIPE_CK(x) do { if (CUDA_CHECKED(x)) { rc = -1; goto done; } } while (0)
 /* Headroom left for the per-q buffers that grow on demand after all
- * one-time setup -- measured at 0.12 GB at 15e (finding 94). ONE constant:
- * both bucket arrays are checked against it, and a margin that applied to
- * only one of them would reinstate the bug the second check exists to fix. */
+ * one-time setup -- measured at 0.12 GB at 15e (finding 94), plus ~6-18 MB
+ * for Row 60's d_smhit/d_smcnt hit buffer (49 B/slot at n + n/8 + 1024).
+ * ONE constant: both bucket arrays are checked against it, and a margin that
+ * applied to only one of them would reinstate the bug the second check exists
+ * to fix. */
 #define PIPE_VRAM_MARGIN (512u * 1024u * 1024u)
     /* --qspan's events are created HERE, not with their accumulators above,
      * because both validation gates return -1 without passing through `done:`
@@ -2528,6 +3786,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     }
     PIPE_CK(cudaEventCreate(&ea));
     PIPE_CK(cudaEventCreate(&eb));
+    PIPE_CK(cudaEventCreateWithFlags(&eisect, cudaEventDisableTiming));
+    PIPE_CK(cudaEventCreateWithFlags(&etd, cudaEventDisableTiming));
 
     if (qgen)
         printf("\n=== pipeline: both sides in one process, streaming special-q ===\n");
@@ -2537,7 +3797,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     est1 = pipe_est_records(fb1, xmax_alloc);
     est0 = pipe_est_records(fb0, xmax_alloc);
     est = est1 > est0 ? est1 : est0;
-    cap = (uint32_t)(est / nregion_alloc) + 256;
+    cap = (uint32_t)(est / nregion_alloc) + BKLAY_MARGIN;
     /* TEST-ONLY (PIPE_CAP_PCT, 100 everywhere else): cut the bucket capacity
      * so that some slabs overflow. No real job reaches the bucket-overflow
      * soft skip (degradecheck.sh), and finding 114's review needed it driven
@@ -2551,15 +3811,58 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         if (e && *e) pm = strtoul(e, NULL, 10);
         cap = (uint32_t)((uint64_t)cap * pm / 1000);
         printf("  TEST BUILD: bucket capacity cut to %lu per mille of the"
-               " estimate's (%u records per region)\n", pm, cap);
+               " estimate's (%u records per region before the row-class"
+               " layout; each class keeps its margin)\n", pm, cap);
+    }
+    /* --row-cap (finding 132): cap is the estimate for a row that keeps all
+     * of its positions, and each region gets its row class's share of it */
+    lay = bklay_make(cap, cfg->row_cap, cfg->sieve_skip, cfg->logI,
+                     cfg->log_region);
+    if (!bklay_fits(lay, nregion_alloc)) {
+        fprintf(stderr, "  pipeline: a bucket array of %u regions of up to %u"
+                " records reaches 2^32 slots, past its 32-bit addressing; use a"
+                " larger --region or a smaller --slab-j\n", nregion_alloc, cap);
+        rc = -1;
+        goto done;
     }
     {
         size_t freeB = 0, totalB = 0;
-        need = (size_t)nregion_alloc * cap * 4;
+        char capdesc[96];
+        uint32_t cmin = UINT32_MAX, cmax = 0;
+        for (uint32_t j = 0; j < 6; j++) {
+            const uint32_t c = lay.s * bklay_f(lay, j) + lay.m;
+            if (c < cmin) cmin = c;
+            if (c > cmax) cmax = c;
+        }
+        if (lay.s)
+            snprintf(capdesc, sizeof capdesc, "%u to %u records by row class"
+                     " (--row-cap)", cmin, cmax);
+        else
+            snprintf(capdesc, sizeof capdesc, "%u records each (uniform%s)",
+                     cmax, cfg->row_cap ? "" : ", --no-row-cap");
+        need = (size_t)bklay_slots_max(lay, nregion_alloc) * 4;
         PIPE_CK(cudaMemGetInfo(&freeB, &totalB));
-        printf("  bucket array %u x %u x 4 B = %.2f GB, shared by both sides"
-               " (%.2f GB free)\n", nregion_alloc, cap, need / 1073741824.0,
-               freeB / 1073741824.0);
+        printf("  bucket array %u regions, %s, 4 B = %.2f GB, shared by both"
+               " sides (%.2f GB free)\n", nregion_alloc, capdesc,
+               need / 1073741824.0, freeB / 1073741824.0);
+        runlog_note("bucket", "%u regions, %s, %.2f GB", nregion_alloc,
+                    capdesc, need / 1073741824.0);
+#ifdef PIPE_NOVRAM_FORCE
+        /* TEST ONLY (undefined in every shipping build, and DEFS marks a
+         * build that sets it as a pricing build). Fail the FIRST band's
+         * bucket array so run_pipeline's fallback to the default plan runs:
+         * a recovery path that has never executed is not a recovery path,
+         * and this one cannot be provoked on demand -- it needs another
+         * process to take the memory between the check and the malloc. */
+        {
+            if (!g_pipe_novram_forced++) {
+                fprintf(stderr, "  TEST BUILD: forcing PIPE_RC_NOVRAM on the"
+                        " first bucket array\n");
+                rc = PIPE_RC_NOVRAM;
+                goto done;
+            }
+        }
+#endif
         /* PIPE_RC_NOVRAM, not -1: when run_pipeline sized the slab up from
          * free VRAM, another process may have taken that memory since (two
          * tasks starting on one GPU), and the band can still run at the
@@ -2634,12 +3937,91 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             S1.apply_smem > S0.apply_smem ? S1.apply_smem : S0.apply_smem;
         /* MaxDynamicSharedMemorySize belongs to each k_apply specialization.
          * Setting it independently while initializing the two sides is wrong:
-         * the second side can lower the limit required by the first. Both
-         * SSTAIL instances, because the launch picks one per q. */
-        PIPE_CK(cudaFuncSetAttribute(k_apply<16, 1, NORM_HORNER, SLABBED, false>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
-        PIPE_CK(cudaFuncSetAttribute(k_apply<16, 1, NORM_HORNER, SLABBED, true>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
+         * the second side can lower the limit required by the first. All four
+         * of pipe_apply_kern's instances: the launch picks SSTAIL per q and
+         * NGATE per side, and setting one this run never launches is harmless. */
+        for (int g = 0; g < 2; g++)
+            for (int t = 0; t < 2; t++)
+                PIPE_CK(cudaFuncSetAttribute(pipe_apply_kern<SLABBED>(g, t),
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
+        for (int t = 0; t < 2; t++)
+            PIPE_CK(cudaFuncSetAttribute(pipe_apply_kern<SLABBED>(0, t, 1),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
+        for (int t = 0; t < 2; t++)
+            PIPE_CK(cudaFuncSetAttribute(pipe_apply_ovf_kern<SLABBED>(t),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)apply_smem));
+        /* Apply's blocks per SM, and whether shared memory is what limits
+         * them. Losing the third block used to be silent: finding 128's
+         * 2,1147+ ran apply 16-18% slower with clean output, and the k_apply
+         * comment's budget leaves 48 B with --tiny-table's tables (256 B
+         * without). The count is the device's own
+         * occupancy calculation, so it holds on every architecture. It covers
+         * every instance this run can launch -- both SSTAIL ones, the
+         * NGATE pair under --norm-gate, and the NORM_INTERP pair under
+         * --norm interp -- and prints the fewest, naming the
+         * most when they differ. */
+        {
+            const int apply_thr = cfg->apply_threads ? cfg->apply_threads : 512;
+            int nb = -1, nb_hi = 0, smem_limits = 0;
+            for (int g = 0; g <= (cfg->norm_gate ? 1 : 0); g++)
+                for (int t = 0; t < 2; t++) {
+                    int n = 0, n_nosmem = 0;
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,
+                        pipe_apply_kern<SLABBED>(g, t), apply_thr, apply_smem));
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n_nosmem,
+                        pipe_apply_kern<SLABBED>(g, t), apply_thr, 0));
+                    if (nb < 0 || n < nb) nb = n;
+                    if (n > nb_hi) nb_hi = n;
+                    smem_limits |= n < n_nosmem;
+                }
+            if (cfg->norm_mode == NORM_INTERP) {
+                for (int t = 0; t < 2; t++) {
+                    int n = 0, n_nosmem = 0;
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,
+                        pipe_apply_kern<SLABBED>(0, t, 1), apply_thr, apply_smem));
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n_nosmem,
+                        pipe_apply_kern<SLABBED>(0, t, 1), apply_thr, 0));
+                    if (nb < 0 || n < nb) nb = n;
+                    if (n > nb_hi) nb_hi = n;
+                    smem_limits |= n < n_nosmem;
+                }
+            }
+            if (cfg->sparse_apply) {
+                for (int t = 0; t < 2; t++) {
+                    int n = 0, n_nosmem = 0;
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,
+                        pipe_apply_ovf_kern<SLABBED>(t), apply_thr, apply_smem));
+                    PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n_nosmem,
+                        pipe_apply_ovf_kern<SLABBED>(t), apply_thr, 0));
+                    if (nb < 0 || n < nb) nb = n;
+                    if (n > nb_hi) nb_hi = n;
+                    smem_limits |= n < n_nosmem;
+                }
+            }
+            printf("  apply: %d block%s of %d threads per SM, %zu B shared memory"
+                   " each%s", nb, nb == 1 ? "" : "s", apply_thr, apply_smem,
+                   smem_limits ? " -- shared memory is the limit" : "");
+            if (nb < nb_hi)
+                printf(" -- the fewest of its instances; another runs %d", nb_hi);
+            printf("\n");
+            if (cfg->sparse_apply) {
+                int sp_nb = -1, sp_hi = 0;
+                for (int r = 1; r <= 2; r++)
+                    for (int t = 0; t < 2; t++) {
+                        int n = 0;
+                        PIPE_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,
+                            pipe_apply_sparse_kern<SLABBED>(r, t), 512, 0));
+                        if (sp_nb < 0 || n < sp_nb) sp_nb = n;
+                        if (n > sp_hi) sp_hi = n;
+                    }
+                printf("  sparse apply: %d block%s of 512 threads per SM"
+                       " (32160 / 31968 B static shared memory)",
+                       sp_nb, sp_nb == 1 ? "" : "s");
+                if (sp_nb < sp_hi)
+                    printf(" -- the fewest of its instances; another runs %d", sp_hi);
+                printf("\n");
+            }
+        }
     }
     VRAM_MARK("factor bases + bitmaps");
     PIPE_CK(cudaMalloc(&d_two, (size_t)nbitword_alloc * 4));
@@ -2647,7 +4029,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         PIPE_CK(cudaMalloc(&d_gate, (size_t)((nbitword_alloc +
                            (1u << cfg->fill_gate_shift) - 1) >>
                            cfg->fill_gate_shift) * 4));
-    PIPE_CK(cudaMalloc(&d_n, 4));
+    PIPE_CK(cudaMalloc(&d_n, 8));   /* {survivors, row-0 points dropped} */
     PIPE_CK(cudaMalloc(&d_pre, 8));
     /* Untimed warm-up, n = 0 so it touches nothing. Everything above this line
      * is cudaMalloc/cudaMemcpy, so without it k_transform is the first kernel
@@ -2666,7 +4048,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         cfg->logI, cfg->J, 1, 0, 0, 1, S1.d_nproj, S1.d_nlost, S1.walk_cur);
     PIPE_CK(cudaDeviceSynchronize());
     PIPE_CK(cudaGetLastError());
-    if (pipe_td_init(&C, fbs1, fbs0, POLY, nbitword_alloc)) { rc = -1; goto done; }
+    if (pipe_td_init(&C, fbs1, fbs0, POLY, nbitword_alloc, cfg->logI)) { rc = -1; goto done; }
     VRAM_MARK("trial division context");
     /* The cross-q cofactor queue. Per-q the candidate count is ~1,956, which
      * would run the rho kernel at 3% occupancy; the queue accumulates across
@@ -2676,24 +4058,65 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     if (cfg->cofactor && cofq_init(&Q, &QO, CQ_FLUSH,
                                    cfg->cof_meth0, cfg->cof_meth1,
                                    cfg->ecm_b1, cfg->ecm_b2, cfg->ecm_curves,
-                                   cfg->cof_limbs0, cfg->cof_limbs))
+                                   cfg->cof_abort_side,
+                                   cfg->cof_limbs0, cfg->cof_limbs,
+                                   cfg->cof_mixed))
         { rc = -1; goto done; }
     if (cfg->cofactor) VRAM_MARK("cofactor queue");
-    if (cfg->cofactor && cfg->cof_async) {
-        int plo = 0, phi = 0, irc;
+    if (cof_async) {
+        int irc;
+        /* The second set is a whole CQ_FLUSH queue -- 0.15 GB on a C194 at
+         * logI 16, which is 2.5% of a 6 GB card. Tried rather than predicted,
+         * as every optional memory-hungry path here is: cofq_init frees what
+         * it got on failure, so a short card lands back on the inline flush
+         * with nothing leaked. A DEFAULT degrades and an explicit flag
+         * refuses -- an operator who passed --cof-async and got the serial
+         * flush would quote the timings as overlapped. */
         g_cofq_quiet = 1;
         irc = cofq_init(&A.spare, &A.spare_out, CQ_FLUSH,
                         cfg->cof_meth0, cfg->cof_meth1,
                         cfg->ecm_b1, cfg->ecm_b2, cfg->ecm_curves,
-                        cfg->cof_limbs0, cfg->cof_limbs);
+                        cfg->cof_abort_side,
+                        cfg->cof_limbs0, cfg->cof_limbs,
+                        cfg->cof_mixed);
         g_cofq_quiet = 0;
-        if (irc) { rc = -1; goto done; }
+#ifdef PIPE_COF_ASYNC_NO_SPARE
+        /* Gate hook: `make DEFS=-DPIPE_COF_ASYNC_NO_SPARE`. No card within
+         * reach is short of 0.15 GB, and a fallback that has never run is not
+         * a fallback -- the two branches below disagree about whether the
+         * band continues, which is exactly the kind of thing that is wrong
+         * until it is executed. Compile-time, so it cannot reach a shipping
+         * binary, and a DEFS build is marked PRICING and refuses --relations
+         * in any case. Zeroed after the free so teardown skips it. */
+        if (!irc) {
+            cofq_free(&A.spare, &A.spare_out);
+            memset(&A.spare, 0, sizeof A.spare);
+            memset(&A.spare_out, 0, sizeof A.spare_out);
+        }
+        irc = -1;
+#endif
+        if (irc) {
+            if (cfg->cof_async_set) {
+                fprintf(stderr, "--cof-async: the second cofactor queue does"
+                        " not fit; rerun without it to flush inline\n");
+                rc = -1; goto done;
+            }
+            printf("  cofactor queue: inline -- the second buffer set does not"
+                   " fit (--no-cof-async to silence this)\n");
+            cof_async = 0;
+        }
+    }
+    if (cof_async) {
+        int plo = 0, phi = 0;
         /* Lowest priority, so the q loop's own kernels win any SM a flush
          * frees -- what glas does with its ECM stream. The legacy stream the
          * loop runs on is itself at the default (lowest) priority today, so
          * on current parts this ties rather than yields. */
         PIPE_CK(cudaDeviceGetStreamPriorityRange(&plo, &phi));
-        PIPE_CK(cudaStreamCreateWithPriority(&g_cof_stream,
+        /* NON-BLOCKING is load-bearing: a blocking stream synchronises
+         * implicitly with the legacy default stream the q loop sieves on,
+         * which is the overlap this whole flag exists to create. */
+        PIPE_CK(cudaStreamCreateWithPriority(&A.stream,
                                              cudaStreamNonBlocking, plo));
         VRAM_MARK("cofactor queue, second buffer set");
         printf("  cofactor queue: async, double-buffered (--no-cof-async: inline)\n");
@@ -2727,13 +4150,21 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         const size_t need2 = need + (size_t)nregion_alloc * 4 + 4;
         size_t f2 = 0, t2 = 0;
         PIPE_CK(cudaMemGetInfo(&f2, &t2));
-        if (need2 + PIPE_VRAM_MARGIN > f2) {
+        /* Under --instances, hold back the siblings not yet set up, as the
+         * granted-or-dropped options below do. vram_model.h prices this
+         * second workspace in EVERY instance's footprint, so without the
+         * reserve instance 0 takes it out of instance 1's share and what
+         * instance 1 fails on is a required array. Refusing here instead
+         * says which flag to drop. */
+        const size_t reserve = pipe_inst_reserve();
+        if (need2 + PIPE_VRAM_MARGIN + reserve > f2) {
             fprintf(stderr,
                     "  pipeline: --fill-concurrent needs a second bucket array"
                     " + cursors of %.2f GB and only %.2f GB is free after"
-                    " setup.\n"
+                    " setup%s.\n"
                     "  Drop the flag, or lower the area (J, then logI).\n",
-                    need2 / 1073741824.0, f2 / 1073741824.0);
+                    need2 / 1073741824.0, f2 / 1073741824.0,
+                    reserve ? " and the other instances' share" : "");
             rc = -1;
             goto done;
         }
@@ -2749,36 +4180,6 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                " subtracts the overlap\n");
         VRAM_MARK("second bucket array");
     }
-    /* The SERIAL arm's second bucket array, when VRAM allows (default on,
-     * --no-dual-bucket). Side 0 then fills its own array instead of
-     * overwriting side 1's, so side 1's records are still resident at trial
-     * division and k_resieve_bucket covers both sides instead of side 1
-     * re-walking every lattice (measured under --fill-concurrent: resieve
-     * 28.8 -> 21.9 ms/q, RTX 4090). Same launches, same stream, same caps --
-     * the relations cannot change. Optional, so never fatal: a card without
-     * the room (margin max(1 GiB, 10%), since a volunteer's card may also be
-     * driving a display) keeps the one shared array exactly as before. */
-    if (!concurrent && cfg->bucket_resieve && cfg->dual_bucket &&
-        cfg->log_region <= (int)FINE_SHIFT) {
-        const size_t need2 = need + (size_t)nregion_alloc * 4 + 4;
-        size_t f2 = 0, t2 = 0;
-        PIPE_CK(cudaMemGetInfo(&f2, &t2));
-        const size_t gib = (size_t)1 << 30;
-        const size_t margin = t2 / 10 > gib ? t2 / 10 : gib;
-        if (need2 + margin + pipe_inst_reserve() <= f2) {
-            PIPE_CK(cudaMalloc(&d_bucket_c, need));
-            PIPE_CK(cudaMalloc(&d_cursor_c, (size_t)nregion_alloc * 4));
-            PIPE_CK(cudaMalloc(&d_overflow_c, 4));
-            dual = 1;
-            printf("  second bucket array (%.2f GB): side 1's records kept for"
-                   " the bucket resieve\n", need / 1073741824.0);
-            VRAM_MARK("second bucket array (serial)");
-        } else {
-            printf("  one bucket array: %.2f GB free is short of a second"
-                   " (%.2f GB + margin); side 1 resieves by walking\n",
-                   f2 / 1073741824.0, need2 / 1073741824.0);
-        }
-    }
     /* --q-pipeline's admission check, after every other allocation for the
      * same reason as --fill-concurrent's above: free memory is only real once
      * the factor bases, TD context and cofactor queue are resident.
@@ -2787,14 +4188,14 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * this q's resieve still reads it: plat for every bucketed entry and
      * rowrt for the row tier. On a slabbed plan, where the next SLAB is also
      * sieved under this slab's TD, a third walk-cursor buffer per entry
-     * (walk_spare; see pside_rotate_walk). NOT another bucket array: the
-     * next q's fills reuse this q's one or two, and pipe_td_perq issues them
-     * only after both sides' bucket resieve has recorded C.ev[14] (st_sv
-     * waits on it), so a fill never overwrites records still being read.
+     * (walk_spare; see pside_rotate_walk). NOT a second bucket array --
+     * sieves stay ordered on one stream, so the next fill starts only after
+     * this apply is done with the buckets.
      *
      * Under --instances the siblings still to set up are held back
-     * (pipe_inst_reserve), as for the second bucket array above; their
-     * modelled footprint already prices this transform set.
+     * (pipe_inst_reserve); their modelled footprint already prices this
+     * transform set, so the first instance to reach here cannot take what a
+     * sibling needs to start at all.
      *
      * SINGLE-QUEUED, NOT REFUSED, when it does not fit: the flag asks for a
      * speed-up, and a job that runs today must keep running. The banner and
@@ -2804,7 +4205,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         size_t extra = 0;
         for (int side = 0; side < 2; side++) {
             const pside_t *S = side ? &S1 : &S0;
-            extra += (size_t)S->nfb * sizeof(plat_t) + (size_t)S->nrow * 4;
+            extra += (size_t)S->nfb * sizeof(plat_t) + (size_t)S->nrow_fill * 4;
             if (SLABBED) extra += (size_t)S->nfb * sizeof(uint64_t);
         }
         /* bench_main refuses these combinations on the command line; a caller
@@ -2832,8 +4233,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             for (int side = 0; side < 2 && e == cudaSuccess; side++) {
                 pside_t *S = side ? &S1 : &S0;
                 e = cudaMalloc(&S->plat_alt, (size_t)S->nfb * sizeof(plat_t));
-                if (e == cudaSuccess && S->nrow)
-                    e = cudaMalloc(&S->rowrt_alt, (size_t)S->nrow * 4);
+                if (e == cudaSuccess && S->nrow_fill)
+                    e = cudaMalloc(&S->rowrt_alt, (size_t)S->nrow_fill * 4);
                 if (e == cudaSuccess && SLABBED)
                     e = cudaMalloc(&S->walk_spare,
                                    (size_t)S->nfb * sizeof(uint64_t));
@@ -2858,6 +4259,15 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             runlog_note("q-pipeline", "single-queued: %s", why);
         } else {
             qpipe = 1;
+            /* Under --q-pipeline, cap k_resieve_scatter_coarse to 2 blocks/SM
+             * (64 KB SMEM) so k_apply_sparse (~32 KB SMEM, 512 threads) can
+             * co-reside on every SM instead of stalling behind 3-block resieve
+             * waves (row 68). Single-queued keeps full occupancy. */
+            if (C.rs_nsm > 0) {
+                const int cap2 = C.rs_nsm * 2;
+                if (C.rs_blocks[0] > cap2) C.rs_blocks[0] = cap2;
+                if (C.rs_blocks[1] > cap2) C.rs_blocks[1] = cap2;
+            }
             if (SLABBED)
                 printf("  --q-pipeline: each slab's sieve under the previous"
                        " slab's trial division, across q too; a second"
@@ -2872,12 +4282,458 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             runlog_note("q-pipeline", "%s, +%.2f GB",
                         SLABBED ? "slabs and q overlapped" : "two q in flight",
                         extra / 1073741824.0);
+            if (!cfg->td_ahead)
+                printf("  --no-td-ahead: trial division's record pass and"
+                       " enqueue wait for the host's count\n");
             VRAM_MARK("q-pipeline transform set");
         }
     } else {
         runlog_note("q-pipeline", "off");
     }
+    /* --fill-ahead: a second bucket array, cursors and overflow word, a
+     * stream and six events. One slab per q only: a slabbed q's later slabs
+     * would need the walk cursors and per-q tables the ahead fill's q has
+     * already moved on (finding 120's lead 1b, the same obstacle). Off, not
+     * refused, when it cannot run, like --q-pipeline. */
+    if (cfg->fill_ahead) {
+        char why[160] = "";
+        /* the second bucket array, and a third transform set per side */
+        size_t extra = need + (size_t)nregion_alloc * 4 + 4;
+        for (int side = 0; side < 2; side++) {
+            const pside_t *S = side ? &S1 : &S0;
+            extra += (size_t)S->nfb * sizeof(plat_t) + (size_t)S->nrow_fill * 4;
+        }
+        if (!qpipe) {
+            snprintf(why, sizeof why, "the pipeline is single-queued");
+        } else if (SLABBED) {
+            snprintf(why, sizeof why, "this plan has several slabs per q");
+        } else {
+            size_t f4 = 0, t4 = 0;
+            PIPE_CK(cudaMemGetInfo(&f4, &t4));
+            const size_t reserve = pipe_inst_reserve();
+            if (extra + PIPE_VRAM_MARGIN + reserve > f4)
+                snprintf(why, sizeof why, "it needs %.2f GB more and %.2f GB"
+                         " is free%s", extra / 1073741824.0, f4 / 1073741824.0,
+                         reserve ? " after the other instances' share" : "");
+        }
+        if (!why[0]) {
+            cudaError_t e = cudaMalloc(&d_bucket_fa, need);
+            if (e == cudaSuccess) e = cudaMalloc(&d_cursor_fa, (size_t)nregion_alloc * 4);
+            if (e == cudaSuccess) e = cudaMalloc(&d_overflow_fa, 4);
+            if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&st_fa, cudaStreamNonBlocking);
+            if (e == cudaSuccess) {
+                int pri_least = 0, pri_greatest = 0;
+                e = cudaDeviceGetStreamPriorityRange(&pri_least, &pri_greatest);
+                if (e == cudaSuccess)
+                    e = cudaStreamCreateWithPriority(&st_rs, cudaStreamNonBlocking,
+                                                     pri_greatest);
+            }
+            for (int w = 0; w < 2 && e == cudaSuccess; w++) {
+                e = cudaEventCreate(&fa_t0[w]);
+                if (e == cudaSuccess) e = cudaEventCreate(&fa_t1[w]);
+                if (e == cudaSuccess)
+                    e = cudaEventCreateWithFlags(&ws_free[w], cudaEventDisableTiming);
+            }
+            for (int side = 0; side < 2 && e == cudaSuccess; side++) {
+                pside_t *S = side ? &S1 : &S0;
+                S->xplat[0] = S->plat;   S->xplat[1] = S->plat_alt;
+                S->xrowrt[0] = S->rowrt; S->xrowrt[1] = S->rowrt_alt;
+                S->xev0[0] = S->ev[0];   S->xev4[0] = S->ev[4];
+                e = cudaMalloc(&S->xplat[2], (size_t)S->nfb * sizeof(plat_t));
+                if (e == cudaSuccess && S->nrow_fill)
+                    e = cudaMalloc(&S->xrowrt[2], (size_t)S->nrow_fill * 4);
+                for (int t = 1; t < 3 && e == cudaSuccess; t++) {
+                    e = cudaEventCreate(&S->xev0[t]);
+                    if (e == cudaSuccess) e = cudaEventCreate(&S->xev4[t]);
+                }
+            }
+            if (e != cudaSuccess) {
+                /* Undo the partial set, as --q-pipeline's fallback above
+                 * does: the band runs without it, and a stream left in
+                 * st_fa would still take every k_transform */
+                cudaGetLastError();
+                pside_release_sets(&S1); pside_release_sets(&S0);
+                cudaFree(d_bucket_fa);   d_bucket_fa = NULL;
+                cudaFree(d_cursor_fa);   d_cursor_fa = NULL;
+                cudaFree(d_overflow_fa); d_overflow_fa = NULL;
+                if (st_fa) { cudaStreamDestroy(st_fa); st_fa = 0; }
+                if (st_rs) { cudaStreamDestroy(st_rs); st_rs = 0; }
+                for (int w = 0; w < 2; w++) {
+                    if (fa_t0[w]) { cudaEventDestroy(fa_t0[w]); fa_t0[w] = NULL; }
+                    if (fa_t1[w]) { cudaEventDestroy(fa_t1[w]); fa_t1[w] = NULL; }
+                    if (ws_free[w]) { cudaEventDestroy(ws_free[w]); ws_free[w] = NULL; }
+                }
+                snprintf(why, sizeof why, "allocating it failed (%s)",
+                         cudaGetErrorString(e));
+            }
+        }
+        if (why[0]) {
+            printf("  --fill-ahead: off, because %s\n", why);
+            runlog_note("fill-ahead", "off: %s", why);
+        } else {
+            fa = 1;
+            printf("  --fill-ahead: the q after next prepared during this q's TD,"
+                   " its transforms and side-1 fill beside the next q's sieve;"
+                   " a second bucket array and a third transform set (%.2f GB)\n",
+                   extra / 1073741824.0);
+            runlog_note("fill-ahead", "on, +%.2f GB", extra / 1073741824.0);
+            VRAM_MARK("fill-ahead bucket array");
+        }
+    }
+    /* Confined 1-wave grid and dedicated work-stealing counter for slabbed
+     * gated side-0 fill (k_fill_s0_dyn). 8 blocks/SM x 128 threads on cards
+     * with >= 1536 threads/SM (67% occupancy, leaving 512 threads + 24K regs
+     * + 100 KB SMEM/SM free so stream-0 TD co-resides inside fill_s0); 4
+     * blocks/SM on 1024-thread SMs (Turing). Dedicated 4-byte counter so it
+     * never aliases TD's C.d_rs_next on stream 0. */
+    if constexpr (SLABBED) {
+        if (cfg->fill_s0_dyn && cfg->fill_gate && !concurrent) {
+            int s0_dev = 0, s0_nsm = 0, s0_maxthr = 0;
+            if (cudaGetDevice(&s0_dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&s0_nsm, cudaDevAttrMultiProcessorCount,
+                                       s0_dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&s0_maxthr, cudaDevAttrMaxThreadsPerMultiProcessor,
+                                       s0_dev) == cudaSuccess &&
+                s0_nsm > 0) {
+                if (cudaMalloc(&d_s0_next, 4) == cudaSuccess) {
+                    s0_grid = (uint32_t)s0_nsm * ((s0_maxthr >= 1536) ? 8u : 4u);
+                } else {
+                    cudaGetLastError();
+                    d_s0_next = NULL;
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
+    /* --resieve-scan (finding 118): side 0's fill stores each record's
+     * factor-base index at the record's own slot of an array laid out as the
+     * bucket array, so every record it stores has an index slot, and
+     * k_record_scan copies the pairs into a list that grows on demand. Half
+     * the bucket capacity a region, as it was, overflowed in 28 of 40 of
+     * 2,1147+'s slabs (its fullest side-0 regions hold 86% of a row's
+     * capacity); the row-class layout's saving pays for the full size
+     * (finding 132). --resieve-scan-cap N is a test knob: only a region's
+     * first N slots get an index, which drives the walk fallback as N slots
+     * a region did. Like --q-pipeline, OFF rather than refused when it does
+     * not fit: side 0 is then walked, as it always was.
+     *
+     * On slabbed gated side-0 fills with --fill-u2 (default), no row tier and
+     * unbounded index, free VRAM also upgrades the index allocation to 2x
+     * (interleaved uint2 {rec, fbi}, one 8-byte store per hit instead of two
+     * 4-byte stores). As an optional claim it always requires 2*PIPE_VRAM_MARGIN
+     * (matching --slab-fill-ahead below), plus --slab-fill-ahead's footprint
+     * and 16 MiB slack for alignment/small allocations when --slab-fill-ahead
+     * is enabled, so u2 can never crowd out --slab-fill-ahead or TD growth. */
+    if (cfg->resieve_scan) {
+        char why[160] = "";
+        rs_icap = cfg->resieve_scan_cap ? cfg->resieve_scan_cap : UINT32_MAX;
+        rs_pcap = cfg->resieve_scan_pairs ? cfg->resieve_scan_pairs : PIPE_RS_PAIRS_INIT;
+        size_t ineed = need;
+        const size_t pneed = (size_t)rs_pcap * 8 + 8;
+        /* both side-0 walk kernels have a uint2 form, so the kernel choice
+         * (--fill-s0-dyn, or its device fallback) does not enter */
+        const int can_s0_u2 = SLABBED && cfg->fill_u2 && rs_icap == UINT32_MAX &&
+                              S0.nrow_fill == 0;
+        const size_t u2_slack = 16u * 1024u * 1024u;
+        const size_t u2_reserve = (SLABBED && cfg->slab_fill_ahead > 0 && qpipe && !fa)
+            ? (need + (size_t)nregion_alloc * 4 + 4 + (size_t)S1.nfb * sizeof(uint64_t) +
+               u2_slack + 2 * (size_t)PIPE_VRAM_MARGIN)
+            : (2 * (size_t)PIPE_VRAM_MARGIN);
+        if (concurrent || !cfg->fill_gate) {
+            snprintf(why, sizeof why, "it needs the fill gate");
+        } else {
+            size_t f4 = 0, t4 = 0;
+            PIPE_CK(cudaMemGetInfo(&f4, &t4));
+            /* Hold back the siblings not yet set up, as --q-pipeline and the
+             * two --fill-ahead forms do. vram_model.h counts a granted
+             * --resieve-scan in EVERY instance's modelled footprint, so a
+             * check against raw free VRAM lets instance 0 grant itself one
+             * out of instance 1's share -- and what instance 1 then comes up
+             * short on is a REQUIRED array, so the band fails where the
+             * design intends this feature to switch itself off.
+             *
+             * The u2 upgrade spends VRAM too, so it is held to the same
+             * reserve: granting it out of a sibling's share fails that
+             * sibling on a required array exactly as a 1x grant would.
+             * u2_reserve is a different quantity -- the slack the upgrade
+             * itself needs -- and both apply. */
+            const size_t reserve = pipe_inst_reserve();
+            if (can_s0_u2 && 2 * need + pneed + u2_reserve + reserve <= f4) {
+                rs_u2 = 1;
+                ineed = 2 * need;
+            } else if (ineed + pneed + PIPE_VRAM_MARGIN + reserve > f4) {
+                snprintf(why, sizeof why, "it needs %.2f GB more and %.2f GB"
+                         " is free%s", (ineed + pneed) / 1073741824.0,
+                         f4 / 1073741824.0,
+                         reserve ? " after the other instances' share" : "");
+            }
+
+        }
+        if (!why[0]) {
+            /* as for --q-pipeline: a failure after the check passed falls
+             * back instead of failing the band. If a 2x interleaved attempt
+             * fails at any allocation (including rp_x/rp_p/d_rsc/events after
+             * d_ridx succeeded), free the partial set and retry once at 1x. */
+            cudaError_t e = cudaSuccess;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                e = cudaMalloc(&d_ridx, ineed);
+                if (e == cudaSuccess) e = cudaMalloc(&rp_x, (size_t)rs_pcap * 4);
+                if (e == cudaSuccess) e = cudaMalloc(&rp_p, (size_t)rs_pcap * 4);
+                if (e == cudaSuccess) e = cudaMalloc(&d_rsc, 8);
+                if (e == cudaSuccess) e = cudaEventCreate(&escan);
+                if (e == cudaSuccess) e = cudaEventCreate(&escan0);
+                if (e == cudaSuccess) break;
+                cudaGetLastError();
+                cudaFree(d_ridx); cudaFree(rp_x); cudaFree(rp_p); cudaFree(d_rsc);
+                d_ridx = rp_x = rp_p = d_rsc = NULL;
+                if (escan) { cudaEventDestroy(escan); escan = NULL; }
+                if (escan0) { cudaEventDestroy(escan0); escan0 = NULL; }
+                if (!rs_u2) break;
+                rs_u2 = 0;
+                ineed = need;
+            }
+            if (e != cudaSuccess)
+                snprintf(why, sizeof why, "allocating it failed (%s)",
+                         cudaGetErrorString(e));
+        }
+        if (why[0]) {
+            printf("  --resieve-scan: side 0 is walked, because %s\n", why);
+            runlog_note("resieve-scan", "off: %s", why);
+        } else {
+            char capped[80] = "";
+            rs_on = rs_granted = 1;
+            if (cfg->resieve_scan_cap)
+                snprintf(capped, sizeof capped, ", %u slots a region at most"
+                         " (--resieve-scan-cap)", rs_icap);
+            printf("  --resieve-scan: side 0 resieved from its own records;"
+                   " %s%s, %.2f GB, pair list %u\n",
+                   rs_u2 ? "interleaved record+index array"
+                         : "index in the bucket array's layout",
+                   capped, ineed / 1073741824.0, rs_pcap);
+            runlog_note("resieve-scan", "on, %s%s, +%.2f GB",
+                        rs_u2 ? "interleaved record+index" : "index as the buckets",
+                        capped, (ineed + pneed) / 1073741824.0);
+            VRAM_MARK(rs_u2 ? "side-0 record+index (uint2)" : "side-0 record index");
+        }
+    } else {
+        runlog_note("resieve-scan", "off");
+    }
+    /* --slab-fill-ahead: a second bucket array, its cursors and overflow
+     * word, a fourth side-1 walk-cursor buffer, a stream of the greatest
+     * priority and two pairs of timing events. After --resieve-scan, so the
+     * options already measured keep their claim on the memory. Off, not
+     * refused, when it cannot run, like --fill-ahead. It asks for twice the
+     * usual margin: what is allocated after it (trial division's buffers grow
+     * at the first q, fatally if that fails) has only the margin left, and an
+     * optional claim should not be what takes it. That growth was 0.03 GB at
+     * I16 on the NFS@Home job, against 0.5 GB of margin.
+     *
+     * Its grid: SLAB_FILL_BLOCKS_DEFAULT per SLAB_FILL_DEFAULT_SMS SMs, scaled
+     * by this card's count, since it is a count of slots per SM (finding 160);
+     * --slab-fill-blocks overrides. */
+    if (cfg->slab_fill_ahead > 0) {
+        char why[160] = "";
+        const size_t extra = need + (size_t)nregion_alloc * 4 + 4 +
+                             (size_t)S1.nfb * sizeof(uint64_t);
+        int sdev = 0, nsm = 0;
+        if (!SLABBED) {
+            snprintf(why, sizeof why, "this plan has one slab per q (that is"
+                     " --fill-ahead's)");
+        } else if (!qpipe) {
+            snprintf(why, sizeof why, "the pipeline is single-queued");
+        } else if (fa) {
+            /* never: --fill-ahead is one slab's. Kept as a check, because
+             * issue_side1 and the record scan's stream assume it (below). */
+            snprintf(why, sizeof why, "--fill-ahead is on too (internal)");
+        } else if (cudaGetDevice(&sdev) != cudaSuccess ||
+                   cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount,
+                                          sdev) != cudaSuccess || nsm <= 0) {
+            cudaGetLastError();
+            snprintf(why, sizeof why, "the card's SM count could not be read");
+        } else {
+            size_t f5 = 0, t5 = 0;
+            PIPE_CK(cudaMemGetInfo(&f5, &t5));
+            const size_t reserve = pipe_inst_reserve();
+            if (extra + 2 * (size_t)PIPE_VRAM_MARGIN + reserve > f5)
+                snprintf(why, sizeof why, "it needs %.2f GB more, with twice the"
+                         " usual margin, and %.2f GB is free%s",
+                         extra / 1073741824.0, f5 / 1073741824.0,
+                         reserve ? " after the other instances' share" : "");
+        }
+        if (!why[0]) {
+            /* as for --q-pipeline: a failure after the check passed falls
+             * back instead of failing the band */
+            cudaError_t e = cudaMalloc(&d_bucket_fa, need);
+            if (e == cudaSuccess) e = cudaMalloc(&d_cursor_fa, (size_t)nregion_alloc * 4);
+            if (e == cudaSuccess) e = cudaMalloc(&d_overflow_fa, 4);
+            if (e == cudaSuccess)
+                e = cudaMalloc(&S1.walk_x, (size_t)S1.nfb * sizeof(uint64_t));
+            if (e == cudaSuccess) {
+                int pri_least = 0, pri_greatest = 0;
+                e = cudaDeviceGetStreamPriorityRange(&pri_least, &pri_greatest);
+                if (e == cudaSuccess)
+                    e = cudaStreamCreateWithPriority(&st_sfa, cudaStreamNonBlocking,
+                                                     pri_greatest);
+            }
+            for (int w = 0; w < 2 && e == cudaSuccess; w++) {
+                e = cudaEventCreate(&fa_t0[w]);
+                if (e == cudaSuccess) e = cudaEventCreate(&fa_t1[w]);
+            }
+            if (e == cudaSuccess) e = cudaEventCreate(&sfa_tr0);
+            if (e == cudaSuccess) e = cudaEventCreate(&sfa_tr1);
+            if (e != cudaSuccess) {
+                cudaGetLastError();
+                cudaFree(d_bucket_fa);   d_bucket_fa = NULL;
+                cudaFree(d_cursor_fa);   d_cursor_fa = NULL;
+                cudaFree(d_overflow_fa); d_overflow_fa = NULL;
+                cudaFree(S1.walk_x);     S1.walk_x = NULL;
+                if (st_sfa) { cudaStreamDestroy(st_sfa); st_sfa = 0; }
+                for (int w = 0; w < 2; w++) {
+                    if (fa_t0[w]) { cudaEventDestroy(fa_t0[w]); fa_t0[w] = NULL; }
+                    if (fa_t1[w]) { cudaEventDestroy(fa_t1[w]); fa_t1[w] = NULL; }
+                }
+                if (sfa_tr0) { cudaEventDestroy(sfa_tr0); sfa_tr0 = NULL; }
+                if (sfa_tr1) { cudaEventDestroy(sfa_tr1); sfa_tr1 = NULL; }
+                snprintf(why, sizeof why, "allocating it failed (%s)",
+                         cudaGetErrorString(e));
+            }
+        }
+        if (why[0]) {
+            printf("  --slab-fill-ahead: off, because %s%s\n", why,
+                   cfg->slab_fill_saved ? "; saved setting" : "");
+            runlog_note("slab-fill-ahead", "off: %s%s", why,
+                        cfg->slab_fill_saved ? "; saved setting" : "");
+        } else {
+            sfa = 1;
+            sfa_blocks = cfg->slab_fill_blocks ? cfg->slab_fill_blocks
+                : (int)(((long long)SLAB_FILL_BLOCKS_DEFAULT * nsm +
+                         SLAB_FILL_DEFAULT_SMS / 2) / SLAB_FILL_DEFAULT_SMS);
+            if (sfa_blocks < 1) sfa_blocks = 1;
+            printf("  --slab-fill-ahead: each later slab's side-1 fill beside the"
+                   " previous slab's side-1 apply, and the next q's side-1"
+                   " transform and slab-0 fill beside this q's last,"
+                   " %d x %d at the greatest"
+                   " priority%s; a second bucket array and a fourth side-1"
+                   " walk-cursor buffer (%.2f GB)%s\n", sfa_blocks,
+                   FILL_THREADS_DEFAULT,
+                   !cfg->slab_fill_blocks ? "" :
+                   cfg->slab_fill_saved ? " [tuned]" : " [--slab-fill-blocks]",
+                   extra / 1073741824.0,
+                   cfg->slab_fill_default ? "; this card's default" :
+                   cfg->slab_fill_saved ? "; saved setting" : "");
+            if (cfg->fill_rows)
+                printf("  --slab-fill-ahead: the row tier (--fill-rows %d) runs at"
+                       " its own full grid in the ahead fill, not confined; not"
+                       " timed\n", cfg->fill_rows);
+            runlog_note("slab-fill-ahead", "on%s, %d x %d on %d SMs, +%.2f GB",
+                        cfg->slab_fill_default ? " (this card's default)" :
+                        cfg->slab_fill_saved ? " (saved setting)" : "",
+                        sfa_blocks, FILL_THREADS_DEFAULT, nsm,
+                        extra / 1073741824.0);
+            VRAM_MARK("slab fill-ahead bucket array");
+        }
+    } else if (cfg->slab_fill_default && SLABBED && qpipe) {
+        /* where it could run: say why it does not, and how to try it */
+        printf("  --slab-fill-ahead: off, this card's default: on by default"
+               " only on sm_120 (Blackwell) with no row tier, where it was"
+               " timed; --slab-fill-ahead to use it, bench/tune.sh to time"
+               " it\n");
+        runlog_note("slab-fill-ahead", "off: this card's default");
+    } else if (cfg->slab_fill_saved && SLABBED && qpipe) {
+        printf("  --slab-fill-ahead: off (saved setting)\n");
+        runlog_note("slab-fill-ahead", "off (saved setting)");
+    } else {
+        runlog_note("slab-fill-ahead", "off");
+    }
 #undef VRAM_MARK
+    /* --sym: room to keep one leader's algebraic sieve for its orbit.
+     *
+     * Taken last, out of what is left after every other grant, and DROPPED
+     * rather than fatal if it does not fit -- the band then sieves every q in
+     * full, which is the same band, only slower.  The overlap options are
+     * refused rather than worked around: each of them issues side 1 for a
+     * DIFFERENT q than the slab loop is on, and a follower's side 1 must not
+     * be issued at all.  bench_main turns them off when --sym is in play, so
+     * reaching here with one on is an internal error, not a user error. */
+    if (cfg->sym && cfg->sym_have && cfg->sq_side == 1) {
+        if (fa || sfa || concurrent) {
+            fprintf(stderr, "  internal error: --sym with --fill-ahead,"
+                    " --slab-fill-ahead or --fill-concurrent still on\n");
+            rc = -1;
+            goto done;
+        }
+        {
+            const uint32_t ns = slab_plan->nslab;
+            size_t words = 0, wneed = 0, f6 = 0, t6 = 0;
+            sym_soff = (uint32_t *)calloc(ns, sizeof(uint32_t));
+            sym_nsurv = (uint32_t *)calloc(ns, sizeof(uint32_t));
+            if (!sym_soff || !sym_nsurv) { rc = -1; goto done; }
+            for (uint32_t sl = 0; sl < ns; sl++) {
+                sym_soff[sl] = (uint32_t)words;
+                words += (size_t)(I * slab_rows_at(slab_plan, cfg->J, sl)) >> 5;
+            }
+            /* Only a slabbed plan needs the cursors, and only a MULTI-slab
+             * one: at one slab nothing rotates S1.walk_cur between the
+             * leader's fill and the follower's resieve -- the fill writes
+             * walk_next, and a follower skips both pside_swap_alt and
+             * pside_rotate_walk -- so S1 still holds the leader's cursors.
+             * Above one slab it does not: S1.walk_cur has been rotated to the
+             * last slab's, and each slab needs the cursors IT started from. */
+            if (SLABBED && ns > 1)
+                wneed = (size_t)ns * S1.nfb * sizeof(uint64_t);
+            if (cudaMemGetInfo(&f6, &t6) != cudaSuccess) {
+                cudaGetLastError();
+                f6 = 0;
+            }
+            const size_t need6 = words * 4 + wneed;
+            if (need6 + PIPE_VRAM_MARGIN + pipe_inst_reserve() > f6) {
+                printf("  --sym: off, because keeping one orbit's algebraic"
+                       " sieve needs %.2f GB and %.2f GB is free\n",
+                       need6 / 1073741824.0, f6 / 1073741824.0);
+                runlog_note("sym", "off: needs %.2f GB, %.2f GB free",
+                            need6 / 1073741824.0, f6 / 1073741824.0);
+            } else {
+                cudaError_t e = cudaMalloc(&sym_surv, words * 4);
+                if (e == cudaSuccess && wneed)
+                    e = cudaMalloc(&sym_walk, wneed);
+                if (e != cudaSuccess) {
+                    cudaGetLastError();
+                    cudaFree(sym_surv); sym_surv = NULL;
+                    cudaFree(sym_walk); sym_walk = NULL;
+                    printf("  --sym: off, because allocating %.2f GB failed"
+                           " (%s)\n", need6 / 1073741824.0, cudaGetErrorString(e));
+                    runlog_note("sym", "off: allocation failed");
+                } else {
+                    sym_on = 1;
+                    printf("  --sym: %s algebraic polynomial -- one algebraic"
+                           " sieve per orbit of special-q, %.2f GB\n",
+                           sym_name(cfg->sym_have), need6 / 1073741824.0);
+                    printf("  --sym: a follower is sieved on the leader's basis"
+                           " MAPPED, so this band's (a,b) are not those of a"
+                           " --no-sym run\n");
+                    runlog_note("sym", "on: %s, %.2f GB, %u slab(s)",
+                                sym_name(cfg->sym_have), need6 / 1073741824.0, ns);
+                    /* Said out loud, because the band report of a control run
+                     * reads "0 shared, N leader(s), M not shared" -- which is
+                     * also what a BROKEN --sym run would report, and the two
+                     * must not be confusable in a log. */
+                    if (!cfg->sym_reuse) {
+                        printf("  --sym-no-reuse: the control -- orbits grouped"
+                               " and bases mapped as --sym does, but every"
+                               " special-q sieved in full\n");
+                        runlog_note("sym", "no-reuse: control, nothing shared");
+                    }
+                }
+            }
+        }
+    } else if (cfg->sym_have && cfg->sq_side != 1) {
+        printf("  --sym: off, because the special-q is on side %d and the"
+               " symmetry is the algebraic polynomial's\n", cfg->sq_side);
+        runlog_note("sym", "off: special-q not on side 1");
+    } else if (cfg->sym_have) {
+        runlog_note("sym", "off (--no-sym)");
+    }
     /* Name the fill knobs in the banner: a knob the log does not show is one
      * a reader cannot prove was live. */
     if (cfg->fill_rows)
@@ -2885,12 +4741,136 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                " side 0: %u), %s\n", cfg->fill_rows, cfg->fill_rows,
                S1.nrow, S0.nrow,
                cfg->fill_row_bands ? "fixed row bands" : "auto row bands");
+    if (!cfg->fill_merge) {
+        runlog_note("fill-merge", "off");
+    } else if (SLABBED) {
+        printf("  --fill-merge: off, because this plan has several slabs per q\n");
+        runlog_note("fill-merge", "off: several slabs per q");
+    } else {
+        char who[2][80];
+        for (int side = 0; side < 2; side++) {
+            const pside_t *S = side ? &S1 : &S0;
+            const fill_merge_grid_t g = pipe_fill_merge_grid(cfg, S->nrow_fill,
+                    pipe_row_bands(cfg, slab_plan->jmax), fblocks, fthreads);
+            if (pipe_fill_one_launch<SLABBED>(cfg, S->nrow_fill, S->nfb))
+                snprintf(who[side], sizeof who[side],
+                         "one launch of %u+%u blocks x %u, %u row entries",
+                         g.rblocks, g.fwalk, g.bt, S->nrow_fill);
+            else
+                snprintf(who[side], sizeof who[side], "two launches");
+        }
+        printf("  --fill-merge: q < %d*I by row; side 1: %s; side 0: %s\n",
+               pipe_fill_merge_cut(cfg), who[1], who[0]);
+        runlog_note("fill-merge", "rows<%d*I side1: %s; side0: %s",
+                    pipe_fill_merge_cut(cfg), who[1], who[0]);
+    }
+    {
+        const int skip57 = pipe_fill_skip57<SLABBED>(cfg);
+        if (skip57)
+            printf("  --fill-skip57: fill also drops positions where 5 or 7 divides both i and j\n");
+        runlog_note("fill-skip57", "%s", skip57 ? "on" : "off");
+    }
     if (cfg->resieve_rows)
         printf("  --resieve-rows: the same tier is resieved by row\n");
     if (cfg->fill_gate)
         printf("  --fill-gate: side 0 stores fill records only under side 1's"
-               " survivors, 1 gate bit per %u positions\n",
-               1u << cfg->fill_gate_shift);
+               " survivors, 1 gate bit per %u positions%s\n",
+               1u << cfg->fill_gate_shift,
+               cfg->fill_gate_shift_default ? ", this card's default" : "");
+    s0_dyn = SLABBED && cfg->fill_s0_dyn && cfg->fill_gate && !concurrent &&
+             s0_grid != 0 && d_s0_next != NULL &&
+             (!rs_on || rs_icap == UINT32_MAX);
+    if constexpr (SLABBED) {
+        if (s0_dyn) {
+            printf("  --fill-s0-dyn: slabbed gated side-0 fill runs k_fill_s0_dyn"
+                   " (%u x %d, ignoring --fill-blocks/--fill-threads%s)\n",
+                   s0_grid, FILL_S0_THREADS,
+                   rs_u2 ? ", interleaved uint2 records"
+                   : (rs_on && !cfg->fill_u2) ? ", separate record and index arrays (--no-fill-u2)"
+                   : "");
+            runlog_note("fill-s0", "k_fill_s0_dyn %u x %d%s",
+                        s0_grid, FILL_S0_THREADS,
+                        rs_u2 ? ", uint2"
+                        : (rs_on && !cfg->fill_u2) ? ", no uint2 (--no-fill-u2)"
+                        : "");
+        } else if (cfg->fill_gate && !concurrent) {
+            const char *why_s0 = !cfg->fill_s0_dyn
+                                   ? (cfg->fill_s0_dyn_default ? "this card's default"
+                                                               : "--no-fill-s0-dyn")
+                               : (rs_on && rs_icap != UINT32_MAX) ? "--resieve-scan-cap"
+                               : "device query/alloc fallback";
+            printf("  --fill-s0-dyn: off (%s); side-0 fill runs k_fill_atomic"
+                   " (%d x %d%s)\n", why_s0, fblocks, fthreads,
+                   rs_u2 ? ", interleaved uint2 records"
+                   : (rs_on && !cfg->fill_u2) ? ", separate record and index arrays (--no-fill-u2)"
+                   : "");
+            runlog_note("fill-s0", "k_fill_atomic %d x %d (%s)%s",
+                        fblocks, fthreads, why_s0,
+                        rs_u2 ? ", uint2"
+                        : (rs_on && !cfg->fill_u2) ? ", no uint2 (--no-fill-u2)"
+                        : "");
+        } else {
+            runlog_note("fill-s0", "k_fill_atomic %d x %d (ungated)",
+                        fblocks, fthreads);
+        }
+    } else {
+        runlog_note("fill-s0", "unslabbed");
+    }
+    if (cfg->norm_mode == NORM_INTERP)
+        printf("  --norm interp: side 1's apply uses guarded 128-cell quadratic"
+               " log-norm interpolation (approximate; exact Horner fallback on"
+               " steep/sign-change spans%s)\n",
+               cfg->norm_mode_default ? "; this card's default" : "");
+    else if (cfg->norm_mode_default) {
+        const uint32_t athr = (uint32_t)(cfg->apply_threads ? cfg->apply_threads : 512);
+        if (!norm_interp_shape_ok(cfg->logI, cfg->log_region, athr))
+            printf("  --norm horner: side 1's apply uses exact per-position Horner"
+                   " log norm (default interp needs --region in 7..logI and"
+                   " 64..960 words/warp in multiples of 64)\n");
+        else
+            printf("  --norm horner: side 1's apply uses exact per-position Horner"
+                   " log norm (this card's default; --norm interp is on by"
+                   " default only on sm_86, sm_89 and sm_120, where it was"
+                   " timed)\n");
+    } else {
+        printf("  --norm horner: side 1's apply uses exact per-position Horner"
+               " log norm\n");
+    }
+    if (cfg->norm_gate)
+        printf("  --norm-gate: side 0's apply computes the log norm only under"
+               " side 1's survivors\n");
+    if (cfg->sparse_apply)
+        printf("  --sparse-apply: side 0's apply compacts side 1's survivors"
+               " row-wide (%s%s)\n",
+               cfg->sparse_apply_rows == 1 ? "1 row/block"
+               : cfg->sparse_apply_rows == 2 ? "2 rows/block"
+               : "auto 2-row/1-row/dense",
+               cfg->sparse_apply_default ? "; this card's default" : "");
+    else if (cfg->sparse_apply_default && cfg->norm_gate) {
+        const int athr = cfg->apply_threads ? cfg->apply_threads : 512;
+        if (cfg->logI < SPARSE_APPLY_LOGI_MIN || cfg->logI > SPARSE_APPLY_LOGI_MAX ||
+            cfg->log_region < SPARSE_APPLY_REGION_MIN || cfg->log_region > cfg->logI ||
+            athr != 512)
+            printf("  --sparse-apply: off (needs logI in %d..%d, --region in"
+                   " %d..logI, and --apply-threads 512)\n",
+                   SPARSE_APPLY_LOGI_MIN, SPARSE_APPLY_LOGI_MAX,
+                   SPARSE_APPLY_REGION_MIN);
+        else
+            printf("  --sparse-apply: off, this card's default: on by default"
+                   " only on sm_86 (Ampere), sm_89 (Ada) and sm_120 (Blackwell),"
+                   " where it was timed; --sparse-apply to use it\n");
+    }
+    if (cfg->small_sieve) {
+        printf("  --tiny-fold: %s\n", cfg->tiny_fold
+               ? "small-sieve moduli that are powers of two <= 32 are added at"
+                 " apply's init, not walked"
+               : "off, those moduli are walked");
+        printf("  --tiny-table: %s\n", cfg->tiny_table
+               ? "small-sieve moduli 3, 5, 7 and 9 are added at apply's init"
+                 " from two per-region tables where they carry >= 1 hit per"
+                 " position, walked elsewhere (the band summary says where)"
+               : "off, those moduli are walked");
+    }
 
     /* Serial mode points BOTH sides at the one workspace on the legacy default
      * stream, which is what the two sides have always shared -- so the slab
@@ -2898,19 +4878,16 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * stream as before the issue/join split. Concurrent mode gives side 0 the
      * second array and each side its own stream. */
     bk1.bucket = d_bucket; bk1.cursor = d_cursor;
-    bk1.overflow = d_overflow; bk1.cap = cap;
+    bk1.overflow = d_overflow; bk1.lay = lay;
+    bk1.index = bk1.index_ovf = NULL; bk1.icap = 0;
+    bk1.u2 = 0; bk1.s0_grid = 0; bk1.s0_next = NULL;
     bk1.stream = concurrent ? st_side[1] : 0;
     if (concurrent) {
         bk0.bucket = d_bucket_c; bk0.cursor = d_cursor_c;
-        bk0.overflow = d_overflow_c; bk0.cap = cap;
+        bk0.overflow = d_overflow_c; bk0.lay = lay;
         bk0.stream = st_side[0];
-    } else if (dual) {
-        /* Serial, on the legacy stream like the one-array arm; only the
-         * workspace differs. */
-        bk0 = bk1;
-        bk0.bucket = d_bucket_c; bk0.cursor = d_cursor_c;
-        bk0.overflow = d_overflow_c;
-        bk0.stream = 0;
+        bk0.index = bk0.index_ovf = NULL; bk0.icap = 0;
+        bk0.u2 = 0; bk0.s0_grid = 0; bk0.s0_next = NULL;
     } else {
         bk0 = bk1;
         /* Redundant today -- bk1.stream is provably 0 on this branch -- and
@@ -2921,16 +4898,27 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         bk0.stream = 0;
     }
     /* --q-pipeline: both sides on the one non-blocking sieve stream, so the
-     * gate's side-1-before-side-0 order is stream order and a bucket array is
-     * never filled by two q at once; TD and cofactorisation stay on the
-     * legacy stream, which a non-blocking stream does not wait for. Each
-     * side keeps its own array when the serial arm has two (dual): only the
-     * stream moves. The next unit's fill waits for this one's resieves on
-     * C.ev[14] (see issue_next), the last readers of either array. */
+     * gate's side-1-before-side-0 order is stream order and the shared bucket
+     * array is never filled by two q at once; TD and cofactorisation stay on
+     * the legacy stream, which a non-blocking stream does not wait for. */
     if (qpipe) {
         bk1.stream = st_sv;
-        bk0.stream = st_sv;
+        bk0 = bk1;
     }
+    /* --resieve-scan: side 0's fill writes the index; side 1's never does */
+    if (rs_on) {
+        bk0.index = d_ridx; bk0.icap = rs_icap; bk0.index_ovf = d_rsc + 1;
+        bk0.u2 = rs_u2;
+    }
+    if (s0_dyn) {
+        bk0.s0_grid = s0_grid;
+        bk0.s0_next = d_s0_next;
+    }
+    /* --fill-ahead's two workspaces: the first is the array above. Only the
+     * storage alternates; each side keeps its stream and index settings
+     * (use_ws, in the band's block below). */
+    ws[0] = bk1; ws[1] = bk1;
+    ws[1].bucket = d_bucket_fa; ws[1].cursor = d_cursor_fa; ws[1].overflow = d_overflow_fa;
 
     if (cfg->relations && cfg->candidates &&
         !strcmp(cfg->relations, cfg->candidates)) {
@@ -3060,19 +5048,66 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
     pg.unlock();            /* --instances: the band runs alongside the others */
     /* --q-pipeline: the special-q selected ahead of the loop top that will
      * process it, during the previous q's last slab (prepared before that
-     * slab's join, issued after its intersection, finding 114). spec_qr
+     * slab's join, issued after its intersection, finding 114; or, under
+     * --q-prep, prepared and issued during its trial division). spec_qr
      * replays the source step's outcome there, and spec_issued says its
      * sieve is already running on st_sv. A q that was prepared but not
      * issued -- the norm-width skip, the stop flag, or a soft skip of the
      * previous q -- is prepared again by the loop top, which only then warns
      * and counts a skip. */
     int spec_have = 0, spec_issued = 0, spec_qr = 0;
+    int sfa_pre = 0;       /* --slab-fill-ahead: next q pulled + side-1 pre-transformed & slab-0 ahead-filled */
+    int spec_sfa_tr = 0;   /* spec q's side-1 transform was timed on sfa_tr0..sfa_tr1 */
     qsel_t spec_raw = {};
     double spec_th1 = 0, spec_th0 = 0;
+    /* Row 53: per-slab-index side-1 survivor density (survivors/row) for
+     * --sparse-apply's auto mode selector. Indexed by slab because early
+     * slabs (small j) have higher survivor density than later slabs. */
+    double s1_mean_slab[64];
+    for (int i = 0; i < 64; i++) s1_mean_slab[i] = -1.0;
+    auto s1_mean_for_slab = [&](uint32_t sl) -> double {
+        const uint32_t idx = sl < 64u ? sl : 63u;
+        if (s1_mean_slab[idx] >= 0.0) return s1_mean_slab[idx];
+        /* First pass over slab sl > 0 under --q-pipeline: inherit slab sl - 1,
+         * which has smaller j and therefore equal or higher density (safe). */
+        if (idx > 0u && s1_mean_slab[idx - 1u] >= 0.0) return s1_mean_slab[idx - 1u];
+        return -1.0;
+    };
+    auto s1_mean_record = [&](uint32_t sl, uint32_t nsurv, uint32_t rows_here) {
+        if (!rows_here) return;
+        const uint32_t idx = sl < 64u ? sl : 63u;
+        s1_mean_slab[idx] = (double)nsurv / (double)rows_here;
+    };
     /* One step of the special-q source: 1 = a q, 0 = none left, -1 = failure.
      * qlist first, then the streaming generator. The loop top and the
      * --q-pipeline issue point both pull through this, and both ask
      * count_limit_before first. */
+    /* --fill-ahead: point both sides at workspace w */
+    auto use_ws = [&](int w) {
+        bk1.bucket = bk0.bucket = ws[w].bucket;
+        bk1.cursor = bk0.cursor = ws[w].cursor;
+        bk1.overflow = bk0.overflow = ws[w].overflow;
+    };
+    /* --sym: THE ORBIT GROUPING IS NOT HERE ANY MORE, and that is a
+     * correctness requirement rather than tidiness.  It used to buffer one
+     * q's roots in this loop and emit them leader-first, so the band's
+     * emission order was this lambda's, while bench_main's resume winds the
+     * SOURCE forward to the checkpoint's (q, rho).  The two orders differ
+     * inside every multi-root q, so a resumed band discarded selections the
+     * grouping had moved later -- never sieving them -- or re-emitted ones
+     * it had moved earlier, duplicating relations, and exited 0 either way.
+     * Measured on sym4er at q=2000029: the source emits rho = 621866,
+     * 705413, 1294616, 1378163 and the grouping emitted 621866, 1378163,
+     * 705413, 1294616.
+     *
+     * Grouping at the source (sqgen_set_symmetry, sym_group_qlist) makes the
+     * emission order the source order again, so every resume, stop and
+     * checkpoint path is correct unchanged.  It also decouples the order
+     * from sym_on: the grouping used to be gated on it, so whether a band's
+     * q came out in orbit order depended on whether the snapshot allocation
+     * had succeeded.  Now the CLI decides the order, and sym_on decides only
+     * whether a follower reads the leader's sieve or falls back to a full
+     * one -- which --sym-no-reuse proves emits the same bytes. */
     auto pull_q = [&](uint32_t idx, qsel_t *out) -> int {
         if (idx < nq) { *out = qlist[idx]; return 1; }
         if (qgen) {
@@ -3080,6 +5115,74 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             return r < 0 ? -1 : (r > 0 ? 1 : 0);
         }
         return 0;
+    };
+    /* The q-lattice this selection is to be sieved on.  A leader gets
+     * qlat_build's own reduction; a follower gets the LEADER's reduction with
+     * the symmetry applied, which is a basis of the follower's lattice in
+     * which cell (i,j) carries the same algebraic norm as the leader's cell
+     * (i,j).  That is the whole mechanism: it is why the follower can read
+     * the leader's survivor bitmap and walk cursors unchanged, and why there
+     * is no reflection and no lost i = -I/2 column.
+     *
+     * Returns -1 if the mapped basis is not a basis of this q's lattice,
+     * which sym_map_qlat checks rather than assumes. */
+    auto build_lat = [&](const qsel_t *sel, qlat_t *L) -> int {
+        qlat_t Ld;
+        if (!sel->sym_map) {
+            qlat_build(L, sel->q, sel->rho, POLY->skew);
+            return 0;
+        }
+        qlat_build(&Ld, sel->q, sel->sym_leader_rho, POLY->skew);
+        if (sym_map_qlat(&Ld, sel->sym_map, sel->rho, L)) {
+            fprintf(stderr, "  q=%llu rho=%llu: the symmetry map of the"
+                    " orbit leader's basis (rho=%llu) is not a basis of this"
+                    " lattice\n", (unsigned long long)sel->q,
+                    (unsigned long long)sel->rho,
+                    (unsigned long long)sel->sym_leader_rho);
+            return -1;
+        }
+        return 0;
+    };
+    /* --sym: what this special-q is to the snapshot.
+     *   0  sieve it in full and keep nothing (every q, with --sym off)
+     *   1  LEADER: sieve it in full and keep its algebraic sieve
+     *   2  FOLLOWER: skip side 1 and read the snapshot instead
+     *
+     * A follower falls back to 0 unless the snapshot is its own leader's AND
+     * every slab of it completed.  That covers a resume landing mid-orbit, a
+     * leader passed over on norm width, and a leader whose slab was abandoned
+     * to a bucket overflow -- in each of which the follower is simply an
+     * ordinary q, sieved in full on the same mapped basis, so the band's
+     * output does not depend on whether the sharing happened.
+     *
+     * --sym-no-reuse makes every follower take that branch, which is the only
+     * way to exercise it DETERMINISTICALLY: a stop cuts an orbit only when
+     * the checkpoint happens to land past its leader, and nothing in the
+     * band's own output says whether it did (`symcheck ... resumeat <q>
+     * <rho>` prices a given checkpoint, and is what keeps a stop/resume gate
+     * from passing vacuously).  The LEADER's branch is
+     * deliberately left alone there: its snapshot is taken and goes unread,
+     * so the control and --sym differ in the follower path and in nothing
+     * else, and a difference between them can only come from that path. */
+    auto sym_mode_of = [&](const qsel_t *sel) -> int {
+        if (!sym_on) return 0;
+        if (!sel->sym_map) return 1;
+        if (!cfg->sym_reuse) return 0;
+        return (!sym_broken && sym_slabs_issued == slab_plan->nslab &&
+                sym_q == sel->q && sym_rho == sel->sym_leader_rho) ? 2 : 0;
+    };
+    /* This slab's slice of the snapshot. */
+    auto sym_bits_at = [&](uint32_t sl) -> uint32_t * {
+        return sym_on ? sym_surv + sym_soff[sl] : NULL;
+    };
+    /* --sym: a leader's slab has been joined, so the copies queued behind its
+     * apply have landed and this slice of the snapshot is the sieve a
+     * follower will read.  A follower may read ANY slice only once every one
+     * of them has got this far: a q abandoned at slab k leaves the slices
+     * above k holding the PREVIOUS leader's sieve, which is the one way this
+     * mechanism could silently sieve the wrong thing. */
+    auto sym_slab_done = [&](uint32_t sl) {
+        sym_nsurv[sl] = S1.nsurv;
     };
     /* The generator's budget, checked before pulling position idx with `done`
      * q completed. Enforced here as well as in the generator, because a
@@ -3094,45 +5197,254 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * unfittable is enough to pass over the q, and running side 0 after side
      * 1 failed would launch work against a sticky error and blame side 0. */
     auto prepare_sides = [&](const qlat_t *L, double *h1, double *h0,
-                             int quiet_skip) -> int {
-        const int p1 = pipe_side_prepare_q<SLABBED>(fb1, fbs1, L, POLY, cfg, 1,
-                                                    cfg->scale, blocks, &S1, h1,
-                                                    st_sv, quiet_skip);
-        if (p1 != 0) return p1;
+                             int quiet_skip, int skip_s1_tr = 0,
+                             cudaStream_t stx0 = 0, int symm = 0) -> int {
+        /* --sym: a follower runs NO side-1 kernel, so it prepares no side 1.
+         * That is not only an economy -- it is what keeps S1.plat and
+         * S1.rowrt the LEADER's, which is what the follower's resieve must
+         * walk with the leader's cursors.  Its own transform would index the
+         * same hits by a permuted factor-base entry and the cursors would no
+         * longer match it.
+         *
+         * The threshold is the leader's by the same argument that lets the
+         * sieve be shared: the map is an isometry, so the two lattices sample
+         * norms of the same size and pipe_side_prepare_q would return the
+         * same number -- including its norm-width skip, which the leader
+         * already passed.
+         *
+         * symm is LAST, after upstream's skip_s1_tr and stx0, so that a
+         * future upstream call passing those positionally cannot bind one of
+         * them to symm.  The cost is one explicit call site below. */
+        if (symm == 2) { *h1 = sym_th1; }
+        else {
+            /* --fill-ahead: the transforms on st_fa, so the fill behind them
+             * need not wait for this q's apply on st_sv */
+            const int p1 = pipe_side_prepare_q<SLABBED>(fb1, fbs1, L, POLY, cfg, 1,
+                                                        cfg->scale, blocks, &S1, h1,
+                                                        st_sv, quiet_skip, st_fa,
+                                                        skip_s1_tr);
+            if (p1 != 0) return p1;
+            if (symm == 1) sym_th1 = *h1;
+        }
         return pipe_side_prepare_q<SLABBED>(fb0, fbs0, L, POLY, cfg, 0,
                                             cfg->scale0, blocks, &S0, h0,
-                                            st_sv, quiet_skip);
+                                            st_sv, quiet_skip,
+                                            stx0 ? stx0 : st_fa);
     };
     /* One side's sieve issue for one slab. Side 0 is gated on side 1's bitmap
-     * when the gate is on, which it never is under --fill-concurrent. */
-    auto issue_side = [&](int side, uint32_t xmax, uint32_t j_base) -> int {
+     * when the gate is on, which it never is under --fill-concurrent. `part`
+     * is --fill-ahead's: side 1 split into a fill and an apply. */
+    auto issue_side = [&](int side, uint32_t xmax, uint32_t j_base,
+                          const pipe_part_t *part = NULL,
+                          uint32_t slab_idx = 0u, int symm = 0) -> int {
+        /* --sym: side 0 is gated on side 1's survivors, and for a follower
+         * those are the leader's, in the snapshot.  Same bitmap, same
+         * coordinates -- the mapped basis is what makes that true. */
+        const uint32_t *s1b = (symm == 2) ? sym_bits_at(slab_idx) : S1.survbits;
+        const sym_snap_t snap = {
+            sym_bits_at(slab_idx),
+            sym_walk ? sym_walk + (size_t)slab_idx * S1.nfb : NULL
+        };
+        if (side && symm == 1 && slab_idx + 1 > sym_slabs_issued)
+            sym_slabs_issued = slab_idx + 1;
         return side
             ? pipe_side_sieve_issue<SLABBED>(fb1, cfg, 1, xmax, j_base, &bk1,
-                                             fblocks, fthreads, &S1)
+                                             fblocks, fthreads, &S1, NULL, NULL,
+                                             part, -1.0,
+                                             symm == 1 ? &snap : NULL)
             : pipe_side_sieve_issue<SLABBED>(fb0, cfg, 0, xmax, j_base, &bk0,
                                              fblocks, fthreads, &S0,
-                                             cfg->fill_gate ? S1.survbits : NULL,
-                                             d_gate);
+                                             cfg->fill_gate ? s1b : NULL,
+                                             d_gate, NULL,
+                                             s1_mean_for_slab(slab_idx));
     };
+    /* --slab-fill-ahead: slab sl's side-1 fill, on st_sfa into the workspace
+     * the slab just issued on st_sv is not using, released by S1.ev[2]. The
+     * issue just made recorded that on st_sv immediately ahead of its side-1
+     * apply, so this fill reaches the card ~50 us after the apply does (a
+     * wait on another stream's event, finding 133): the order finding 159
+     * measured, where a fill on the card first gained nothing. Everything
+     * that read the workspace before -- the slab two back, its side-1 apply,
+     * side-0 fill and apply and record scan -- is ahead of that event on
+     * st_sv. The fill reads the cursors the issued slab's fill wrote
+     * (walk_next) and writes walk_x, which the next issue point's turn makes
+     * sl's walk_next; a copy of the side carries the two pointers, since
+     * pipe_side_sieve_issue's fill reads them from it and writes nothing
+     * back. The grid is confined (sfa_blocks, resolved at the grant): at the
+     * full one it takes every block slot the apply frees (findings 148, 158).
+     * Its blocks are FILL_THREADS_DEFAULT wide whatever --fill-threads says,
+     * the only shape timed; wider ones would undo the confinement.
+     *
+     * The release on S1.ev[2] stands in for "the workspace is free". That
+     * holds because the workspace's last reader, slab s-1's record scan, is
+     * on st_sv ahead of it, which holds because the early side-1 apply that
+     * moves the scan to st_rs (early1) needs --fill-ahead, never granted with
+     * this. The q boundary (slab_fill_ahead_next_q below, STATUS row 50)
+     * needs no event of its own for the same reason: its fill goes into
+     * ws[sv_ws ^ 1], slab nslab - 2's, whose last reader, that slab's record
+     * scan, is on st_sv ahead of the S1.ev[2] it waits on (recorded just
+     * before slab nslab - 1's side-1 apply). The two stay separate lambdas
+     * around one issue call: they differ in the q, plattice and cursors. */
+    auto slab_fill_ahead = [&](uint32_t sl) -> int {
+        const int w = sv_ws ^ 1;
+        pbkt_t b = ws[w];
+        b.stream = st_sfa;
+        pside_t Sx = S1;
+        Sx.walk_cur = S1.walk_next;
+        Sx.walk_next = S1.walk_x;
+        const pipe_part_t p = { PIPE_PART_FILL, S1.ev[2], fa_t0[w], fa_t1[w] };
+        const int r = pipe_side_sieve_issue<SLABBED>(fb1, cfg, 1,
+                I * slab_rows_at(slab_plan, cfg->J, sl), slab_jbase_at(slab_plan, sl),
+                &b, sfa_blocks, FILL_THREADS_DEFAULT, &Sx, NULL, NULL, &p);
+        if (!r) { sfa_next = w; sfa_qseq = sv_qseq; sfa_slab = sl; }
+        return r;
+    };
+    /* --slab-fill-ahead across the q boundary (STATUS row 50): called at
+     * slab = nslab - 2's issue point, right after issuing slab nslab - 1 on
+     * st_sv (which recorded S1.ev[2] immediately before slab nslab - 1's
+     * side-1 apply and after slab nslab - 2's record scan). Pulls next_qi
+     * once into spec_raw; if valid, waits on S1.ev[2] (so slab nslab - 2's
+     * intersect/rscan are untouched and slab nslab - 1's apply reaches the
+     * card first), runs side-1 k_transform into S1.plat_alt / S1.rowrt_alt /
+     * S1.walk_x on st_sfa, then launches its slab-0 side-1 ahead fill into
+     * workspace sv_ws ^ 1 and S1.walk_next (this q's dead last-slab output).
+     * Zero extra VRAM. */
+    auto slab_fill_ahead_next_q = [&](uint32_t next_qi) -> int {
+        spec_have = 1; spec_issued = 0; spec_sfa_tr = 0;
+        spec_th1 = spec_th0 = 0; spec_fa = -1;
+        sfa_pre = 0;
+        wd_phase("q.select_next");
+        spec_qr = pull_q(next_qi, &spec_raw);
+        if (spec_qr != 1) return 0;
+        qsel_t vq = spec_raw;
+        if (qsel_validate(&vq, POLY, cfg->sq_side) != QSEL_VALID) return 0;
+        qlat_build(&spec_L, vq.q, vq.rho, POLY->skew);
+        /* The watchdog names the q being worked on, as prepare_next_q has
+         * it: the next one while its transform and fill are issued. The
+         * caller names this q again afterwards, on every return. */
+        wd_q((unsigned long long)vq.q, (unsigned long long)vq.rho,
+             (unsigned long long)nqdone);
+        wd_phase("q.fill_ahead_next");
+        /* Load-bearing etd wait: under intra-q deferred E[14] the previous
+         * slab's TD may still be reading S1.walk_x on the legacy stream when
+         * slab nslab - 2 reaches its issue point. Waiting on etd (recorded
+         * behind that TD's last reader of walk_cur, plat and rowrt) orders
+         * both owners ahead of the next q's transform: S1.plat_alt and
+         * S1.rowrt_alt hold the previous q's transform for any nslab
+         * (pside_swap_alt at its boundary), read last by that q's last-slab TD
+         * and resieve; S1.walk_x, after this issue point's turn, is the start
+         * of slab nslab - 3 of this q (nslab >= 3), read by its TD, or for
+         * nslab == 2 the previous q's last-slab start, read by that q's TD. */
+        if (!pipe_event_done(etd) &&
+            CUDA_CHECKED(cudaStreamWaitEvent(st_sfa, etd, 0)))
+            return -1;
+        if (CUDA_CHECKED(cudaStreamWaitEvent(st_sfa, S1.ev[2], 0)) ||
+            pipe_side_transform<SLABBED>(&S1, fb1, &spec_L, cfg, blocks,
+                                         S1.plat_alt, S1.rowrt_alt, S1.walk_x,
+                                         sfa_tr0, sfa_tr1, st_sfa))
+            return -1;
+        const int w = sv_ws ^ 1;
+        pbkt_t b = ws[w];
+        b.stream = st_sfa;
+        pside_t Sx = S1;
+        Sx.plat      = S1.plat_alt;
+        Sx.rowrt     = S1.rowrt_alt;
+        Sx.walk_cur  = S1.walk_x;
+        Sx.walk_next = S1.walk_next;
+        Sx.ev[4]     = sfa_tr1;
+        const pipe_part_t p = { PIPE_PART_FILL, NULL, fa_t0[w], fa_t1[w] };
+        if (pipe_side_sieve_issue<SLABBED>(fb1, cfg, 1,
+                I * slab_rows_at(slab_plan, cfg->J, 0u), slab_jbase_at(slab_plan, 0u),
+                &b, sfa_blocks, FILL_THREADS_DEFAULT, &Sx, NULL, NULL, &p))
+            return -1;
+        sfa_next = w;
+        sfa_qseq = sv_qseq + 1;
+        sfa_slab = 0u;
+        sfa_pre  = 1;
+        return 0;
+    };
+    /* Side 1 of slab sl on st_sv. Under --slab-fill-ahead: into the next
+     * workspace in turn, only its apply when its fill ran ahead (waiting on
+     * that fill's end), and then the next slab's fill ahead beside it.
+     * Otherwise issue_side(1), with --fill-ahead's part as given. */
+    auto issue_side1 = [&](uint32_t sl, uint32_t xm, uint32_t jb,
+                           const pipe_part_t *part, int symm = 0) -> int {
+        if (!sfa) return issue_side(1, xm, jb, part, sl, symm);
+        if (part) {
+            /* --fill-ahead's apply part: never granted with this (above) */
+            fprintf(stderr, "  internal error: slab %u's side 1 was issued with"
+                    " --fill-ahead's part under --slab-fill-ahead\n", sl);
+            return -1;
+        }
+        if (sl == 0) sv_qseq++;
+        sv_ws ^= 1;
+        use_ws(sv_ws);
+        sv_sfa = sfa_next;
+        sfa_next = -1;
+        if (sv_sfa >= 0 && (sv_sfa != sv_ws || sfa_qseq != sv_qseq || sfa_slab != sl)) {
+            fprintf(stderr, "  internal error: a side-1 fill ran ahead for q #%llu"
+                    " slab %u into workspace %d, and the issue is q #%llu slab %u"
+                    " in %d\n", sfa_qseq, sfa_slab, sv_sfa, sv_qseq, sl, sv_ws);
+            return -1;
+        }
+        const pipe_part_t ap = { PIPE_PART_APPLY, sv_sfa >= 0 ? fa_t1[sv_sfa] : NULL,
+                                 NULL, NULL };
+        if (issue_side(1, xm, jb, sv_sfa >= 0 ? &ap : NULL, sl, symm)) return -1;
+        return sl + 1 < slab_plan->nslab ? slab_fill_ahead(sl + 1) : 0;
+    };
+    /* --fill-ahead: a just-prepared q's side-1 fill into workspace w, on
+     * st_fa behind its transforms, once w's previous owner is done with it
+     * (ws_free). S1 must point at that q's transform set. */
+    auto fill_ahead = [&](int w) -> int {
+        const uint32_t xm = I * slab_rows_at(slab_plan, cfg->J, 0);
+        pbkt_t b = ws[w];
+        b.stream = st_fa;
+        const pipe_part_t p = { PIPE_PART_FILL, ws_free[w], fa_t0[w], fa_t1[w] };
+        return pipe_side_sieve_issue<SLABBED>(fb1, cfg, 1, xm,
+                                              slab_jbase_at(slab_plan, 0), &b,
+                                              fblocks, fthreads, &S1, NULL, NULL, &p);
+    };
+    /* --fill-ahead: the next transform set in turn, and both sides pointed
+     * at a set */
+    auto next_set = [&]() -> int { last_set = (last_set + 1) % 3; return last_set; };
+    auto use_set = [&](int t) { pside_use_set(&S1, t); pside_use_set(&S0, t); };
     /* --q-pipeline: both sides of slab `sl` (of the q currently prepared)
      * issued back to back on st_sv, with no host wait; the joins come at the
      * loop top that consumes it. A failed issue leaves launches in flight, so
      * the stream is drained before the caller unwinds. Counted (n_ahead_*),
-     * so a band shows how often each kind of overlap actually happened. */
-    auto issue_ahead = [&](uint32_t sl) -> int {
+     * so a band shows how often each kind of overlap actually happened.
+     * Under --fill-ahead (one slab, so sl is the next q's 0) it goes into the
+     * next q's workspace, and side 1 is only its apply when the fill ran
+     * ahead. */
+    auto issue_ahead = [&](uint32_t sl, int sides, int symm) -> int {
         const uint32_t xm = I * slab_rows_at(slab_plan, cfg->J, sl);
         const uint32_t jb = slab_jbase_at(slab_plan, sl);
-        if (issue_side(1, xm, jb) || issue_side(0, xm, jb)) {
+        const pipe_part_t ap = { PIPE_PART_APPLY, spec_fa >= 0 ? fa_t1[spec_fa] : NULL,
+                                 NULL, NULL };
+        /* the next q's workspace, and its transform set and per-q host
+         * state: no q has been prepared since it, so pside_t holds its */
+        if (fa) { use_ws(cur_ws ^ 1); use_set(spec_tset); }
+        /* `sides`: 1 and 2 are side 1 and side 0 alone, for --fill-ahead's
+         * early side-1 apply; 3 both */
+        /* --sym: a follower's side 1 is not issued -- not here either, where
+         * it would otherwise be issued a whole q early. */
+        if (((sides & 1) && symm != 2 &&
+             issue_side1(sl, xm, jb, spec_fa >= 0 ? &ap : NULL, symm)) ||
+            ((sides & 2) && issue_side(0, xm, jb, NULL, sl, symm))) {
             cudaStreamSynchronize(st_sv);
+            if (st_fa) cudaStreamSynchronize(st_fa);
+            if (st_sfa) cudaStreamSynchronize(st_sfa);
             return -1;
         }
+        if ((sides & 1) && spec_fa >= 0) n_fill_ahead++;
         return 0;
     };
     for (uint32_t qi = 0;; qi++) {
         qsel_t generated, checked;
         const qsel_t *cur;
         qlat_t Lq;
-        float ts1[3] = {0,0,0}, ts0[3] = {0,0,0}, tis = 0;
+        float ts1[3] = {0,0,0}, ts0[3] = {0,0,0}, tis = 0, trs = 0;
+        float tsfa = 0;   /* --slab-fill-ahead's fills this q, beside applies */
         double th1 = 0, th0 = 0, qwall = host_ms(), tv = 0;
         double hspan0 = 0, hreg = 0, prologue_q = 0;
         /* Per-q locals for the same reason prologue_q is one: the
@@ -3171,11 +5483,18 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
  * NOT included, deliberately: `nslab_skipped` and `ntd_skipped`. They are raw
  * band totals reported as counts, never divided by N, and a skip that really
  * happened should stay counted. The rule binds the per-q TIME accumulators. */
-#define PIPE_Q_ROLLBACK() do { acc_td = acc_td_q0; acc_ovl = acc_ovl_q0; \
-                               tm = tm_q0; } while (0)
+/* EXCEPT the previous q's record pass, owed into this one under --q-pipeline
+ * (finding 135) and paid at its first trial division: that is a completed
+ * q's work, and rolling it back with this q's took it out of the band's
+ * `record` stage (carry_rec, carry_td). */
+#define PIPE_Q_ROLLBACK() do { acc_td = acc_td_q0 + carry_td; acc_ovl = acc_ovl_q0; \
+                               tm = tm_q0; tm.record += carry_rec; } while (0)
         const pipe_tm_t  tm_q0     = tm;
+        int carry = C.rec_pending;
+        double carry_td = 0, carry_rec = 0;
         if (cfg->qspan) { hspan0 = host_ms(); PIPE_CK(cudaEventRecord(qspan0)); }
         uint32_t hn = 0, nacc = 0, ncand = 0, nrel = 0;
+        uint32_t hrow0 = 0;    /* row-0 points k_intersect_compact dropped */
         uint64_t side_surv1 = 0, side_surv0 = 0;
         uint32_t cofgate_found[2] = {0, 0};
         int td_verified = 0;
@@ -3204,7 +5523,15 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         }
 
         wd_phase("q.select");
-        int pre_issued = 0, ts_read = 0, qr;
+        int pre_issued = 0, ts_read = 0, ts1_read = 0, q_sfa_tr = 0, qr;
+        /* --fill-ahead: this q's workspace, the one a q issued ahead was
+         * issued into; q_fa says its side-1 fill ran ahead there */
+        int q_fa = -1, q_tset = 0;
+        /* --fill-ahead: the q after next becomes the next (slot A), carrying
+         * what the issue point needs into this q's next_* below */
+        int promoted = 0, promo_ready = 0;
+        unsigned long long promo_wq = 0, promo_wrho = 0;
+        if (fa) { cur_ws ^= 1; use_ws(cur_ws); }
         if (spec_have) {
             /* Pulled during the previous q's last slab. Its outcome is replayed
              * below, so a failed or exhausted source is reported at the same
@@ -3213,7 +5540,20 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             qr = spec_qr;
             generated = spec_raw;
             pre_issued = spec_issued;
-            if (pre_issued) { th1 = spec_th1; th0 = spec_th0; }
+            if (pre_issued) {
+                th1 = spec_th1; th0 = spec_th0; q_fa = spec_fa; q_tset = spec_tset;
+                q_sfa_tr = spec_sfa_tr;
+            }
+            spec_sfa_tr = 0;
+            if (spec2.have) {
+                spec2.have = 0;
+                spec_have = 1; spec_issued = 0;
+                spec_qr = spec2.qr; spec_raw = spec2.raw;
+                spec_th1 = spec2.th1; spec_th0 = spec2.th0;
+                spec_fa = spec2.fa; spec_tset = spec2.tset; spec_L = spec2.L;
+                promoted = 1; promo_ready = spec2.ready;
+                promo_wq = spec2.wq; promo_wrho = spec2.wrho;
+            }
         } else if (count_limit_before(qi, nqdone)) {
             count_limit_reached = 1;
             break;
@@ -3266,10 +5606,21 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * flush contains a partial q and is not a resume point. Seed a safe
          * empty/prefix checkpoint before any work so a crash can always keep
          * the .part and replay this q from a whole-q boundary. */
-        if (fr && cfg->cofactor && !ckpt_written && !nqdone && Q.n == 0)
-            pipe_try_checkpoint(POLY, cfg, &ck, fr, fc, cur,
-                                base_rel + Q.nrel, base_nq + nqdone,
-                                &ckpt_written, &ckpt_warned);
+        /* Every band-thread use of Q.n or Q.nrel joins an in-flight flush
+         * first: under --cof-async they belong to the spare set until it
+         * does, so a drain would miss a batch and a checkpoint would name a
+         * relation count the file does not hold. Guarded by the seed's own
+         * condition and not hoisted above it -- !nqdone is the first q, where
+         * no flush can be in flight, so this costs nothing; an unconditional
+         * join here would land at the top of EVERY q and give back the whole
+         * overlap the flag exists to buy. */
+        if (fr && cfg->cofactor && !ckpt_written && !nqdone) {
+            if (cof_async && A.busy && cofa_wait(&A, &Q)) { rc = -1; break; }
+            if (Q.n == 0)
+                pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
+                                    base_rel + Q.nrel, base_nq + nqdone,
+                                    &ckpt_written, &ckpt_warned);
+        }
 
         /* ---- degradation ceiling ----
          *
@@ -3314,7 +5665,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                           : "Mostly bucket overflow: check this job's bucket"
                             " array size first (the counts above separate the"
                             " two).");
-            if (cofa_wait(&A, &Q)) { rc = -1; break; }
+            if (cof_async && cofa_wait(&A, &Q)) { rc = -1; break; }
             if (cfg->cofactor && Q.n &&
                 cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim, cfg->lpb,
                            cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk, blocks,
@@ -3324,7 +5675,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * checkpoint, and letting ckpt_written be set anyway would print a
              * "resume at q=" line naming a .part that does not exist. */
             if (fr)
-                pipe_try_checkpoint(POLY, cfg, &ck, fr, fc, cur,
+                pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
                                     base_rel + (cfg->cofactor ? Q.nrel
                                         : (unsigned long long)acc_rel),
                                     base_nq + nqdone, &ckpt_written,
@@ -3356,12 +5707,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("\n  stopping cleanly at q=%llu; draining the cofactor"
                    " queue\n", (unsigned long long)cur->q);
             wd_phase("stop.cofq_flush");
-            if (cofa_wait(&A, &Q)) { rc = -1; break; }
+            if (cof_async && cofa_wait(&A, &Q)) { rc = -1; break; }
             if (cfg->cofactor && Q.n &&
                 cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim, cfg->lpb,
                            cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk, blocks,
                            cfg->threads, fr)) { rc = -1; break; }
-            pipe_try_checkpoint(POLY, cfg, &ck, fr, fc, cur,
+            pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
                                 base_rel + (cfg->cofactor ? Q.nrel
                                                           : (unsigned long long)acc_rel),
                                 base_nq + nqdone, &ckpt_written, &ckpt_warned);
@@ -3371,17 +5722,43 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         /* Without --cofactor the host join loop writes each q's relations as it
          * finishes, so every q boundary is a valid resume point and the only
          * question is how often to pay the fsync. Under --cofactor this is
-         * handled at the flush instead, and doing it here as well would record
-         * a point the queue's contents are not in the file for. */
-        if (fr && !cfg->cofactor && qi && host_ms() - t_ckpt > 30000.0) {
+         * handled at the flush instead, on the same PIPE_CKPT_MS clock, and
+         * doing it here as well would record a point the queue's contents are
+         * not in the file for. */
+        if (fr && !cfg->cofactor && qi && host_ms() - t_ckpt > PIPE_CKPT_MS) {
             t_ckpt = host_ms();
-            pipe_try_checkpoint(POLY, cfg, &ck, fr, fc, cur,
+            pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
                                 base_rel + (unsigned long long)acc_rel,
                                 base_nq + nqdone, &ckpt_written, &ckpt_warned);
         }
 
         wd_phase("q.lattice");
-        qlat_build(&Lq, cur->q, cur->rho, POLY->skew);
+        if (build_lat(cur, &Lq)) { rc = -1; break; }
+        /* --sym: what this q is to the snapshot, decided once.  A LEADER
+         * takes the snapshot over from here, so a follower of the previous
+         * orbit can no longer read it -- which is safe because an orbit's
+         * members are consecutive and a leader's slab 0 is only ever issued
+         * ahead from the LAST slab of the q before it. */
+        const int q_sym = sym_mode_of(cur);
+        if (q_sym == 1) {
+            sym_q = cur->q; sym_rho = cur->rho;
+            /* NOT sym_slabs_issued = 0, AND THAT IS THE WHOLE POINT OF
+             * pre_issued HERE.  --q-pipeline issues a leader's slab 0 from
+             * inside the PREVIOUS q's last slab, before this line runs, so
+             * zeroing the count here throws that issue away.  With one slab
+             * it is the only one there is, the count never reaches nslab, and
+             * every follower in the band falls back to a full sieve -- the
+             * feature silently does nothing, at full cost, with no wrong
+             * answer to show for it.  A q that was NOT issued ahead starts at
+             * zero as it must. */
+            sym_slabs_issued = pre_issued ? 1u : 0u;
+            sym_broken = 0;
+            n_sym_leader++;
+        } else if (q_sym == 2) {
+            n_sym_shared++;
+        } else if (sym_on && cur->sym_map) {
+            n_sym_missed++;
+        }
         if (cfg->verbose_q)
             printf("\n  q = %llu, rho = %llu\n",
                    (unsigned long long)cur->q,
@@ -3399,8 +5776,16 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 hreg = host_ms();
             }
             wd_phase("q.prepare");
+            /* --fill-ahead: this q's transform set, a fresh one when it is
+             * prepared here */
+            if (fa) {
+                if (!pre_issued) q_tset = next_set();
+                use_set(q_tset);
+            }
             /* A q issued ahead was prepared at the issue point. */
-            const int pq = pre_issued ? 0 : prepare_sides(&Lq, &th1, &th0, 0);
+            const int pq = pre_issued ? 0
+                                      : prepare_sides(&Lq, &th1, &th0, 0,
+                                                      0, 0, q_sym);
             if (pq == PIPE_Q_SKIP) {
                 if (++nqskip >= (unsigned long long)PIPE_SKIP_MAX) {
                     /* A POLICY STOP, NOT A CRASH. Falling out with rc = -1
@@ -3427,7 +5812,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                                     " no supported BN_LIMBS is wide enough for"
                                     " every skipped (q,rho). Run ./normscan"
                                     " over the band.", nqskip);
-                    if (cofa_wait(&A, &Q)) { rc = -1; break; }
+                    if (cof_async && cofa_wait(&A, &Q)) { rc = -1; break; }
                     if (cfg->cofactor && Q.n &&
                         cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim,
                                    cfg->lpb, cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk,
@@ -3444,7 +5829,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                      * outcome -- but the two policy stops must not disagree
                      * about the same hazard. */
                     if (fr)
-                        pipe_try_checkpoint(POLY, cfg, &ck, fr, fc, cur,
+                        pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
                                             base_rel + (cfg->cofactor ? Q.nrel
                                                 : (unsigned long long)acc_rel),
                                             base_nq + nqdone, &ckpt_written,
@@ -3457,7 +5842,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             }
             if (cfg->qspan) { prep_q   = host_ms() - hreg; hreg = host_ms(); }
             wd_phase("q.td_prepare");
-            if (pq < 0 || pipe_td_prepare_q(&C, fbs1, fbs0, &Lq, cfg, &tm)) {
+            /* A q issued ahead had its tables built when it was prepared. */
+            const int td_ahead = pipe_td_take_next(&C, &Lq, pre_issued);
+            if (pq < 0 ||
+                (!td_ahead && pipe_td_prepare_q(&C, fbs1, fbs0, &Lq, cfg, &tm, &S1, &S0))) {
                 rc = -1; break;
             }
             /* AFTER the skip check, not before: last_q names the band's final
@@ -3480,13 +5868,113 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * (next_prepared), and may be issued (next_ready); its (q, rho) for
          * the watchdog at the issue. q-level because the end-of-q drain
          * below needs them after the slab loop. */
-        int next_prepared = 0, next_ready = 0;
-        unsigned long long next_wq = 0, next_wrho = 0;
+        int next_prepared = promoted, next_ready = promo_ready;
+        unsigned long long next_wq = promo_wq, next_wrho = promo_wrho;
+        /* --q-prep: the next q's preparation was moved from before this q's
+         * last join to its trial division (td_busy_wait), and is still owed. */
+        int prep_deferred = 0;
         /* The next slab's cursors were already turned at THIS slab's issue
          * point, so the end-of-slab advance must not swap them again. Set
          * only at that issue point, cleared at the top of every slab: one
          * meaning, one slab. */
         int rotated = 0;
+        /* Intra-q deferred E[14] state: e14_hn, e14_slab and e14_td_ms hold
+         * the deferred slab's survivor count, slab index and launch-side TD
+         * time until E[14] confirms it was not truncated (matching the
+         * non-deferred TDF_LIST_TRUNCATED and slab-0 checkpoint paths);
+         * td_adv_rows holds the deferred pipe_td_advance_small delta so d_sm
+         * stays at the deferred slab's j_base until pay_e14 completes. */
+        uint32_t e14_hn = 0, e14_slab = 0, td_adv_rows = 0;
+        double e14_td_ms = 0.0;
+        /* This slab's candidates into the cofactor queue at Q.n: n of them, or
+         * with dn TD's device count of at most n. Shared by spec_enqueue, the
+         * normal post-TD enqueue, and pay_e14's rare ccap-growth path. */
+        auto enqueue = [&](uint32_t n, const uint32_t *dn) -> int {
+            return cof_enqueue(blocks, cfg->threads,
+                               C.d_ccof[0], C.d_cbits[0],
+                               C.d_ccof[1], C.d_cbits[1], C.d_ca, C.d_cb,
+                               C.d_cfac[0], C.d_cfn[0],
+                               C.d_cfac[1], C.d_cfn[1],
+                               n, Q.n, cfg->lpb0, cfg->lpb, &Q, dn);
+        };
+        /* Drain an intra-q deferred E[14] join from an earlier slab of this q.
+         * Fast path (nacc <= ccap): synchronises E[14], checks flags, and adds
+         * the slab's survivors, TD time and already-enqueued candidates. Rare
+         * growth path (nacc > ccap): pipe_td_e14_join grew cand buffers and
+         * re-ran the record pass, so we flush Q if needed (and attempt a
+         * checkpoint when the deferred slab is slab 0) and enqueue pnacc here. */
+        auto pay_e14 = [&]() -> int {
+            if (!C.e14_pending) return 0;
+            uint32_t pnacc = 0;
+            int grew = 0;
+            const uint32_t phn = e14_hn;
+            const uint32_t pslab = e14_slab;
+            const double ptd_ms = e14_td_ms;
+            e14_hn = 0;
+            e14_slab = 0;
+            e14_td_ms = 0.0;
+            const double e0 = host_ms();
+            const int er = pipe_td_e14_join<SLABBED>(&C, &Lq, cfg, blocks,
+                                                     cfg->threads, !want_host,
+                                                     &tm, &pnacc, &grew);
+            const double join_ms = host_ms() - e0;
+            if (er < 0) return -1;
+            if (er > 0) {
+                ntd_skipped++;
+                nslab_skipped++;
+                nslab_skipped_q++;
+                return 0;
+            }
+            acc_td += ptd_ms + join_ms;
+            hn += phn;
+            nacc += pnacc;
+            if (grew) {
+                if (cfg->cofactor && pnacc) {
+                    const double cf0 = host_ms();
+                    double cf_t = 0;
+                    if (Q.n + pnacc > Q.cap) {
+                        const double j0 = host_ms();
+                        if (pipe_td_record_join(&C, &tm)) return -1;
+                        cf_t += host_ms() - j0;
+                        wd_phase("slab.cofq_flush");
+                        if (cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0,
+                                       cfg->lim, cfg->lpb, cfg->cof_rounds,
+                                       cfg->cof_budget, cfg->cof_chunk,
+                                       blocks, cfg->threads, fr))
+                            return -1;
+                        if (fr && pslab == 0 &&
+                            (!ckpt_written || host_ms() - t_ckpt > PIPE_CKPT_MS)) {
+                            t_ckpt = host_ms();
+                            pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc, cur,
+                                                base_rel + Q.nrel,
+                                                base_nq + nqdone,
+                                                &ckpt_written, &ckpt_warned);
+                        }
+                    }
+                    if (pnacc > Q.cap) {
+                        runlog_warn("  q=%llu: %u candidates exceeds the"
+                                    " %u-slot cofactor queue",
+                                    (unsigned long long)cur->q, pnacc, Q.cap);
+                        return -1;
+                    }
+                    wd_phase("slab.cof_enqueue");
+                    if (enqueue(pnacc, NULL)) return -1;
+                    wd_phase("slab.trialdiv");
+                    Q.n += pnacc;
+#if COFQ_TEST_HASH
+                    tb_qh_host++;
+#endif
+                    acc_td += cf_t;
+                    tm.cofac += host_ms() - cf0 - cf_t;
+                }
+            } else if (cfg->cofactor && pnacc) {
+                Q.n += pnacc;
+#if COFQ_TEST_HASH
+                tb_qh_spec++;
+#endif
+            }
+            return 0;
+        };
         /* The per-q continuation advance, factored out because THREE paths
          * must run it and one of them is a skip: the ordinary end of the slab
          * loop, and the trial-division skip that keeps going. Returns -1 on a
@@ -3497,9 +5985,24 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         auto advance_slab = [&](uint32_t sl, uint32_t rows) -> int {
             if constexpr (SLABBED) {
                 if (sl + 1 < slab_plan->nslab) {
-                    if (pipe_td_advance_small(&C, rows, blocks, cfg->threads))
+                    if (C.e14_pending) {
+                        /* Defer advancing d_sm until pay_e14 finishes so the
+                         * rare nacc > ccap re-record still sees this slab's
+                         * j_base. */
+                        td_adv_rows += rows;
+                    } else if (pipe_td_advance_small(&C, rows, blocks, cfg->threads)) {
                         return -1;
+                    }
                     if (!rotated) {
+                        /* --slab-fill-ahead needs --q-pipeline, which turns
+                         * the cursors at every issue point; a swap here
+                         * would put the ahead fill's output out of turn */
+                        if (S1.walk_x) {
+                            fprintf(stderr, "  internal error: slab %u advanced"
+                                    " without its issue point's turn under"
+                                    " --slab-fill-ahead\n", sl);
+                            return -1;
+                        }
                         std::swap(S1.walk_cur, S1.walk_next);
                         std::swap(S0.walk_cur, S0.walk_next);
                     }
@@ -3516,6 +6019,8 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             const uint32_t xmax = I * J_here;
             const uint32_t nbitword = xmax >> 5;
             float sf1 = 0, sa1 = 0, sf0 = 0, sa0 = 0;
+            float sfa1 = 0;      /* --slab-fill-ahead: this slab's ahead fill */
+            int sfa_used = 0;
             uint32_t hn_s = 0, nacc_s = 0;
             double td_start, tv_before, cf_start, join_start;
 
@@ -3537,52 +6042,166 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * the loop top. next_ready says it is prepared and may be issued.
              * Shared by both call sites so the two cannot drift. */
             ptd_side_t tdS1 = {}, tdS0 = {};
-            auto prepare_next_q = [&]() -> int {
-                if (pipe_read_transform(&S1, &S0, &ts1[0], &ts0[0])) return -1;
+            auto prepare_next_q = [&](int defer_td_tables = 0) -> int {
+                if (pipe_read_transform(&S1, &S0, ts1_read ? NULL : &ts1[0], &ts0[0])) return -1;
                 ts_read = 1;
-                pside_swap_alt(&S1);
-                pside_swap_alt(&S0);
+                const int pre = sfa_pre;
+                sfa_pre = 0;
+                /* THE PULL COMES FIRST, ahead of the swap below, because with
+                 * --sym the swap depends on what was pulled: a follower runs
+                 * no side-1 transform, so swapping side 1's set would leave
+                 * S1.plat holding the q BEFORE its leader -- which is exactly
+                 * what the follower's resieve must not walk.  Nothing between
+                 * here and the swap reads plat: the pull is host-only, and so
+                 * is the sfa_pre read above. */
+                if (!spec_have) {
+                    spec_have = 1;
+                    wd_phase("q.select_next");
+                    spec_qr = pull_q(qi + 1, &spec_raw);
+                }
+                const int nsym = spec_qr == 1 ? sym_mode_of(&spec_raw) : 0;
+                /* --fill-ahead: the next set in turn instead of the other of
+                 * two */
+                if (fa) {
+                    spec_tset = next_set();
+                    use_set(spec_tset);
+                } else {
+                    /* side 1's set stays put for a follower: it is the
+                     * leader's, and the follower is about to read it */
+                    if (nsym != 2) pside_swap_alt(&S1);
+                    pside_swap_alt(&S0);
+                }
                 /* Slabbed: the next q's k_transform writes walk_cur, which
                  * this last slab's TD still reads; turn the cursors as for a
-                 * next slab. The new walk_cur is this slab's output, which
-                 * nothing needs once the q is over. */
+                 * next slab. Under across-q --slab-fill-ahead (pre), side 1's
+                 * transform already wrote walk_x and its slab-0 ahead fill
+                 * wrote walk_next, so promote walk_x -> walk_cur and preserve
+                 * walk_next while keeping this slab's start in walk_spare. */
                 if (SLABBED) {
-                    pside_rotate_walk(&S1);
+                    if (pre)            pside_rotate_walk_sfa_q(&S1);
+                    else if (nsym != 2) pside_rotate_walk(&S1);
                     pside_rotate_walk(&S0);
                 }
-                spec_have = 1; spec_issued = 0;
+                spec_issued = 0; spec_sfa_tr = 0;
                 spec_th1 = spec_th0 = 0;
-                wd_phase("q.select_next");
-                spec_qr = pull_q(qi + 1, &spec_raw);
+                spec_fa = -1;
                 if (spec_qr == 1) {
                     qsel_t vq = spec_raw;
                     if (qsel_validate(&vq, POLY, cfg->sq_side) == QSEL_VALID) {
                         qlat_t Ln;
-                        qlat_build(&Ln, vq.q, vq.rho, POLY->skew);
+                        if (pre) {
+                            Ln = spec_L;
+                        } else {
+                            /* build_lat is qlat_build for a q with no map,
+                             * and the leader's basis mapped for a follower. */
+                            if (build_lat(&vq, &Ln)) return -1;
+                            spec_L = Ln;
+                        }
                         next_wq = vq.q; next_wrho = vq.rho;
                         /* The watchdog names the q being worked on: the next
                          * one while it is prepared, this one again after. */
                         wd_q((unsigned long long)vq.q, (unsigned long long)vq.rho,
                              (unsigned long long)nqdone);
                         wd_phase("q.prepare_next");
+                        /* Under across-q --slab-fill-ahead, side 0's k_transform
+                         * runs on st_sfa beside side 1's slab-0 apply instead of
+                         * serialising ahead of it on st_sv. Wait for this slab's
+                         * side-0 fill (S0.ev[2]) first so its dead output cursor
+                         * (now S0.walk_cur) is free. */
+                        cudaStream_t stx0 = 0;
+                        if (pre) {
+                            if (!pipe_event_done(S0.ev[2]) &&
+                                CUDA_CHECKED(cudaStreamWaitEvent(st_sfa, S0.ev[2], 0)))
+                                return -1;
+                            stx0 = st_sfa;
+                        }
                         /* Silent here, and the setup print is left as the
                          * single-queued run leaves it: a q prepared ahead is
                          * not yet a q the band has reached. */
                         const int nv = norm_verbose;
                         norm_verbose = 0;
-                        const int pn = prepare_sides(&Ln, &spec_th1, &spec_th0, 1);
+                        const int pn = prepare_sides(&Ln, &spec_th1, &spec_th0,
+                                                     1, pre, stx0, nsym);
                         norm_verbose = nv;
+                        /* Its small-prime TD tables too, so its loop top only
+                         * swaps them in (pipe_td_take_next). */
+                        /* --fill-ahead: its side-1 fill, now, before the
+                         * host builds the tables below */
+                        const int pf = pn == 0 && fa ? fill_ahead(cur_ws ^ 1) : 0;
+                        if (pn == 0 && fa && !pf) spec_fa = cur_ws ^ 1;
+                        /* the fill's issue named itself; the tables are not it */
+                        wd_phase("q.prepare_next");
+                        const int pt = (pn == 0 && !pf && !defer_td_tables)
+                            ? pipe_td_prepare_next(&C, fbs1, fbs0, &Ln, cfg, &tm, st_sv, &S1, &S0)
+                            : 0;
                         wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
                              (unsigned long long)nqdone);
-                        if (pn < 0) return -1;
+                        if (pn < 0 || pt || pf) return -1;
                         /* A skip is not issued: the loop top prepares the q
                          * again, warns and counts it if it gets that far. */
                         next_ready = pn == 0;
+                        if (next_ready && pre) spec_sfa_tr = 1;
                     }
                     /* An invalid q is not issued; the loop top validates it
                      * again and fails there, exactly as it would have. */
                 }
                 return 0;
+            };
+            /* --fill-ahead: the q after next, during this q's TD, once the
+             * next q's sieve is issued (spec_issued) and nothing is in
+             * spec2. Its uploads queue on st_sv behind that sieve, which
+             * reads the tables they replace; its transforms and side-1 fill
+             * go on st_fa, into this q's workspace (its records are scanned)
+             * and the set after the next q's, so they run beside the next
+             * q's applies. First the next q's TD tables, one ahead as ever,
+             * on the legacy stream ahead of its TD; and the pinned staging
+             * this rewrites is free once the next q's uploads have run
+             * (ev_up, behind this q's sieve, which is joined). */
+            auto want_after_next = [&]() -> int {
+                return fa && spec_have && spec_issued && !spec2.have &&
+                       slab + 1 == slab_plan->nslab && !g_pipe_stop &&
+                       !count_limit_before(qi + 2, nqdone + 2);
+            };
+            auto prepare_after_next = [&]() -> int {
+                if (CUDA_CHECKED(cudaEventSynchronize(S1.ev_up)) ||
+                    CUDA_CHECKED(cudaEventSynchronize(S0.ev_up)))
+                    return -1;
+                /* the next q's TD tables last: they are needed only at its
+                 * TD, and the transforms are what the card waits on */
+                auto next_tables = [&]() -> int {
+                    return !(C.sm_next_ok && C.sm_next_q == spec_L.q &&
+                             C.sm_next_rho == spec_L.rho) &&
+                           pipe_td_prepare_next(&C, fbs1, fbs0, &spec_L, cfg, &tm, 0, &S1, &S0);
+                };
+                spec2.have = 1; spec2.ready = 0; spec2.fa = -1;
+                spec2.th1 = spec2.th0 = 0;
+                wd_phase("q.select_after_next");
+                spec2.qr = pull_q(qi + 2, &spec2.raw);
+                if (spec2.qr != 1) return next_tables() ? -1 : 0;
+                qsel_t vq = spec2.raw;
+                /* an invalid q is not issued; its loop top fails on it */
+                if (qsel_validate(&vq, POLY, cfg->sq_side) != QSEL_VALID)
+                    return next_tables() ? -1 : 0;
+                if (build_lat(&vq, &spec2.L)) return -1;
+                spec2.wq = vq.q; spec2.wrho = vq.rho;
+                wd_q((unsigned long long)vq.q, (unsigned long long)vq.rho,
+                     (unsigned long long)nqdone);
+                wd_phase("q.prepare_after_next");
+                spec2.tset = next_set();
+                use_set(spec2.tset);
+                const int nv = norm_verbose;
+                norm_verbose = 0;
+                const int pn = prepare_sides(&spec2.L, &spec2.th1, &spec2.th0, 1);
+                norm_verbose = nv;
+                const int pf = pn == 0 ? fill_ahead(cur_ws) : 0;
+                wd_phase("q.prepare_after_next");
+                wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
+                     (unsigned long long)nqdone);
+                if (pn < 0 || pf) return -1;
+                /* a skip is not issued: its loop top prepares it again */
+                spec2.ready = pn == 0;
+                if (spec2.ready) { spec2.fa = cur_ws; n_two_ahead++; }
+                return next_tables() ? -1 : 0;
             };
             /* ONE POINT, every arm: once this slab is fully issued and before
              * its last join. TD's views are taken here (nothing between here
@@ -3594,19 +6213,54 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * queue on st_sv behind this slab's apply. Same stop and budget
              * conditions as the issue point used, which now only issues.
              *
+             * NOT HERE when this slab's sieve has already finished (--q-prep
+             * auto): there is then no wait to hide the preparation in, and
+             * the card idled through it and the next q's TD tables -- ~0.4 ms
+             * in 48% of C143's q (finding 120). It moves to this slab's trial
+             * division (td_busy_wait), after the intersection and TD's
+             * kernels are queued. --q-prep td moves it always, join never.
+             *
              * A FAILURE HERE MAY NOT BE THE PREPARATION'S. This slab's sieve
              * is still in flight, so a fault in its fill or apply surfaces
              * at the first CUDA call made here, not at its join. Drain, and
              * say so, rather than let the error name the next q's upload. */
+            auto want_next_q = [&]() -> int {
+                return qpipe && slab + 1 == slab_plan->nslab && !g_pipe_stop &&
+                       !count_limit_before(qi + 1, nqdone + 1);
+            };
             auto views_and_prep = [&]() -> int {
                 tdS1 = pipe_td_side(&S1);
                 tdS0 = pipe_td_side(&S0);
-                if (!(qpipe && slab + 1 == slab_plan->nslab && !g_pipe_stop &&
-                      !count_limit_before(qi + 1, nqdone + 1)))
+                /* --sym: plat and rowrt are already the leader's -- a
+                 * follower prepared no side 1 -- but the walk cursors are
+                 * per SLAB, and only a fill advances them.  The resieve
+                 * replays them, so it gets the leader's, from the snapshot
+                 * taken inside the leader's own slab. */
+                if (q_sym == 2 && sym_walk)
+                    tdS1.walk_cur = sym_walk + (size_t)slab * S1.nfb;
+                if (!want_next_q()) return 0;
+                /* --fill-ahead: prepared already, two ahead, during the
+                 * previous q's TD (promoted from spec2 at the loop top) */
+                if (next_prepared) return 0;
+                /* S0.ev[5] is the last of this slab's sieve on its stream */
+                if (cfg->q_prep == PIPE_QPREP_TD ||
+                    (cfg->q_prep == PIPE_QPREP_AUTO && pipe_event_done(S0.ev[5]))) {
+                    prep_deferred = 1;
                     return 0;
+                }
                 next_prepared = 1;
                 if (prepare_next_q()) {
-                    const cudaError_t e = cudaStreamSynchronize(st_sv);
+                    /* and st_fa, where the preparation may have queued the
+                     * next q's transforms and fill */
+                    cudaError_t e = cudaStreamSynchronize(st_sv);
+                    if (st_fa) {
+                        const cudaError_t ef = cudaStreamSynchronize(st_fa);
+                        if (e == cudaSuccess) e = ef;
+                    }
+                    if (st_sfa) {
+                        const cudaError_t ef = cudaStreamSynchronize(st_sfa);
+                        if (e == cudaSuccess) e = ef;
+                    }
                     fprintf(stderr, "  q=%llu: the error above surfaced while"
                             " preparing the next q, with this q's last slab"
                             " still sieving (%s); either may be its source\n",
@@ -3614,6 +6268,56 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     return -1;
                 }
                 return 0;
+            };
+            /* --q-prep: the deferred preparation, run by pipe_td_perq once
+             * phase 2 is queued -- the card has that to itself while the host
+             * works -- and issued, as the issue point would have, if it may
+             * be. The intersection and record scan were already waited for,
+             * so nothing the next sieve overwrites is still read (it queues
+             * behind them on st_sv in any case), and TD reads none of it. Its
+             * time comes out of TD's (t_busy). */
+            double t_busy = 0;
+            auto td_busy_wait = [&]() -> int {
+                const int deferred = prep_deferred && want_next_q();
+                prep_deferred = 0;
+                if (!deferred && !want_after_next()) return 0;
+                const double h0 = host_ms();
+                int r = 0;
+                if (deferred) {
+                    const int defer_td = sfa;
+                    next_prepared = 1;
+                    r = prepare_next_q(defer_td);
+                    if (!r && next_ready && !g_pipe_stop) {
+                        wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
+                        wd_phase("q.issue_next");
+                        r = issue_ahead(0, 3, sym_mode_of(&spec_raw));
+                        if (!r) { spec_issued = 1; n_ahead_q++; n_ahead_td++; }
+                        if (!r && defer_td) {
+                            wd_phase("q.prepare_next");
+                            r = pipe_td_prepare_next(&C, fbs1, fbs0, &spec_L, cfg, &tm, 0, &S1, &S0);
+                        }
+                        wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
+                             (unsigned long long)nqdone);
+                    }
+                }
+                /* --fill-ahead: and the q after next, behind it */
+                if (!r && want_after_next()) r = prepare_after_next();
+                wd_phase("slab.trialdiv");
+                t_busy += host_ms() - h0;
+                if (!r) return 0;
+                /* This slab's TD is in flight: a fault in it can surface in
+                 * the preparation's calls as easily as in their own. Every
+                 * stream drains (st_fa holds the preparations' transforms
+                 * and fills), so the unwind frees nothing still in use. */
+                cudaStreamSynchronize(st_sv);
+                if (st_fa) cudaStreamSynchronize(st_fa);
+                if (st_sfa) cudaStreamSynchronize(st_sfa);
+                const cudaError_t e = cudaStreamSynchronize(0);
+                fprintf(stderr, "  q=%llu slab %u: the error above surfaced while"
+                        " preparing the next q under this slab's trial division"
+                        " (%s); either may be its source\n",
+                        (unsigned long long)cur->q, slab, cudaGetErrorString(e));
+                return -1;
             };
             if (ahead) {
                 ahead = 0;
@@ -3623,7 +6327,38 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * remain.
                  * On a soft skip this behaves like the concurrent arm: side 0
                  * ran anyway, and the q is abandoned below either way. */
-                sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, 1);
+                /* --sym: a follower had no side-1 work issued for it, so
+                 * there is nothing to join; the leader's count stands in. */
+                if (q_sym == 2) {
+                    sv1 = 0;
+                    S1.nsurv = sym_nsurv[slab];
+                    s1_mean_record(slab, S1.nsurv, J_here);
+                } else {
+                    sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, 1);
+                    if (!sv1) {
+                        s1_mean_record(slab, S1.nsurv, J_here);
+                        if (q_sym == 1) sym_slab_done(slab);
+                    }
+                }
+                /* --fill-ahead: side 1's fill ran on st_fa, timed there; the
+                 * apply waited on its end, so both events are complete */
+                if (sv1 >= 0 && q_fa >= 0)
+                    sf1 += (float)time_kernel(fa_t0[q_fa], fa_t1[q_fa]);
+                /* --slab-fill-ahead: on st_sfa beside the previous slab's
+                 * apply; read now, while its events are this slab's, and
+                 * banked apart (tsfa) with the slab's other times below */
+                if (sv1 >= 0 && sv_sfa >= 0) {
+                    sfa1 = (float)time_kernel(fa_t0[sv_sfa], fa_t1[sv_sfa]);
+                    sfa_used = 1;
+                }
+                if (sv1 >= 0 && q_sfa_tr && slab == 0) {
+                    if (CUDA_CHECKED(cudaEventSynchronize(sfa_tr1))) {
+                        cudaStreamSynchronize(st_sv);
+                        rc = -1; break;
+                    }
+                    ts1[0] = time_kernel(sfa_tr0, sfa_tr1);
+                    ts1_read = 1;
+                }
                 /* Side 1 failing hard is not a reason to call into a sticky
                  * error again and have it blamed on side 0. Drain the stream
                  * so `done:` frees nothing a kernel is still writing. */
@@ -3646,7 +6381,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * HERE and wrong in the serial arm, which is exactly the kind
                  * of divergence output identity cannot catch. */
                 int i1 = issue_side(1, xmax, j_base);
-                int i0 = i1 ? -1 : issue_side(0, xmax, j_base);
+                int i0 = i1 ? -1 : issue_side(0, xmax, j_base, NULL, slab);
                 /* A failed ISSUE leaves launches in flight with nobody to
                  * await them, and `done:` below frees the bucket array they
                  * are writing into. Drain before unwinding. */
@@ -3654,6 +6389,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 /* qpipe is never granted with --fill-concurrent: views only. */
                 if (views_and_prep()) { rc = -1; break; }
                 sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, concurrent);
+                if (!sv1) s1_mean_record(slab, S1.nsurv, J_here);
                 sv0 = pipe_side_sieve_join(0, &S0, &sf0, &sa0, concurrent);
                 /* NOTHING collapses sv0 into sv1 here, and an earlier
                  * `if (sv1 > 0 && sv0 > 0) sv0 = 0;` was dead code: below,
@@ -3671,15 +6407,43 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * naming two sides is arguably the more useful report -- but it
                  * is a real divergence that the relations-identity gate cannot
                  * see, so it is recorded rather than papered over. */
+            } else if (q_sym == 2) {
+                /* --sym: THE WHOLE POINT.  No transform, no fill, no apply
+                 * and no join on side 1 -- the leader's bitmap, cursors and
+                 * survivor count for this slab stand in for all of it, and
+                 * they are already on the card.  Side 0 then runs exactly as
+                 * it would have, gated on the same bitmap it would have been
+                 * gated on. */
+                sv1 = 0;
+                S1.nsurv = sym_nsurv[slab];
+                s1_mean_record(slab, S1.nsurv, J_here);
+                sv0 = issue_side(0, xmax, j_base, NULL, slab, q_sym);
+                if (!sv0 && views_and_prep()) {
+                    cudaDeviceSynchronize();
+                    rc = -1; break;
+                }
+                if (!sv0)
+                    sv0 = pipe_side_sieve_join(0, &S0, &sf0, &sa0, concurrent);
+                if (sv0 < 0) cudaDeviceSynchronize();
             } else {
-                sv1 = issue_side(1, xmax, j_base);
-                if (!sv1)
+                /* --slab-fill-ahead: and the next slab's fill beside its apply */
+                sv1 = issue_side1(slab, xmax, j_base, NULL, q_sym);
+                if (!sv1) {
                     sv1 = pipe_side_sieve_join(1, &S1, &sf1, &sa1, concurrent);
+                    if (!sv1) {
+                        s1_mean_record(slab, S1.nsurv, J_here);
+                        if (q_sym == 1) sym_slab_done(slab);
+                    }
+                }
+                if (sv1 >= 0 && sv_sfa >= 0) {
+                    sfa1 = (float)time_kernel(fa_t0[sv_sfa], fa_t1[sv_sfa]);
+                    sfa_used = 1;
+                }
                 if (!sv1) {
                     /* --fill-gate: side 1 has been joined, so its bitmap for
                      * this slab is complete. Refused with --fill-concurrent,
                      * whose side 0 is issued before side 1 finishes. */
-                    sv0 = issue_side(0, xmax, j_base);
+                    sv0 = issue_side(0, xmax, j_base, NULL, slab);
                     if (!sv0 && views_and_prep()) {
                         cudaDeviceSynchronize();
                         rc = -1; break;
@@ -3697,6 +6461,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * already synchronised. */
                 if (sv1 < 0 || sv0 < 0) cudaDeviceSynchronize();
             }
+            /* --sym: this leader's algebraic sieve is not to be reused.  Any
+             * abandonment will do, whichever side raised it: the q stops
+             * here, so the slabs above this one keep the PREVIOUS leader's
+             * sieve, and a bucket overflow means even this slab's is not to
+             * be trusted. */
+            if ((sv1 || sv0) && q_sym == 1) sym_broken = 1;
             if (sv1 < 0 || sv0 < 0) { rc = -1; break; }
             if (sv1 > 0 || sv0 > 0) {
                 /* Skipped BEFORE the intersect/TD/emit below, so nothing from
@@ -3724,12 +6494,28 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * the repair would be right in one arm and wrong in the other.
                  * Abandoning the rest of the q is the cheap, obviously-correct
                  * repair in both; slabs already emitted keep their relations. */
+                /* --slab-fill-ahead: the next slab's fill, issued beside this
+                 * slab's apply, may still be writing a workspace and a cursor
+                 * buffer that the next q's preparation and fill reuse, on
+                 * other streams. Rare: wait it out. */
+                sfa_pre = 0;
+                if (sfa_next >= 0) {
+                    const int w = sfa_next;
+                    sfa_next = -1;
+                    if (CUDA_CHECKED(cudaEventSynchronize(fa_t1[w]))) {
+                        rc = -1; break;
+                    }
+                }
                 nslab_skipped   += slab_plan->nslab - slab;
                 nslab_skipped_q += slab_plan->nslab - slab;
                 break;
             }
             ts1[1] += sf1; ts1[2] += sa1;
             ts0[1] += sf0; ts0[2] += sa0;
+            /* --slab-fill-ahead: a skipped slab's, like its fill and apply,
+             * is not counted; nor is a fill abandoned with its q */
+            tsfa += sfa1;
+            if (sfa_used) n_slab_fill_ahead++;
             if (concurrent) {
                 /* The overlap the two sides actually achieved, measured on one
                  * origin. Both side streams are released by the same
@@ -3769,88 +6555,329 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             side_surv1 += S1.nsurv; side_surv0 += S0.nsurv;
 
             wd_phase("slab.intersect");
-            PIPE_CK(cudaMemset(d_n, 0, 4));
-            PIPE_CK(cudaMemset(d_pre, 0, 8));
-            PIPE_CK(cudaMemset(d_two, 0, (size_t)nbitword * 4));
-            PIPE_CK(cudaEventRecord(ea));
-            k_intersect_compact<1, SLABBED><<<blocks, cfg->threads>>>(
-                S1.survbits, S0.survbits, nbitword, cfg->logI,
-                Lq.a0, Lq.a1, Lq.b0, Lq.b1, (int64_t)Lq.q,
-                NULL, NULL, NULL, 0u, d_n, d_pre, d_two, NULL, j_base);
-            PIPE_CK(cudaEventRecord(eb));
+            /* --q-pipeline: the intersection and record scan run on st_sv,
+             * behind this slab's sieve and ahead of the next, so neither
+             * handoff crosses streams: on this host a kernel waiting on
+             * another stream's event starts ~51 us after it, against ~3.5 us
+             * in stream order (finding 133). (Behind the early side-1 apply,
+             * the scan moves to st_rs, below.) They overwrite d_two, C.d_cnt,
+             * C.d_sum (under fuse_prep) and the pair list (rp), which the
+             * previous slab's TD reads on the legacy stream: st_sv waits for
+             * etd, recorded inside pipe_td_perq behind every reader of d_two,
+             * C.d_cnt, C.d_sum and rp (after both resieves, and after phase
+             * 1's d_cnt readback on empty slabs). That wait is load-bearing
+             * under intra-q deferred E[14], where the previous slab's TD may
+             * still be running on the legacy stream -- and once etd completes,
+             * the intersection and next sieve run beside that TD's remaining
+             * phase 2, record pass and k_cof_enqueue (finding 135, finding
+             * 180). Single-queued, all of it stays on the legacy stream. */
+            const cudaStream_t sis = qpipe ? st_sv : 0;
+            if (qpipe && !pipe_event_done(etd))
+                PIPE_CK(cudaStreamWaitEvent(st_sv, etd, 0));
+            const int is_th = (cfg->threads < 256) ? cfg->threads : 256;
+            const int fuse_prep = ((is_th & 31) == 0) && ((nbitword % TD_GROUP_W) == 0)
+                               && C.d_cnt && C.d_sum;
+            PIPE_CK(cudaMemsetAsync(d_n, 0, 8, sis));
+            if (!fuse_prep) PIPE_CK(cudaMemsetAsync(d_pre, 0, 8, sis));
+            /* No clear of d_two: intersection stores every word outright. */
+            PIPE_CK(cudaEventRecord(ea, sis));
+            /* --sym: a follower intersects against the LEADER's side-1
+             * snapshot, not its own survbits, which it never filled.  Both
+             * paths take it -- upstream's fused prepare and the compact
+             * fallback -- because which one runs is decided by threadgroup
+             * arithmetic that knows nothing about symmetry. */
+            uint32_t *const s1bits = q_sym == 2 ? sym_bits_at(slab) : S1.survbits;
+            if (fuse_prep) {
+                k_intersect_bitmap<SLABBED><<<blocks, is_th, 0, sis>>>(
+                    s1bits, S0.survbits, nbitword, cfg->logI,
+                    Lq.a1, Lq.b1, (int64_t)Lq.q,
+                    d_n, d_two, j_base, d_n + 1, C.d_cnt, C.d_sum);
+            } else {
+                k_intersect_compact<1, SLABBED><<<blocks, cfg->threads, 0, sis>>>(
+                    s1bits, S0.survbits, nbitword, cfg->logI,
+                    Lq.a0, Lq.a1, Lq.b0, Lq.b1, (int64_t)Lq.q,
+                    NULL, NULL, NULL, 0u, d_n, d_pre, d_two, NULL, j_base, d_n + 1);
+            }
+            PIPE_CK(cudaEventRecord(eb, sis));
+            /* --fill-ahead: the next q's side-1 apply, now. It needs only this
+             * slab's intersection to be done with S1.survbits, which it
+             * follows on st_sv (--fill-ahead runs only under --q-pipeline); its fill
+             * ran ahead into its own workspace, and nothing it touches is
+             * read by the record scan below. Its side 0, whose fill does
+             * overwrite what the scan reads, goes at the issue point behind
+             * the record scan as before. Saves the card waiting through the
+             * issue's calls (k_record_scan -> k_apply, 3.6% at c135). */
+            int early1 = 0;
+            if (fa && slab + 1 == slab_plan->nslab && next_prepared && next_ready &&
+                !g_pipe_stop && spec_fa >= 0) {
+                /* the watchdog names the next q while it is issued, as at
+                 * the issue point */
+                wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
+                wd_phase("q.issue_next.side1");
+                if (issue_ahead(0, 1, sym_mode_of(&spec_raw))) {
+                    const cudaError_t e = cudaStreamSynchronize(st_sv);
+                    fprintf(stderr, "  q=%llu slab %u: the error above surfaced"
+                            " while issuing the next q's side-1 apply, with this"
+                            " slab's intersection still running (%s); either may"
+                            " be its source\n", (unsigned long long)cur->q, slab,
+                            cudaGetErrorString(e));
+                    rc = -1; break;
+                }
+                wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
+                     (unsigned long long)nqdone);
+                wd_phase("slab.intersect");
+                /* the record scan below reads this q's workspace through bk0,
+                 * which the issue pointed at the next q's */
+                use_ws(cur_ws);
+                early1 = 1;
+            }
+            /* --resieve-scan: side 0's records on two-sided survivors, copied
+             * out HERE because the issue point below hands the bucket array
+             * to the next fill (behind the scan) before this slab's TD runs.
+             * Its counters ride the same wait as the count. d_rsc[1] is the
+             * fill's own.
+             *
+             * With the early side-1 apply queued on st_sv, the scan, the
+             * copies and eisect go on st_rs behind eb instead: in stream order
+             * behind the apply, the scan had the card to itself (0% of it
+             * overlapped, against 79% in the apply's tail on the legacy
+             * stream). At the greatest priority its blocks are dispatched
+             * ahead of the apply's undispatched ones, so eisect completes long
+             * before st_sv reaches its wait on it at the issue point -- and a
+             * wait on an event already complete costs what stream order does
+             * (~3.5 us), where one still pending when its stream reaches it
+             * costs ~35-50 us (finding 134). The host's wait returns then too,
+             * so TD is queued behind the apply instead of after it. */
+            const cudaStream_t srs = early1 ? st_rs : sis;
+            if (early1) PIPE_CK(cudaStreamWaitEvent(st_rs, eb, 0));
+            if (rs_on) {
+                PIPE_CK(cudaMemsetAsync(d_rsc, 0, 4, srs));
+                PIPE_CK(cudaEventRecord(escan0, srs));
+                if (bk0.u2) {
+                    k_record_scan_u2<<<xmax >> cfg->log_region, PIPE_SCAN_THREADS, 0, srs>>>(
+                        (const uint2 *)d_ridx, bk0.cursor,
+                        bklay_at(bk0.lay, SLABBED ? j_base : 0u), cfg->log_region,
+                        d_two, S0.primes, rp_x, rp_p,
+                        rs_pcap, d_rsc);
+                } else {
+                    k_record_scan<<<xmax >> cfg->log_region, PIPE_SCAN_THREADS, 0, srs>>>(
+                        (const uint32_t *)bk0.bucket, bk0.cursor,
+                        bklay_at(bk0.lay, SLABBED ? j_base : 0u), d_ridx,
+                        bk0.icap, cfg->log_region,
+                        d_two, S0.primes, rp_x, rp_p,
+                        rs_pcap, d_rsc);
+                }
+                PIPE_CK(cudaEventRecord(escan, srs));
+                PIPE_CK(cudaMemcpyAsync(C.h_rb->rscan, d_rsc, 8,
+                                        cudaMemcpyDeviceToHost, srs));
+            }
             /* The count by an async copy queued after eb (so the intersect
-             * timing excludes it) and one wait on the legacy stream, where
-             * the kernel and the copy run -- not a synchronous round trip
-             * after the wait (finding 113). */
-            PIPE_CK(cudaMemcpyAsync(&C.h_rb->isect, d_n, 4,
-                                    cudaMemcpyDeviceToHost, 0));
-            PIPE_CK(cudaStreamSynchronize(0));
-            PIPE_CK(cudaGetLastError());
-            tis += time_kernel(ea, eb);
-            hn_s = C.h_rb->isect;
+             * timing excludes it) and one wait, on the stream where the
+             * kernel and the copy run -- not a synchronous round trip after
+             * the wait (finding 113). */
+            /* both words of d_n: isect and isect_row0 (layout asserted at
+             * pipe_td_t) */
+            PIPE_CK(cudaMemcpyAsync(&C.h_rb->isect, d_n, 8,
+                                    cudaMemcpyDeviceToHost, srs));
+            /* --fill-ahead: this q's workspace is free once its records are
+             * scanned; its applies were joined above */
+            if (fa) PIPE_CK(cudaEventRecord(ws_free[cur_ws], srs));
+            /* what the host waits on below, and the next sieve on st_sv
+             * behind the early apply, ahead of anything issued next */
+            if (qpipe) PIPE_CK(cudaEventRecord(eisect, srs));
 
             /* ---- --q-pipeline issue point ----
              *
-             * This slab's sieve and intersection are complete and nothing
-             * reads its survbits again, so the next unit of work -- the next
-             * slab of this q, or after the last slab the next q -- can be
-             * sieved on st_sv while this slab is trial-divided on the legacy
-             * stream. TD's view of each side (tdS1/tdS0) was taken before this
-             * slab's last join (views_and_prep), before anything moved. A next
-             * slab turns the walk cursors here (pside_rotate_walk); a next q
-             * was already prepared there, which swapped plat/rowrt (its
+             * The next unit of work -- the next slab of this q, or after the
+             * last slab the next q -- is sieved on st_sv while this slab is
+             * trial-divided on the legacy stream. It is issued HERE, before
+             * the wait for the intersection below, so the card does not idle
+             * through that wait's round trip and the issue's launches (1.2% of
+             * C143's wall, finding 120). The next sieve overwrites what the
+             * work just queued reads -- both survbits (the intersection), the
+             * bucket array, its cursors and side 0's index (k_record_scan)
+             * and the index's overflow word d_rsc[1] (its copy) -- which is
+             * why all of it runs on st_sv, ahead of the next sieve in stream
+             * order, or behind the early side-1 apply on st_rs, where st_sv
+             * first waits on eisect (issue_behind_isect).
+             *
+             * The issue reads nothing that wait returns: the joins and any
+             * bucket-overflow skip came before, and TD reads none of it. One
+             * thing decided after the wait does change what the issued sieve
+             * may touch: the next fill is configured with side 0's index
+             * while rs_on, and a pair list that then fails to grow turns the
+             * scan off, so that branch drains st_sv before freeing the index.
+             * Any other decision below the wait that would reconfigure the
+             * next sieve needs the same drain.
+             *
+             * TD's view of each side (tdS1/tdS0) was taken before this slab's
+             * last join (views_and_prep), before anything moved. A next slab
+             * turns the walk cursors here (pside_rotate_walk); a next q was
+             * already prepared there, which swapped plat/rowrt (its
              * k_transform would otherwise overwrite them under this q's
-             * resieve), so here it is only issued.
+             * resieve), so here it is only issued -- unless its preparation
+             * was deferred to this slab's TD (--q-prep), which then issues it
+             * itself (td_busy_wait) and finds nothing issued here.
              *
              * Everything the loop top checks for the next q -- stop, ceiling,
              * checkpoints -- still runs there, before any of its output is
              * consumed; a q issued here and then not processed is simply
              * drained at the loop exit and resumed from, never counted. */
-            /* Called by pipe_td_perq once both sides' resieves are queued
-             * (they are the last readers of this slab's bucket records), or
-             * below if it returned before reaching them -- a slab with no
-             * survivors, or a skip. The next unit's fill rewrites the bucket
-             * arrays, so st_sv waits on the resieves' end (C.ev[14]) first. */
-            int issue_done = 0;
-            const std::function<int()> issue_next = [&]() -> int {
-                if (issue_done) return 0;
-                issue_done = 1;
-                if (qpipe && (slab + 1 < slab_plan->nslab || next_prepared) &&
-                    cudaStreamWaitEvent(st_sv, C.ev[14], 0) != cudaSuccess)
-                    return -1;
-                if (qpipe && slab + 1 < slab_plan->nslab) {
-                    /* The next slab of this q. Its fill starts from this slab's
-                     * output cursor; the cursor this slab started from stays with
-                     * its TD (tdS1/tdS0 above), so the three turn. plat and rowrt
-                     * belong to the whole q and are not touched. No stop or
-                     * budget check: a q is never left half-sieved, single-queued
-                     * or not. */
-                    pside_rotate_walk(&S1);
-                    pside_rotate_walk(&S0);
-                    rotated = 1;
-                    wd_phase("slab.issue_next");
-                    if (issue_ahead(slab + 1)) return -1;
-                    ahead = 1;
-                    n_ahead_slab++;
-                } else if (qpipe && next_prepared) {
-                    /* The next q, after this q's last slab, prepared before its
-                     * join (views_and_prep). Issued only if the stop flag is still
-                     * clear: a q prepared and not issued is consumed at the loop
-                     * top like any other, after the end-of-q drain below. */
-                    if (next_ready && !g_pipe_stop) {
-                        wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
-                        wd_phase("q.issue_next");
-                        if (issue_ahead(0)) return -1;
-                        wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
-                             (unsigned long long)nqdone);
-                        spec_issued = 1;
-                        n_ahead_q++;
+            auto issue_behind_isect = [&](uint32_t sl, int sides, int symm) -> int {
+                if ((!early1 || !CUDA_CHECKED(cudaStreamWaitEvent(st_sv, eisect, 0))) &&
+                    !issue_ahead(sl, sides, symm))
+                    return 0;
+                /* This slab's intersection and record scan are still queued
+                 * ahead on st_sv (or st_rs), so a fault in either can surface
+                 * in the issue's calls as easily as in its own -- the case
+                 * views_and_prep reports the same way. */
+                cudaError_t e = cudaStreamSynchronize(st_sv);
+                if (early1) {               /* both, whatever the first said */
+                    const cudaError_t er = cudaStreamSynchronize(st_rs);
+                    if (e == cudaSuccess) e = er;
+                }
+                if (st_sfa) {               /* the ahead fill the issue made */
+                    const cudaError_t ef = cudaStreamSynchronize(st_sfa);
+                    if (e == cudaSuccess) e = ef;
+                }
+                fprintf(stderr, "  q=%llu slab %u: the error above surfaced"
+                        " while issuing the next %s, with this slab's"
+                        " intersection still running (%s); either may be its"
+                        " source\n", (unsigned long long)cur->q, slab,
+                        sl ? "slab" : "q", cudaGetErrorString(e));
+                return -1;
+            };
+            if (qpipe && slab + 1 < slab_plan->nslab) {
+                /* The next slab of this q. Its fill starts from this slab's
+                 * output cursor; the cursor this slab started from stays with
+                 * its TD (tdS1/tdS0 above), so the three turn. plat and rowrt
+                 * belong to the whole q and are not touched. No stop or
+                 * budget check: a q is never left half-sieved, single-queued
+                 * or not. */
+                pside_rotate_walk(&S1);
+                pside_rotate_walk(&S0);
+                rotated = 1;
+                wd_phase("slab.issue_next");
+                if (issue_behind_isect(slab + 1, 3, q_sym)) { rc = -1; break; }
+                ahead = 1;
+                n_ahead_slab++;
+                if (sfa && slab + 2 == slab_plan->nslab && !g_pipe_stop &&
+                    !count_limit_before(qi + 1, nqdone + 1)) {
+                    const int fr = slab_fill_ahead_next_q(qi + 1);
+                    wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
+                         (unsigned long long)nqdone);
+                    if (fr) {
+                        /* As issue_behind_isect reports it: this slab's
+                         * intersection and record scan and the next slab's
+                         * sieve are queued ahead, so a fault in any of them
+                         * can surface in the next q's calls. */
+                        cudaError_t e = cudaStreamSynchronize(st_sv);
+                        const cudaError_t ef = cudaStreamSynchronize(st_sfa);
+                        if (e == cudaSuccess) e = ef;
+                        fprintf(stderr, "  q=%llu slab %u: the error above surfaced"
+                                " while issuing the next q's side-1 transform and"
+                                " slab-0 fill ahead, with this slab's intersection"
+                                " and slab %u's sieve still running (%s); any of"
+                                " them may be its source\n",
+                                (unsigned long long)cur->q, slab, slab + 1,
+                                cudaGetErrorString(e));
+                        rc = -1; break;
                     }
                 }
-                return 0;
-            };
+            } else if (qpipe && next_prepared) {
+                /* The next q, after this q's last slab, prepared before its
+                 * join (views_and_prep). Issued only if the stop flag is still
+                 * clear: a q prepared and not issued is consumed at the loop
+                 * top like any other, after the end-of-q drain below. */
+                /* once its side 1 went early, its side 0 must follow */
+                if (early1 || (next_ready && !g_pipe_stop)) {
+                    wd_q(next_wq, next_wrho, (unsigned long long)nqdone);
+                    wd_phase("q.issue_next");
+                    if (issue_behind_isect(0, early1 ? 2 : 3,
+                                           sym_mode_of(&spec_raw))) { rc = -1; break; }
+                    wd_q((unsigned long long)cur->q, (unsigned long long)cur->rho,
+                         (unsigned long long)nqdone);
+                    spec_issued = 1;
+                    n_ahead_q++;
+                }
+            }
+
+            wd_phase("slab.intersect_wait");
+            /* --q-pipeline: eisect, not st_sv, which holds the next sieve now */
+            PIPE_CK(qpipe ? cudaEventSynchronize(eisect) : cudaStreamSynchronize(0));
+            PIPE_CK(cudaGetLastError());
+            tis += time_kernel(ea, eb);
+            hn_s = C.h_rb->isect;
+            hrow0 += C.h_rb->isect_row0;
+            /* Side 0 from the pairs only if every record found an index slot
+             * and the list held every pair; otherwise this slab walks side 0
+             * as before, and the list grows for the next. A list that cannot
+             * grow turns the scan off for the band rather than failing it. */
+            pipe_rpairs_t rpv = { rp_x, rp_p, 0 };
+            const pipe_rpairs_t *rpp = NULL;
+            if (rs_on) {
+                trs += time_kernel(escan0, escan);
+                const uint32_t np = C.h_rb->rscan[0];
+                if (C.h_rb->rscan[1]) {
+                    n_rs_idx++;
+                } else if (np > rs_pcap) {
+                    const uint32_t ncap = np + np / 2 + 1024;
+                    n_rs_grow++;
+                    /* The sieve issued above never touches the pair list, but
+                     * cudaFree may still wait it out. Growth is a band's
+                     * first-slab event (1M pairs to start, 75K-210K measured
+                     * per slab, finding 118), so that stall is left alone. */
+                    cudaFree(rp_x); cudaFree(rp_p);
+                    rp_x = rp_p = NULL;
+                    cudaError_t e = PIPE_RS_TEST_GROW_FAIL
+                        ? cudaErrorMemoryAllocation
+                        : cudaMalloc(&rp_x, (size_t)ncap * 4);
+                    if (e == cudaSuccess) e = cudaMalloc(&rp_p, (size_t)ncap * 4);
+                    if (e == cudaSuccess) {
+                        rs_pcap = ncap;
+                    } else {
+                        /* Off for the band, and everything only the scan
+                         * used goes back too -- the index is 0.90 GB at I16,
+                         * and the TD buffers that grow later want it more.
+                         * The next sieve, issued above, still writes the
+                         * index and d_rsc[1]: drain it first. Then nothing
+                         * reads them -- this slab's scan is done, the next
+                         * slab is not scanned (rs_on), and later fills are
+                         * issued without the index. */
+                        cudaGetLastError();
+                        if (st_sv && CUDA_CHECKED(cudaStreamSynchronize(st_sv))) {
+                            rc = -1; break;
+                        }
+                        cudaFree(rp_x); cudaFree(rp_p);
+                        cudaFree(d_ridx); cudaFree(d_rsc);
+                        rp_x = rp_p = d_ridx = d_rsc = NULL;
+                        rs_on = 0; rs_u2 = 0;
+                        bk0.index = bk0.index_ovf = NULL; bk0.icap = 0;
+                        bk0.u2 = 0;
+                        runlog_warn("  --resieve-scan: growing the pair list to"
+                                    " %u failed (%s); side 0 is walked for the"
+                                    " rest of the band", ncap,
+                                    cudaGetErrorString(e));
+                    }
+                } else {
+                    rpv.n = np;
+                    rpp = &rpv;
+                    n_rs_scan++;
+                }
+            }
+
+            /* Pay the previous slab's deferred E[14] join (if any) BEFORE
+             * starting td_start so pay_e14 is the sole acc_td timing owner
+             * (matching the post-slab-loop call site, with no double-count),
+             * and before advancing d_sm or launching this slab's TD so Q.n is
+             * up to date and E[0..14] / h_rb->ctr are free. */
+            if (C.e14_pending) {
+                wd_phase("slab.trialdiv");
+                if (pay_e14()) { rc = -1; break; }
+            }
             td_start = host_ms();
             tv_before = tv;
+            int spec_enq = 0;      /* this slab's k_cof_enqueue went in TD */
             {
                 uint32_t n = 0;
                 /* nqdone, NOT qi: these gates run on the first q actually
@@ -3861,24 +6888,53 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * while still reporting a pass. */
                 const int do_verify = nqdone == 0 && cfg->td_verify && hn_s != 0 &&
                     (!td_verified || cfg->cofgate);
+                /* --q-pipeline (--td-ahead): k_cof_enqueue, queued by
+                 * pipe_td_perq behind its record pass and ahead of its wait
+                 * on the counter block, on the device's count, when the
+                 * queue has room for every candidate the slab could have:
+                 * then no flush is due before it, as the host's count below
+                 * would have found too (finding 135). Only ever offered
+                 * under inline cofactorisation (want_host off). */
+                auto spec_enqueue = [&](const uint32_t *d_cnt, uint32_t bound) -> int {
+                    if ((uint64_t)Q.n + bound > Q.cap) return 0;
+                    wd_phase("slab.cof_enqueue");
+                    const int r = enqueue(bound, d_cnt);
+                    wd_phase("slab.trialdiv");
+                    return r ? -1 : 1;
+                };
                 wd_phase("slab.trialdiv");
-                /* Whose bucket records survive to here: side 0's always in
-                 * the serial arm (it filled last into the shared array), both
-                 * when each side has its own (--fill-concurrent, or the
-                 * serial arm's second array). */
-                const pbkt_t *bkr[2] = {
-                    cfg->bucket_resieve ? &bk0 : NULL,
-                    cfg->bucket_resieve && (concurrent || dual) ? &bk1 : NULL };
+                if (td_adv_rows) {
+                    if (pipe_td_advance_small(&C, td_adv_rows, blocks, cfg->threads)) {
+                        rc = -1; break;
+                    }
+                    td_adv_rows = 0;
+                }
+                /* the previous q's owed record pass, paid here as
+                 * pipe_td_perq would pay it first thing, and noted so that
+                 * a rollback of this q keeps it */
+                if (carry) {
+                    const double r0 = tm.record, h0 = host_ms();
+                    if (pipe_td_record_join(&C, &tm)) { rc = -1; break; }
+                    carry_rec = tm.record - r0; carry_td = host_ms() - h0;
+                    carry = 0;
+                }
+                const int do_defer_e14 = qpipe && cfg->td_ahead && cfg->cofactor &&
+                    slab + 1 < slab_plan->nslab;
                 const int tdrc = pipe_td_perq<SLABBED>(&C, &Lq, cfg, &tdS1, &tdS0,
-                                          d_two, xmax,
+                                          d_two, qpipe ? etd : NULL, xmax,
                                           j_base, blocks, cfg->threads, do_verify,
                                           &n, &nacc_s, &tm, &tv, want_host,
-                                          !want_host, cofgate_found, bkr,
-                                          &issue_next);
+                                          !want_host, cofgate_found, rpp,
+                                          td_busy_wait, qpipe && cfg->td_ahead,
+                                          spec_enqueue, &spec_enq, do_defer_e14,
+                                          fuse_prep);
                 if (tdrc < 0) { rc = -1; break; }
-                /* TD returned before its resieves (no survivors) or skipped
-                 * them: issue the next unit now. */
-                if (issue_next()) { rc = -1; break; }
+                /* A slab with no survivors returns before phase 2, so a
+                 * deferred preparation (or --fill-ahead's) is still owed:
+                 * pay it now. */
+                if ((prep_deferred || want_after_next()) && td_busy_wait()) {
+                    rc = -1; break;
+                }
                 if (tdrc > 0) {
                     /* Untrustworthy TD: drop THIS slab only and carry on.
                      *
@@ -3912,45 +6968,116 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                             (unsigned long long)cur->q, slab, hn_s, n);
                     rc = -1; break;
                 }
-                acc_td += host_ms() - td_start - (tv - tv_before);
+                const double slab_td_ms = host_ms() - td_start - (tv - tv_before) - t_busy;
+                if (C.e14_pending) {
+                    e14_td_ms = slab_td_ms;
+                    e14_slab = slab;
+                } else {
+                    acc_td += slab_td_ms;
+                }
             }
-            hn += hn_s;
+            if (C.e14_pending) e14_hn = hn_s;
+            else               hn += hn_s;
             nacc += nacc_s;
 
             cf_start = host_ms();
+            /* The record pass's owed wait (pipe_td_record_join), charged to
+             * trial division as it was inside pipe_td_perq, not to the
+             * cofactor stage whose bracket it now sits in. A no-op when
+             * nothing is owed. */
+            double cf_td = 0;
+            auto td_record_join = [&]() -> int {
+                const double j0 = host_ms();
+                const int r = pipe_td_record_join(&C, &tm);
+                cf_td += host_ms() - j0;
+                return r;
+            };
             /* A queue flush is safe inside a q, but it is NOT a new resume
              * point once an earlier slab of this q has been emitted. Resume
              * truncates to the previous whole-q checkpoint, so a crash still
              * replays the q atomically. */
-            if (cfg->cofactor && nacc_s) {
-                if (Q.n + nacc_s > Q.cap && cfg->cof_async) {
-                    wd_phase("slab.cofq_flush_async");
-                    if (cofa_wait(&A, &Q)) { rc = -1; break; }
-                    A.ck_pending = fr && slab == 0;
-                    if (A.ck_pending) {
-                        A.ck_next = *cur;
-                        A.ck_nq = base_nq + nqdone;
-                    }
-                    /* fc's offset is safe to take from this thread: under
-                     * --cofactor (the only mode with a cofactor queue) the
-                     * join loop writes no candidates, so it does not move. */
-                    A.ck_P = POLY; A.ck = &ck; A.ck_fc = fc;
-                    A.ck_base_rel = base_rel;
-                    A.ck_written = &ckpt_written; A.ck_warned = &ckpt_warned;
-                    cofa_start(&A, &Q, &QO, cfg, blocks, fr);
-                } else if (Q.n + nacc_s > Q.cap) {
+#if COFQ_TEST_HASH
+            if (cfg->cofactor && nacc_s) (spec_enq ? tb_qh_spec : tb_qh_host)++;
+#endif
+            if (cfg->cofactor && nacc_s && spec_enq) {
+                /* queued in pipe_td_perq (spec_enqueue) at Q.n, with room
+                 * for a bound on nacc_s: only the count is left */
+                Q.n += nacc_s;
+            } else if (cfg->cofactor && nacc_s) {
+                if (Q.n + nacc_s > Q.cap) {
+                    /* before the flush, so its synchronous work is not
+                     * charged with this slab's record pass */
+                    if (td_record_join()) { rc = -1; break; }
                     wd_phase("slab.cofq_flush");
-                    if (cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0,
-                                   cfg->lim, cfg->lpb, cfg->cof_rounds,
-                                   cfg->cof_budget, cfg->cof_chunk,
-                                   blocks, cfg->threads, fr)) {
-                        rc = -1; break;
+                    /* A flush skipped here leaves whole q past the sidecar's
+                     * offset, which resume truncates and replays exactly as
+                     * it does a later slab's flush. Until a checkpoint has
+                     * landed (the seed failed), every slab-0 flush retries:
+                     * a band that fails with none written deletes its .part. */
+                    /* Evaluated after the join, not before it: under
+                     * --cof-async ckpt_written is set by the flush thread,
+                     * and reading it while that thread may be writing it is
+                     * a race whichever answer it gives. */
+                    auto want_ck = [&] {
+                        return fr && slab == 0 &&
+                            (!ckpt_written || host_ms() - t_ckpt > PIPE_CKPT_MS);
+                    };
+                    if (cof_async) {
+                        /* THE HAND-OVER BARRIER. The enqueues wrote Q's
+                         * buffers on this thread's legacy stream; the flush
+                         * reads them on g_cof_stream, and two streams have no
+                         * ordering between them. Under --no-q-pipeline the
+                         * enqueue's own sync has already drained stream 0,
+                         * but --q-pipeline --td-ahead replaces that with an
+                         * event recorded BEFORE the speculative enqueue, so
+                         * an earlier slab's k_cof_enqueue can still be in
+                         * flight here. Once per flush (~67 q), not per slab.
+                         *
+                         * Reported rather than returned, because it is a
+                         * device error like any other and the band must not
+                         * hand a half-written queue to a thread. */
+                        if (CUDA_CHECKED(cudaStreamSynchronize(0))) {
+                            rc = -1; break;
+                        }
+                        /* Serialised: the previous flush is joined before
+                         * this one is handed over, so relations reach the
+                         * file in queue order and the output is byte for
+                         * byte what the inline path writes. */
+                        if (cofa_wait(&A, &Q)) { rc = -1; break; }
+                        if (want_ck()) {
+                            t_ckpt = host_ms();
+                            /* Written by the flush thread when it is done --
+                             * its relations are in the file by then, and the
+                             * q loop never waits on the fsync. The resume
+                             * point is THIS q, captured now, not wherever the
+                             * loop has reached when the flush lands. */
+                            A.ck_pending  = 1;
+                            A.ck_P        = POLY;
+                            A.ck          = &ck;
+                            A.ck_O        = &QO;
+                            A.ck_fc       = fc;
+                            A.ck_base_rel = base_rel;
+                            A.ck_written  = &ckpt_written;
+                            A.ck_warned   = &ckpt_warned;
+                            A.ck_next     = *cur;
+                            A.ck_nq       = base_nq + nqdone;
+                        }
+                        cofa_start(&A, &Q, &QO, cfg, blocks, fr);
+                    } else {
+                        if (cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0,
+                                       cfg->lim, cfg->lpb, cfg->cof_rounds,
+                                       cfg->cof_budget, cfg->cof_chunk,
+                                       blocks, cfg->threads, fr)) {
+                            rc = -1; break;
+                        }
+                        if (want_ck()) {
+                            t_ckpt = host_ms();
+                            pipe_try_checkpoint(POLY, cfg, &ck, &QO, fr, fc,
+                                                cur, base_rel + Q.nrel,
+                                                base_nq + nqdone,
+                                                &ckpt_written, &ckpt_warned);
+                        }
                     }
-                    if (fr && slab == 0)
-                        pipe_try_checkpoint(POLY, cfg, &ck, fr, fc, cur,
-                                            base_rel + Q.nrel,
-                                            base_nq + nqdone,
-                                            &ckpt_written, &ckpt_warned);
                 }
                 if (nacc_s > Q.cap) {
                     runlog_warn("  q=%llu slab %u: %u candidates exceeds the"
@@ -3959,25 +7086,69 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     rc = -1; break;
                 }
                 wd_phase("slab.cof_enqueue");
-                if (cof_enqueue(blocks, cfg->threads,
-                                C.d_ccof[0], C.d_cbits[0],
-                                C.d_ccof[1], C.d_cbits[1], C.d_ca, C.d_cb,
-                                C.d_cfac[0], C.d_cfn[0],
-                                C.d_cfac[1], C.d_cfn[1],
-                                nacc_s, Q.n, cfg->lpb0, cfg->lpb, &Q)) {
-                    rc = -1; break;
+                if (enqueue(nacc_s, NULL)) { rc = -1; break; }
+                /* Single-queued, the enqueue is queued, so the card has work
+                 * through this wait and the one below. Under --q-pipeline
+                 * neither is paid here: the host goes on to the next slab's
+                 * join and intersection, which then run beside the record
+                 * pass and the enqueue instead of after them -- the card sat
+                 * idle from the enqueue's end through the host's wake-up, the
+                 * loop top and the intersection's launches (k_cof_enqueue ->
+                 * k_intersect_compact, 2.0% of c135's wall, finding 135).
+                 * The next pipe_td_perq pays the record wait first and drains
+                 * the enqueue at its phase 1 wait, ahead of anything that
+                 * could free what either reads; a flush, here or at the loop
+                 * top, runs behind both on the legacy stream. A fault in
+                 * either now surfaces in a later call, and still ends the
+                 * band. */
+                if (!qpipe) {
+                    if (td_record_join()) { rc = -1; break; }
+                    /* This thread's legacy stream, never the device: under
+                     * --q-pipeline the next q is sieving on another (as at
+                     * pipe_td_perq's regrow), and under --cof-async a flush
+                     * is running on g_cof_stream -- which a device-wide sync
+                     * would wait out, undoing the overlap the flag buys. */
+                    if (CUDA_CHECKED(cudaStreamSynchronize(0)) ||
+                        CUDA_CHECKED(cudaGetLastError())) { rc = -1; break; }
                 }
-                if (CUDA_CHECKED(pipe_qsync()) ||
-                    CUDA_CHECKED(cudaGetLastError())) { rc = -1; break; }
                 Q.n += nacc_s;
-                /* --cof-async: a flush that has finished (and checkpointed
-                 * itself) is joined HERE rather than at the next queue-full,
-                 * so --target-rels sees its relations a whole flush interval
-                 * sooner. The join cannot wait: the thread has returned. */
-                if (A.busy && A.fin->load(std::memory_order_acquire))
-                    if (cofa_wait(&A, &Q)) { rc = -1; break; }
             }
-            tm.cofac += host_ms() - cf_start;
+            /* --cof-async: a flush that has finished (and checkpointed
+             * itself) is joined HERE rather than at the next queue-full, so
+             * --target-rels and the progress line see its relations a whole
+             * flush interval sooner. The join cannot wait: the thread has
+             * already returned.
+             *
+             * OUTSIDE the two enqueue arms above, and that placement is the
+             * whole of it. Inside the host arm -- where it lived until the
+             * --q-pipeline merge -- it is reachable only when spec_enqueue
+             * has refused, and spec_enqueue refuses only when the queue is
+             * too full to hold the slab's bound. So it ran just 95 times in
+             * a 1,627-q band, all of them clustered in the ~47 q before the
+             * NEXT hand-over: a join meant to recover a whole flush interval
+             * recovered the last 8% of one, and --target-rels overshot by
+             * 512 q with Q.nrel a faithful reading of the band one flush
+             * ago. Measured: 1,627 q -> 1,122, the file a byte prefix of
+             * what the unhoisted build wrote, and --q-pipeline no longer
+             * changing where the band stops.
+             *
+             * It still cannot block: cofa_wait returns at once unless the
+             * thread has signalled, and it touches Q's scalar statistics
+             * only -- never the device buffers a speculative enqueue has
+             * already written at Q.n. */
+            if (cfg->cofactor && A.busy &&
+                A.fin->load(std::memory_order_acquire))
+                if (cofa_wait(&A, &Q)) { rc = -1; break; }
+            /* Single-queued, nothing is owed here: pipe_td_perq leaves the
+             * record wait owed only when this slab has candidates and they
+             * are cofactored inline rather than written out (want_host ==
+             * 0), which is the block above, and its one way through pays it.
+             * Under --q-pipeline that way leaves it owed, to the next slab's
+             * pipe_td_perq or the end of the band. Its breaks leave it owed
+             * and end the band, where pipe_td_free's cudaFree waits the
+             * record pass out. */
+            acc_td += cf_td;
+            tm.cofac += host_ms() - cf_start - cf_td;
 
             join_start = host_ms();
             wd_phase("slab.join");
@@ -4040,6 +7211,16 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
 
             if (advance_slab(slab, J_here)) { rc = -1; break; }
         }
+        /* If a later slab broke out on a sieve soft-skip while an earlier
+         * slab's E[14] join was still owed, pay it now before q accounting or
+         * rollback runs. On a hard error (rc != 0), clear the flag and let
+         * pipe_td_free drain. */
+        if (!rc && C.e14_pending) {
+            wd_phase("slab.trialdiv");
+            if (pay_e14()) rc = -1;
+        } else if (rc) {
+            C.e14_pending = 0;
+        }
         /* A next q prepared during this q's last slab and NOT issued -- the
          * stop flag rose, this q was abandoned on a soft skip, or the next
          * q skips -- still has its table uploads in flight from the pinned
@@ -4048,9 +7229,33 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * wait for it. This is the fourth drain pipe_side_prepare_q's
          * comment lists. (Finding 114's review: the soft-skip case is not
          * reachable by any gate, as degradecheck.sh explains.) */
+        if (sfa_pre) {
+            sfa_pre = 0;
+            if (sfa_next >= 0) {
+                const int w = sfa_next;
+                sfa_next = -1;
+                if (CUDA_CHECKED(cudaEventSynchronize(fa_t1[w])) && !rc)
+                    rc = -1;
+            }
+        }
         if (next_prepared && !spec_issued) {
-            const cudaError_t e1 = cudaEventSynchronize(S1.ev[4]);
-            const cudaError_t e0 = cudaEventSynchronize(S0.ev[4]);
+            /* ev_up for the uploads under --fill-ahead, where ev[4] no longer
+             * follows them, and the ahead fill, whose workspace the loop
+             * top's own fill reuses */
+            cudaError_t e1 = cudaEventSynchronize(S1.ev[4]);
+            cudaError_t e0 = cudaEventSynchronize(S0.ev[4]);
+            if (e1 == cudaSuccess) e1 = cudaEventSynchronize(S1.ev_up);
+            if (e0 == cudaSuccess) e0 = cudaEventSynchronize(S0.ev_up);
+            if (e1 == cudaSuccess && spec_fa >= 0)
+                e1 = cudaEventSynchronize(fa_t1[spec_fa]);
+            if (sfa_next >= 0) {
+                const int w = sfa_next;
+                sfa_next = -1;
+                if (e1 == cudaSuccess) e1 = cudaEventSynchronize(fa_t1[w]);
+            }
+            /* --fill-ahead: pside_t may point at another set by now */
+            if (fa && e1 == cudaSuccess) e1 = cudaEventSynchronize(S1.xev4[spec_tset]);
+            if (fa && e0 == cudaSuccess) e0 = cudaEventSynchronize(S0.xev4[spec_tset]);
             if (!rc && (e1 != cudaSuccess || e0 != cudaSuccess)) {
                 CUDA_CHECKED(e1 != cudaSuccess ? e1 : e0);
                 rc = -1;
@@ -4106,25 +7311,91 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * not-ready event would silently report 0 ms AND latch
          * cudaErrorNotReady for the next unrelated cudaGetLastError to
          * report as fatal. Do not remove these to save the microseconds. */
-        /* --q-pipeline read them when it prepared the next q */
-        if (!ts_read && pipe_read_transform(&S1, &S0, &ts1[0], &ts0[0])) {
+        /* --q-pipeline read them when it prepared the next q. --fill-ahead
+         * reads this q's own set's events: a q prepared two ahead was
+         * transformed two preparations ago. */
+        if (fa) {
+            if (CUDA_CHECKED(cudaEventSynchronize(S1.xev4[q_tset])) ||
+                CUDA_CHECKED(cudaEventSynchronize(S0.xev4[q_tset]))) {
+                rc = -1; goto done;
+            }
+            ts1[0] = time_kernel(S1.xev0[q_tset], S1.xev4[q_tset]);
+            ts0[0] = time_kernel(S0.xev0[q_tset], S0.xev4[q_tset]);
+        } else if (!ts_read && pipe_read_transform(&S1, &S0, ts1_read ? NULL : &ts1[0], &ts0[0])) {
             rc = -1; goto done;
         }
+        /* --sym: a follower ran no side-1 transform, so S1's transform events
+         * still hold the LEADER's -- which would be counted a second time. */
+        if (q_sym == 2) ts1[0] = 0;
         /* This is the original pre-slabbing invariant: an entire special-q
          * with no two-sided survivors is suspicious and remains fatal. Empty
-         * individual slabs are allowed; only their sum is tested here. */
-        if (!hn) {
+         * individual slabs are allowed; only their sum is tested here.
+         * Row 0's (+-1, 0) count as survivors for this test although the
+         * intersection drops them (finding 156): a q whose only survivors
+         * were there sieved correctly and is an empty q, as it was before
+         * the drop, not a fault. */
+        if (!hn && (nslab_skipped_q || !hrow0)) {
             /* Still fatal when the sieve actually RAN: a fully-sieved q with
              * no two-sided survivor means something is wrong, and that
              * invariant predates slabbing. But if slabs were soft-skipped
              * above, zero is explained rather than suspicious -- do not
-             * convert a bucket overflow into a dead task by the back door. */
-            if (!nslab_skipped_q) {
-                fprintf(stderr, "  pipeline: no survivors at this q\n");
+             * convert a bucket overflow into a dead task by the back door.
+             *
+             * The second explained zero is a DEGENERATE q-lattice
+             * (qlat_degenerate in poly.c): q divides F(a,b) for a small
+             * (a,b), the reduced basis is (tiny, ~q/tiny), and the rectangle
+             * never reaches small norms: on the case below its median cell is
+             * ~57 bits larger on the algebraic side than an ordinary q's, and
+             * it keeps 0-5% of an ordinary root's two-sided survivors. Such a
+             * q was sieved in full, honestly, and a zero from it is a Poisson
+             * tail rather than a fault. Found on the C155 of 13^249+11^249 at
+             * q = 21387733 = F(-3,1), which killed the band and with it the
+             * whole hcngpu job; RESULTS.md finding 187 has the measurements.
+             *
+             * WHY THIS DOES NOT BLUNT THE INVARIANT. The exemption is decided
+             * by the lattice alone, before anything about this q's sieve is
+             * known, and it covers ~1e-4 of (q,rho) (159 of ~1.36M on that
+             * job). A fault that zeroes ordinary q still fails here on the
+             * first one it touches. The only fault it can hide is one confined
+             * to degenerate lattices, and those q already yield a few percent
+             * of an ordinary q at best -- so the most yield it could ever hide
+             * is ~1e-4 of a percent-scale share. That bound, not a yield
+             * model, is the justification; it is also why the threshold is
+             * the geometric one and not tuned to this job.
+             *
+             * Sieved FIRST and exempted only on a zero, rather than skipped up
+             * front: a degenerate q is not empty -- q = 11253973 = F(-1,3) on
+             * the same job had 10 two-sided survivors -- and anything it does
+             * find is a valid relation. */
+            const int degen = !nslab_skipped_q &&
+                              qlat_degenerate(&Lq, POLY->skew, cfg->logI);
+            if (!nslab_skipped_q && !degen) {
+                fprintf(stderr, "  pipeline: no survivors at this q"
+                        " (q=%llu rho=%llu)\n",
+                        (unsigned long long)cur->q,
+                        (unsigned long long)cur->rho);
                 PIPE_Q_ROLLBACK();
                 rc = -1; break;
             }
-            nq_lost++;
+            if (degen) {
+                /* Loud, like every other pass-over in this loop, and naming
+                 * the basis: the short vector IS the (a,b) with q | F(a,b),
+                 * which is what makes the line checkable by hand. */
+                nq_degen++;
+                runlog_warn("  q=%llu rho=%llu: no two-sided survivor on a"
+                            " degenerate q-lattice, basis (%lld,%lld)"
+                            " (%lld,%lld), so its norms are far above an"
+                            " ordinary q's (side 1: %llu survivors, side 0:"
+                            " %llu). Passed over; this is geometry, not a"
+                            " fault.",
+                            (unsigned long long)cur->q,
+                            (unsigned long long)cur->rho,
+                            (long long)Lq.a0, (long long)Lq.a1,
+                            (long long)Lq.b0, (long long)Lq.b1,
+                            (unsigned long long)side_surv1,
+                            (unsigned long long)side_surv0);
+            } else
+                nq_lost++;
             /* Roll back the accumulators this q already charged. The others
              * are either held in a local above (ts1/ts0, so acc_fi and acc_ap
              * never see this q) or added after this point.
@@ -4158,6 +7429,9 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                    ts1[0], ts1[1], ts1[2], ts1[0] + ts1[1] + ts1[2],
                    (unsigned long long)side_surv1, S1.BOUND,
                    SLABBED ? " [slabbed]" : "");
+            if (sfa)
+                printf("  side 1: and fill ahead %.3f ms, beside the previous"
+                       " slabs' applies\n", tsfa);
             /* Gated, side 0's own count is not its survivor population: its
              * fill skips every position side 1 rejected. */
             printf("  side 0: transform %.3f + fill %.3f + apply %.3f = %7.3f ms,"
@@ -4172,6 +7446,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         acc_tr += ts1[0] + ts0[0];
         acc_fi += ts1[1] + ts0[1];
         acc_ap += ts1[2] + ts0[2];
+        acc_sfa += tsfa;
         if (cfg->qspan) {
             /* Every readback in this q has already synchronised, so this is a
              * no-op drain; it is here so the elapsed read below cannot see a
@@ -4189,7 +7464,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             PIPE_CK(cudaEventSynchronize(qspan1));
             acc_qspan += time_kernel(qspan0, qspan1);
         }
-        acc_isect += tis; acc_host += th1 + th0;
+        acc_isect += tis; acc_rscan += trs; acc_host += th1 + th0;
         acc_wall += host_ms() - qwall - tv;
         acc_surv += hn; acc_cand += ncand; acc_rel += nrel;   /* host path only */
         nqdone++;
@@ -4222,12 +7497,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         /* --target-rels: stop once enough relations exist. Under inline
          * cofactorisation the only running total the host has without a per-q
          * readback is Q.nrel, which advances at FLUSH boundaries -- so this
-         * overshoots by at most one flush (~256 q here; two under
-         * --cof-async, where Q.nrel also lags by the flush still in flight),
-         * well under 1% of any useful target. Sieving upward until satisfied
-         * is what you actually want when the question is "enough for the matrix", since the yield
-         * per q falls as q grows and guessing the range wastes either time or
-         * relations. */
+         * overshoots by at most one flush (~256 q here; under --cof-async
+         * Q.nrel also lags by the flush still in flight, which is why the
+         * join above has to be reachable from BOTH enqueue arms), well under
+         * 1% of any useful target. Sieving upward until satisfied is what
+         * you actually want when the question is "enough for the matrix",
+         * since the yield per q falls as q grows and guessing the range
+         * wastes either time or relations. */
         if (cfg->target_rels) {
             /* base_rel is what earlier sessions already wrote. Counting only
              * this session's would make a resumed run sieve the whole target
@@ -4250,6 +7526,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * is the one somebody passes --verbose-q to read. Report what is
          * actually known per q rather than a variable that stayed at its
          * initialiser; the device counters are folded in after the band. */
+        if (cfg->verbose_q && hrow0)
+            printf("  q=%llu: %u row-0 point%s (+-1, 0) dropped by the"
+                   " intersection (finding 156)\n",
+                   (unsigned long long)cur->q, hrow0, hrow0 == 1 ? "" : "s");
         if (cfg->verbose_q) {
             if (want_host)
                 printf("  q=%llu: %u survivors, %u joint candidates,"
@@ -4346,20 +7626,21 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     const double eta_hours = floor(eta / 3600.0);
                     const int eta_minutes =
                         (int)fmod(floor(eta / 60.0), 60.0);
-                    printf("    %sq=%llu  %u q  %llu rel%s  %.0f rel/s  %.1f%%"
-                           "  ETA %.0fh %02dm%s",
-                           ipfx, (unsigned long long)cur->q, nqdone, rels, queued,
-                           rps, 100.0 * frac, eta_hours, eta_minutes, end);
+                    printf("    %sq=%llu  %u q  %llu rel%s  %.0f rel/s"
+                           "  %.1f%%  ETA %.0fh %02dm%s",
+                           ipfx, (unsigned long long)cur->q, nqdone, rels,
+                           queued, rps, 100.0 * frac, eta_hours, eta_minutes,
+                           end);
                 } else if (rps > 0.0) {
-                    printf("    %sq=%llu  %u q  %llu rel%s  %.0f rel/s  %.1f%%"
-                           "  ETA inf%s",
-                           ipfx, (unsigned long long)cur->q, nqdone, rels, queued,
-                           rps, 100.0 * frac, end);
+                    printf("    %sq=%llu  %u q  %llu rel%s  %.0f rel/s"
+                           "  %.1f%%  ETA inf%s",
+                           ipfx, (unsigned long long)cur->q, nqdone, rels,
+                           queued, rps, 100.0 * frac, end);
                 } else {
-                    printf("    %sq=%llu  %u q  %llu rel%s  -- rel/s  %.1f%%"
-                           "  ETA --h --m%s",
-                           ipfx, (unsigned long long)cur->q, nqdone, rels, queued,
-                           100.0 * frac, end);
+                    printf("    %sq=%llu  %u q  %llu rel%s  -- rel/s"
+                           "  %.1f%%  ETA --h --m%s",
+                           ipfx, (unsigned long long)cur->q, nqdone, rels,
+                           queued, 100.0 * frac, end);
                 }
             }
             if (log_due) {
@@ -4385,7 +7666,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                 const double denom = acc_wall - tm.cofac;
                 const double accwall = denom > 0.0
                     ? (acc_tr + acc_fi + acc_ap - pipe_ovl_credit(acc_ovl)
-                       + acc_isect + devsum) / denom
+                       + acc_isect + acc_rscan + devsum) / denom
                     : 0.0;
                 /* Two q in flight: the next q's sieve time overlaps this q's
                  * host-clocked TD, so the stage sum is no measure of how busy
@@ -4479,6 +7760,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * is still a fault, and must not vanish at `done:`. */
     if (st_sv && CUDA_CHECKED(cudaStreamSynchronize(st_sv)) && rc == 0)
         rc = -1;
+    /* --slab-fill-ahead: and that q's next slab's fill, issued beside it */
+    if (st_sfa && CUDA_CHECKED(cudaStreamSynchronize(st_sfa)) && rc == 0)
+        rc = -1;
+    /* --q-pipeline: and the last slab's record pass, left owed (finding 135).
+     * The final flush below would wait it out too, but tm.record wants its
+     * time. */
+    if (rc == 0 && pipe_td_record_join(&C, &tm)) rc = -1;
 
     /* Fold in the device-side candidate counters. Under inline cofactorisation
      * the host loop never ran, so acc_cand and acc_rel are still zero and these
@@ -4506,19 +7794,19 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
      * in acc_wall. On a band shorter than one flush that is the ENTIRE
      * cofactorisation, which is why it is carried separately and added back
      * rather than folded into the per-q average. */
-    {
-        /* Joined whatever rc is: the thread writes fr, which done: closes. */
-        const double cfw = host_ms();
-        if (cofa_wait(&A, &Q) && rc == 0) rc = -1;
-        cofac_tail += host_ms() - cfw;
-    }
+    if (cof_async && cofa_wait(&A, &Q) && rc == 0) rc = -1;
     if (rc == 0 && cfg->cofactor && Q.n) {
         const double cf0 = host_ms();
         wd_phase("band.final_cofq_flush");
         if (cofq_flush(&Q, &QO, cfg->lim0, cfg->lpb0, cfg->lim, cfg->lpb,
                        cfg->cof_rounds, cfg->cof_budget, cfg->cof_chunk, blocks, cfg->threads, fr))
             rc = -1;
-        cofac_tail += host_ms() - cf0;
+        /* Its batch, inside the timer: the file must hold it before it is
+         * closed, so the band pays for it here as the inline emit did, and
+         * COMPLETE must count it. A band shorter than one flush emits all of
+         * its relations here (testsieve.sh's samples). */
+        cofq_writer_wait(&QO);
+        cofac_tail = host_ms() - cf0;
     }
     if (rc == 0 && !stopped && cfg->target_rels && !target_reached) {
         const unsigned long long have = base_rel + (cfg->cofactor
@@ -4547,7 +7835,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * and the final name is not claimed. Renaming here would present a
          * partial band as a finished one and strand the rest of the q range. */
         const int commit = (rc == 0 && !stopped);
-        if (pipe_finalize_outputs(&fr, &fc, cfg, rtmp, ctmp, commit,
+        if (pipe_finalize_outputs(&QO, &fr, &fc, cfg, rtmp, ctmp, commit,
                                   ckpt_written))
             rc = -1;
         outputs_finalized = 1;
@@ -4726,7 +8014,13 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                     " %d bits this build carries, and no supported BN_LIMBS is"
                     " wide enough for every one of them. Run ./normscan over the"
                     " band. **", nqskip, BN_LIMBS * 32);
-    if (nqdone) {
+    /* Published for slabcal.cuh: the summary's own "wall clock per q". */
+    if (nqdone) g_pipe_band_wall_ms = acc_wall / nqdone;
+    /* A calibration probe prints no summary and writes no `band end` record.
+     * Its numbers describe a q that was sieved and thrown away, and in a log
+     * or on a console nothing would distinguish them from the real band's.
+     * slabcal.cuh reports the probes itself, labelled, one line per rung. */
+    if (nqdone && !cfg->calib_pass) {
         const double N = nqdone;
         const double dev = (tm.rank + tm.emit + tm.summary + tm.resieve + tm.td
                             + tm.classify + tm.compact + tm.record) / N;
@@ -4767,6 +8061,11 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("  %-34s %8.3f ms   <- --fill-concurrent\n",
                    "    less: sides overlapped", -ovl_pr / N);
         printf("  %-34s %8.3f ms\n", "  intersect + gcd", acc_isect / N);
+        if (rs_granted)
+            printf("  %-34s %8.3f ms\n", "  side-0 record scan", acc_rscan / N);
+        if (sfa)
+            printf("  %-34s %8.3f ms   <- beside side-1 apply, not in the sieve\n",
+                   "  side-1 fill ahead", acc_sfa / N);
         printf("  %-34s %8.3f ms\n", "  host per-q (sieve tables, staging)",
                acc_host / N);
         printf("  %-34s %8.2f ms   <- of which, on the device:\n",
@@ -4777,7 +8076,6 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
         printf("      %-30s %8.3f ms\n", "survivor filter (shared)", tm.summary / N);
         printf("      %-30s %8.3f ms\n", "resieve + scatter, both sides",
                tm.resieve / N);
-        printf("      %-30s %8.3f ms\n", "  of which side 0", tm.resieve0 / N);
         printf("      %-30s %8.3f ms\n", "norms + trial division, both sides",
                tm.td / N);
         printf("      %-30s %8.3f ms\n", "classify, both sides", tm.classify / N);
@@ -4800,7 +8098,7 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("  %-34s %8s\n", "  unaccounted", "n/a");
         else
             printf("  %-34s %8.2f ms\n", "  unaccounted",
-                   (acc_wall - acc_sieve - acc_isect - acc_host - acc_td - tm.join
+                   (acc_wall - acc_sieve - acc_isect - acc_rscan - acc_host - acc_td - tm.join
                     - tm.cofac) / N);
         /* The one number that makes host starvation visible. Every stage above
          * is either a cudaEvent (blind to what the CPU is doing) or a host
@@ -4842,18 +8140,59 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
          * flush (see the comment on cofac_tail above). On a band shorter than
          * one flush that tail IS the whole cofactorisation, so a short smoke
          * run and a production band are not comparable to each other. */
-        const double gpu_acc = (acc_sieve + acc_isect + dev * N) /
+        const double gpu_acc = (acc_sieve + acc_isect + acc_rscan + dev * N) /
                                (acc_wall - tm.cofac);
         char gpu_acc_s[32];
         if (qpipe) snprintf(gpu_acc_s, sizeof gpu_acc_s, "n/a");
         else snprintf(gpu_acc_s, sizeof gpu_acc_s, "%.3f", gpu_acc);
         printf("  %-34s %8s\n", "GPU-accounted / wall (excl cofac)", gpu_acc_s);
+        /* --sym: how much of the band actually shared an algebraic sieve.
+         * The leader count and the shared count together say what the orbit
+         * sizes were; the missed count is followers that had to be sieved in
+         * full after all (a resume landing mid-orbit, a leader passed over or
+         * abandoned), and a band with many of those is not getting the
+         * saving it looks like it should. */
+        if (sym_on)
+            printf("  %-34s %llu shared, %llu leader(s), %llu not shared\n",
+                   "algebraic sieve (--sym)",
+                   n_sym_shared, n_sym_leader, n_sym_missed);
         /* What --q-pipeline actually overlapped, as against what it was
          * granted: fillcheck.sh reads this line to tell a band that issued
          * slabs ahead from one that only ever issued whole q. */
-        if (qpipe)
+        if (qpipe) {
             printf("  %-34s %llu slab(s), %llu q\n", "issued ahead (--q-pipeline)",
                    n_ahead_slab, n_ahead_q);
+            /* its own line: fillcheck.sh reads the one above to its end */
+            printf("  %-34s %llu of those q (--q-prep %s)\n",
+                   "prepared during trial division", n_ahead_td,
+                   cfg->q_prep == PIPE_QPREP_TD ? "td"
+                   : cfg->q_prep == PIPE_QPREP_JOIN ? "join" : "auto");
+            if (fa) {
+                printf("  %-34s %llu of those q\n", "side-1 fill ahead (--fill-ahead)",
+                       n_fill_ahead);
+                printf("  %-34s %llu q\n", "prepared two ahead (--fill-ahead)",
+                       n_two_ahead);
+            }
+            if (sfa)
+                printf("  %-34s %llu slab(s)\n", "side-1 fill ahead (--slab-fill-ahead)",
+                       n_slab_fill_ahead);
+        }
+        if (rs_granted)
+            printf("  %-34s %llu slab(s); walked: %llu index full, %llu pair"
+                   " list grown%s\n", "side 0 from its records", n_rs_scan,
+                   n_rs_idx, n_rs_grow, rs_on ? "" : ", then off");
+        /* Where --tiny-table was used: ss_tab_count keeps it off where the
+         * tabled moduli carry too few hits (rational sides, x^7 + 2), so
+         * the banner's "on" does not say it engaged. Counted over the q
+         * prepared, which under --fill-ahead can run ahead of those sieved. */
+        if (cfg->small_sieve && cfg->tiny_table)
+            printf("  %-34s side 1 in %llu of %llu q, side 0 in %llu of %llu q\n",
+                   "--tiny-table used", S1.tab_q, S1.prep_q, S0.tab_q, S0.prep_q);
+        if (cfg->sparse_apply)
+            printf("  %-34s 2-row %llu, 1-row %llu, dense %llu slab(s)"
+                   " (dense fallback: %llu block(s))\n",
+                   "--sparse-apply used", S0.sp_slabs[2], S0.sp_slabs[1],
+                   S0.sp_slabs[0], S0.sp_ovf_blocks);
         printf("  %-34s %8.1f\n", "two-sided primitive survivors/q",
                (double)acc_surv / N);
         printf("  %-34s %8.2f\n", "cofactorisation candidates/q",
@@ -4906,20 +8245,28 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
             printf("\n  --- cofactorisation, cross-q queue ---\n");
             printf("  %-34s %8.2f ms\n", "rational queue", Q.ms_rat / N);
             printf("  %-34s %8.2f ms\n", "algebraic queue", Q.ms_alg / N);
-            printf("  %-34s %8.3f ms\n", "readback + emit of relations", Q.ms_host / N);
+            /* The emit is the writer thread's, beside the card, unless it
+             * could not be started (then it is inside the readback line).
+             * The sum is the band thread's cost, as it was with the emit
+             * inline: the writer's own time is not in it, the band's waits
+             * for the writer are. lpbsweep/sweep.sh and bands.sh read it. */
+            printf("  %-34s %8.3f ms\n", "readback of relations", Q.ms_host / N);
+            printf("  %-34s %8.3f ms\n", "waits for the writer", QO.ms_wait / N);
             printf("  %-34s %8.2f ms\n", "  = device time per q",
-                   (Q.ms_rat + Q.ms_alg + Q.ms_host) / N);
+                   (Q.ms_rat + Q.ms_alg + Q.ms_host + QO.ms_wait) / N);
+            printf("  %-34s %8.3f ms\n", "emit, on the writer thread", QO.ms_fmt / N);
             printf("  %-34s %8.2f ms\n", "wall: in-loop flushes", tm.cofac / N);
-            if (cfg->cof_async && A.nflush) {
-                printf("  %-34s %8.2f ms\n", "  of which waiting on a flush",
-                       A.ms_wait / N);
-                printf("  %-34s %8.0f ms each, one every %.0f ms (%d)\n",
-                       "async flushes", A.ms_flush / A.nflush,
-                       A.nflush > 1 ? A.ms_interval / (A.nflush - 1) : 0.0,
-                       A.nflush);
-            }
             printf("  %-34s %8.2f ms\n", "wall: final flush after the band",
                    cofac_tail / N);
+            if (cof_async && A.nflush)
+                /* What the overlap is worth: a flush costs ms_flush and the
+                 * q loop had ms_interval of sieving to hide it behind, so
+                 * the wait is what did not fit. Per FLUSH, not per q. */
+                printf("  %-34s %8.1f ms of %8.1f every %8.1f (%d)\n",
+                       "async flush: waited / took / every",
+                       A.ms_wait / A.nflush, A.ms_flush / A.nflush,
+                       A.nflush > 1 ? A.ms_interval / (A.nflush - 1) : 0.0,
+                       A.nflush);
             /* Everything joint-accepted is enqueued, INCLUDING the records
              * trial division already completed -- the queue is the single
              * emitter, so they have to travel with the rest. They cost nothing
@@ -4941,8 +8288,12 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
              * relations to give. Only a corpus comparison found it. Now the
              * run says so itself. */
             {
-                const unsigned long long st0 = Q.nst[0][CF_INCOMPLETE];
-                const unsigned long long st1 = Q.nst[1][CF_INCOMPLETE];
+                /* Budget-exhausted only: records the abort rule stopped
+                 * running (finding 126) are left unresolved by design and are
+                 * reported apart, below. Counting them here made a healthy
+                 * --cof-abort 2 band read 25-41% "stuck" and trip the warning. */
+                const unsigned long long st0 = Q.nst[0][CF_INCOMPLETE] - Q.nabandon[0];
+                const unsigned long long st1 = Q.nst[1][CF_INCOMPLETE] - Q.nabandon[1];
                 const unsigned long long stuck = st0 + st1;
                 for (int sd = 0; sd < 2; sd++) {
                     char lbl[40];
@@ -4960,6 +8311,10 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                         printf("  %-34s %8llu\n",
                                "    OVERFLOW (parts, or cofactor width)",
                                Q.nst[sd][CF_OVERFLOW]);
+                    if (Q.nabandon[sd])
+                        printf("  %-34s %8llu (found nothing in %d rounds)\n",
+                               "    of stuck, left by the abort rule",
+                               Q.nabandon[sd], Q.abort_after[sd]);
                 }
                 /* Warned, not merely printed, because the band otherwise
                  * exits 0 looking healthy.
@@ -4989,13 +8344,18 @@ static int run_pipeline_impl(const fb_t *fb1, const fb_t *fbs1,
                  * 55% when its budget was five times too small. Nothing inside
                  * a single run distinguishes the two, which is why the message
                  * names the actual test rather than asserting a fault. */
+                /* With the abort rule on, an under-effort ECM plan shows up
+                 * as abandoned records rather than as these, so this can only
+                 * catch a side running without it; the abandoned count is
+                 * printed above either way. */
                 if (Q.nseen && stuck * 3ull > Q.nseen)
                     runlog_warn("  %llu of %llu records (%.1f%%) left unresolved by"
                                 " the splitting budget. That is high; a healthy 3LP"
                                 " band runs ~20%%. These are cofactors of UNKNOWN"
                                 " status, so some may have been relations -- re-run"
-                                " a short band at a higher --cof-budget /"
-                                " --cof-rounds and see whether the yield moves.",
+                                " a short band with more ECM effort (--ecm-curves,"
+                                " --ecm-b1) or more --cof-rounds (--cof-budget under"
+                                " --cof-rho) and see whether the yield moves.",
                                 stuck, Q.nseen,
                                 100.0 * (double)stuck / (double)Q.nseen);
             }
@@ -5030,6 +8390,10 @@ done:
      * To the log rather than stdout: under BOINC stdout dies with the slot
      * directory, and a task that silently yielded less than it should have is
      * exactly what a validator operator needs to see. */
+#if COFQ_TEST_HASH
+    fprintf(stderr, "  tb_qh: %llu slab(s) enqueued in TD, %llu after\n",
+            tb_qh_spec, tb_qh_host);
+#endif
     if (nslab_skipped)
         runlog_warn("  %llu slab(s) skipped or abandoned -- this band's yield"
                     " is short by whatever those slabs held. (This total"
@@ -5045,33 +8409,70 @@ done:
     if (nq_lost)
         runlog_warn("  %llu special-q produced nothing because every slab of"
                     " them was skipped", nq_lost);
+    /* Not a yield loss, so not a warning about the band -- but counted in the
+     * summary so a band's q total reconciles: these q were sieved and are in
+     * neither nqdone nor nq_lost. */
+    if (nq_degen)
+        runlog_warn("  %llu special-q on a degenerate q-lattice found no"
+                    " two-sided survivor and were passed over (not counted in"
+                    " the per-q figures)", nq_degen);
     if (stop_hooked) bench_stop_hook_remove();
     /* CUDA failures can jump here from any stage. Normal completion already
      * finalized exactly once above; an early jump closes and discards here --
      * but still honours a written checkpoint, since a .part that a sidecar
      * describes is resumable work whatever killed this session. */
-    /* An error path can leave a flush in flight; it writes fr, so join it
-     * before the outputs are closed below. */
-    if (cofa_wait(&A, &Q)) rc = -1;
     if (!outputs_finalized) {
-        if (pipe_finalize_outputs(&fr, &fc, cfg, rtmp, ctmp, 0, ckpt_written))
+        if (pipe_finalize_outputs(&QO, &fr, &fc, cfg, rtmp, ctmp, 0, ckpt_written))
             rc = -1;
     }
-    pipe_td_free(&C);
-    cofq_free(&Q, &QO);
-    /* A special-q issued ahead and never consumed may still be sieving. */
+    /* A special-q issued ahead and never consumed may still be sieving, and
+     * under --fill-ahead a prepared one still filling; the next q's TD
+     * tables may still be uploading (st_sv, or the legacy stream when built
+     * two ahead) from the buffers pipe_td_free releases; and st_rs, under
+     * the early side-1 apply, the record scan into the pair list and index
+     * freed below. */
     if (st_sv) cudaStreamSynchronize(st_sv);
+    if (st_fa) cudaStreamSynchronize(st_fa);
+    if (st_rs) cudaStreamSynchronize(st_rs);
+    if (st_sfa) cudaStreamSynchronize(st_sfa);
+    cudaStreamSynchronize(0);
+    pipe_td_free(&C);
+    /* Not cofa_wait: this path is reached on failure too, where the band's
+     * rc is already set and the flush's is not interesting. The join itself
+     * is mandatory -- the thread holds Q's old buffers. */
+    if (A.busy) { A.th->join(); delete A.th; A.th = NULL; A.busy = 0; }
+    cofq_free(&Q, &QO);
     if (A.spare.cap) cofq_free(&A.spare, &A.spare_out);
-    if (g_cof_stream) { cudaStreamDestroy(g_cof_stream); g_cof_stream = 0; }
+    if (A.stream) cudaStreamDestroy(A.stream);
+    pside_release_sets(&S1); pside_release_sets(&S0);
     pside_free(&S1); pside_free(&S0);
     cudaFree(d_bucket); cudaFree(d_cursor); cudaFree(d_overflow);
     if (st_sv) cudaStreamDestroy(st_sv);
+    cudaFree(d_bucket_fa); cudaFree(d_cursor_fa); cudaFree(d_overflow_fa);
+    if (st_fa) cudaStreamDestroy(st_fa);
+    if (st_rs) cudaStreamDestroy(st_rs);
+    if (st_sfa) cudaStreamDestroy(st_sfa);
+    for (int w = 0; w < 2; w++) {
+        if (fa_t0[w]) cudaEventDestroy(fa_t0[w]);
+        if (fa_t1[w]) cudaEventDestroy(fa_t1[w]);
+        if (ws_free[w]) cudaEventDestroy(ws_free[w]);
+    }
+    if (sfa_tr0) cudaEventDestroy(sfa_tr0);
+    if (sfa_tr1) cudaEventDestroy(sfa_tr1);
     cudaFree(d_bucket_c); cudaFree(d_cursor_c); cudaFree(d_overflow_c);
     if (st_side[0]) cudaStreamDestroy(st_side[0]);
     if (st_side[1]) cudaStreamDestroy(st_side[1]);
     cudaFree(d_two); cudaFree(d_n); cudaFree(d_pre); cudaFree(d_gate);
+    cudaFree(sym_surv); cudaFree(sym_walk);
+    free(sym_soff); free(sym_nsurv);
+    cudaFree(d_ridx); cudaFree(rp_x); cudaFree(rp_p); cudaFree(d_rsc);
+    cudaFree(d_s0_next);
+    if (escan) cudaEventDestroy(escan);
+    if (escan0) cudaEventDestroy(escan0);
     if (ea) cudaEventDestroy(ea);
     if (eb) cudaEventDestroy(eb);
+    if (eisect) cudaEventDestroy(eisect);
+    if (etd) cudaEventDestroy(etd);
     if (qspan0) cudaEventDestroy(qspan0);
     if (qspan1) cudaEventDestroy(qspan1);
     /* ONE place maps the band's four outcomes onto the return code, and it is
@@ -5134,52 +8535,6 @@ done:
     return rc;
 }
 
-/* ---- the slab target from free VRAM ------------------------------------ *
- *
- * SLAB_PERF_REGIONS (2^29 positions at --region 14) was tuned on factor bases
- * of a few million entries. Every slab re-walks every bucketed entry's lattice
- * state, so with a large factor base that per-slab cost dominates: on the
- * 2,1147+ SNFS job (31M entries a side, I16, RTX 4090) going from four 2^29
- * slabs to one 2^31 slab cut fill 120.8 -> 79.9 ms/q and resieve 47.5 ->
- * 33.3 ms/q, byte-identical relations, for 5.5 -> 9.4 GB of device memory.
- *
- * Small cards cannot pay that, so the target is chosen at run time: the
- * largest of 4x, 2x the default whose modelled footprint fits the free memory
- * with headroom, else the default exactly as before. The model mirrors the
- * allocations pipe_side_init and run_pipeline_impl make, and errs high; the
- * per-allocation admission checks there still stand behind it. */
-static double pipe_inv_sum(const fb_t *fb)
-{
-    double acc = 0;
-    for (uint32_t i = 0; i < fb->n; i++) acc += 1.0 / fb->primes[i];
-    return acc;
-}
-
-static size_t pipe_vram_model(const fb_t *fb1, const fb_t *fb0,
-                              const bench_cfg_t *cfg, uint32_t jmax,
-                              double inv1, double inv0)
-{
-    const uint64_t X = ((uint64_t)1 << cfg->logI) * jmax;
-    const uint64_t nregion = X >> cfg->log_region;
-    const double inv = inv1 > inv0 ? inv1 : inv0;
-    const uint64_t est = (uint64_t)((double)X * inv * 1.15) + 4096; /* pipe_est_records */
-    const uint64_t cap = est / nregion + 256;
-    const size_t narr = cfg->fill_concurrent ? 2 : 1;
-    size_t b = 0;
-    b += narr * (size_t)nregion * cap * 4;              /* bucket array(s)   */
-    b += narr * (size_t)nregion * 4;                    /* cursors           */
-    b += 3 * (size_t)(X / 8);                           /* S1, S0, d_two     */
-    b += 2 * (size_t)(X / 64);                          /* --fill-gate folds */
-    b += (size_t)(fb1->n + fb0->n) *
-         (4 + 4 + sizeof(plat_t) + 8 + 8 + 4);          /* per-entry state   */
-    if (cfg->q_pipeline)        /* plat_alt, rowrt_alt (nrow <= n), walk_spare */
-        b += (size_t)(fb1->n + fb0->n) * (sizeof(plat_t) + 4 + 8);
-    b += (size_t)768 << 20;   /* TD buffers, cofactor queue(s), small tables */
-    return b;
-}
-
-/* One run_pipeline_impl, at whichever instantiation the plan needs: a plan
- * whose one slab covers the whole area runs unslabbed. */
 static int pipe_impl_any(const slab_plan_t *P, const fb_t *fb1,
                          const fb_t *fbs1, const fb_t *fb0, const fb_t *fbs0,
                          const qsel_t *qlist, uint32_t nq, sqgen_t *qgen,
@@ -5191,6 +8546,10 @@ static int pipe_impl_any(const slab_plan_t *P, const fb_t *fb1,
         : run_pipeline_impl<false>(fb1, fbs1, fb0, fbs0, qlist, nq, qgen, POLY,
                                    cfg, P);
 }
+
+/* Startup slab-size calibration. After pipe_impl_any because it runs probe
+ * bands through it, before run_pipeline because that is its only caller. */
+#include "slabcal.cuh"
 
 /* ---- --instances N: N whole pipelines on one GPU ----------------------- *
  *
@@ -5279,6 +8638,11 @@ static int pipe_inst_run_one(const fb_t *fb1, const fb_t *fbs1,
 
     sqgen_t *G = sqgen_create(POLY, c.sq_side, c.qmin, c.qmax, 0);
     if (!G) return PIPE_RC_FAIL;
+    /* --sym: as bench_main does for one pipeline, and for the same reason --
+     * the wind below walks this stream, so the grouping has to be in it. */
+    if (sqgen_set_symmetry(G, c.sym ? c.sym_have : 0u)) {
+        sqgen_free(G); return PIPE_RC_FAIL;
+    }
     r = sqgen_next(G, &first);
     /* As bench_main does for one pipeline: the checkpoint names the exact
      * root, so wind forward to it rather than re-sieve the q's other roots.
@@ -5307,9 +8671,7 @@ static int pipe_inst_run_one(const fb_t *fb1, const fb_t *fbs1,
      * whatever its siblings are doing. */
     if (rc == PIPE_RC_NOVRAM && upsized) {
         printf("  [%d] slab size from VRAM: the up-sized plan no longer fits;"
-               " retrying at the default %u rows/slab, one bucket array\n",
-               k, base_plan->jmax);
-        c.dual_bucket = 0;
+               " retrying at the default %u rows/slab\n", k, base_plan->jmax);
         rc = pipe_impl_any(base_plan, fb1, fbs1, fb0, fbs0,
                            have ? &first : NULL, have ? 1u : 0u, G, POLY, &c);
     }
@@ -5454,11 +8816,6 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
     uint32_t pmax0 = fb_max_td_prime(fbs0);
     uint32_t pmax = pmax1 > pmax0 ? pmax1 : pmax0;
 
-    if (cfg->fill_rows < 0) {   /* FILL_ROWS_UNSET / _BY_DEVICE: a caller bug */
-        fprintf(stderr, "  pipeline: --fill-rows was not resolved (%d)\n",
-                cfg->fill_rows);
-        return -1;
-    }
     if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
                        cfg->slab_j, &plan)) {
         fprintf(stderr,
@@ -5467,10 +8824,49 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                 cfg->logI, cfg->J, pmax, cfg->slab_j);
         return -1;
     }
+    /* ---- the slab target from the card ---------------------------------- *
+     *
+     * Before base_plan is taken, so a calibrated plan is what the NOVRAM
+     * retry below falls back to as well, and before the saved-tuning note,
+     * so that note sees the plan the band will really run. slabcal.cuh has
+     * the measurements; it returns 0 to keep the built-in default, and
+     * declines outright under --slab-j, --slab-vram or --no-slab-calib. */
+    const uint32_t calib_rows =
+        slabcal_rows(fb1, fbs1, fb0, fbs0, qlist, nq, POLY, cfg, pmax, &plan);
+    if (calib_rows && slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
+                                     calib_rows, &plan)) {
+        /* It planned once already, inside the probe that chose it, so this
+         * cannot fail -- but a plan is what the whole band is built on and a
+         * silent fallthrough with a half-built one is not a risk worth
+         * taking for a line of code. */
+        fprintf(stderr, "  pipeline: the calibrated slab plan (%u rows/slab)"
+                " could not be rebuilt; using the built-in default\n",
+                calib_rows);
+        if (slab_make_plan(cfg->logI, cfg->log_region, cfg->J, pmax,
+                           cfg->slab_j, &plan)) return -1;
+    }
+    /* ---- the slab target from free VRAM --------------------------------- *
+     *
+     * The default target is a constant; a bigger slab re-walks the factor
+     * base fewer times and costs memory. vram_model.h holds the arithmetic
+     * and the argument for erring high. Here we only choose: the largest of
+     * 4x, 2x the default whose modelled footprint fits free memory with
+     * headroom, else the default exactly as before.
+     *
+     * NOT when a tuned entry was applied. tune.sh measured this job's
+     * settings on a plan of a particular shape, and replacing a measurement
+     * with a model is a mistake this tree has made once already -- the HIP
+     * fork's calibration chose a slab size on the real device and the
+     * chooser, gated only on --slab-j, overrode it on every calibrated run.
+     * --slab-j still wins everywhere, and this whole block is OFF unless
+     * --slab-vram asks for it: measured, the up-size costs 37% of wall on a
+     * V100 and 56% on an A10 with identical relations, against the gain it
+     * was built on on an RTX 4090. See bench.h's slab_vram comment. */
     const slab_plan_t base_plan = plan;
     uint32_t perf_regions = SLAB_PERF_REGIONS;
-    /* --instances: a band under way has its N; a fresh one takes the number
-     * asked for, or for auto (0) the choice below. Without a plan, one. */
+    /* --instances: a band under way has its N, pinned in the manifest; a
+     * fresh one takes the number asked for, or for auto (0) the choice
+     * below. Without a plan at all (no --instances), one. */
     pipe_inst_plan_t *IP = cfg->inst;
     int ninst = IP ? (IP->n ? IP->n : cfg->instances) : 1;
     /* A fresh band never has more shares than q values: inst_split would
@@ -5489,96 +8885,99 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
     const double nq_est = IP && !IP->n && ninst == 0
         ? (double)qspan_all / log(0.5 * ((double)cfg->qmin + (double)cfg->qmax))
         : 0.0;
-    /* The slab target: the largest of 4x, 2x the default whose modelled
-     * footprint fits free VRAM with headroom, else the default. N instances
-     * need N footprints and share ONE headroom -- the margin is for the
-     * display and the model's error, which do not multiply. The serial arm's
-     * second bucket array is decided later, in run_pipeline_impl, against the
-     * memory actually left once everything else it needs is allocated. */
-    struct choice_t {
-        slab_plan_t P;
-        uint32_t regions;
-        int idx;                /* 0 = 4x, 1 = 2x, 2 = the default */
-        size_t m;
-        int fits;               /* n footprints + headroom fit free VRAM */
-    };
-    choice_t ch = { plan, SLAB_PERF_REGIONS, 2, 0, 1 };
-    if (!cfg->slab_j && !cfg->slab_fixed) {
+    /* The modelled footprint of ONE instance, for the admission checks the
+     * siblings' setups hold memory back with (pipe_inst_reserve). */
+    size_t m_inst = 0;
+    {
         size_t freeB = 0, totalB = 0;
-        if (cudaMemGetInfo(&freeB, &totalB) == cudaSuccess) {
-            const size_t gib = (size_t)1 << 30;
-            const size_t headroom = totalB / 10 > gib ? totalB / 10 : gib;
-            const double inv1 = pipe_inv_sum(fb1), inv0 = pipe_inv_sum(fb0);
-            const size_t m0 = pipe_vram_model(fb1, fb0, cfg, plan.jmax,
-                                              inv1, inv0);
-            auto choose = [&](int n, choice_t *out) {
-                /* The default is the fallback whether or not it fits: one
-                 * pipeline ran it before any of this existed. `fits` says
-                 * whether it does, for auto's N and the warning below. */
-                *out = { plan, SLAB_PERF_REGIONS, 2, m0,
-                         m0 * (size_t)n + headroom <= freeB };
-                for (int k = 2; k >= 1; k--) {
-                    slab_plan_t P2;
-                    const uint32_t r = (uint32_t)SLAB_PERF_REGIONS << k;
-                    if (slab_make_plan_r(cfg->logI, cfg->log_region, cfg->J,
-                                         pmax, 0u, r, &P2))
-                        continue;
-                    if (P2.jmax <= plan.jmax) continue;   /* a safety cap binds */
-                    const size_t m = pipe_vram_model(fb1, fb0, cfg, P2.jmax,
-                                                     inv1, inv0);
-                    if (m * (size_t)n + headroom > freeB) continue;
-                    *out = { P2, r, 2 - k, m, 1 };
-                    return;
-                }
-            };
-            if (ninst == 0) {
-                /* auto: two instances only when each still gets the slab
-                 * one would, and two footprints fit. A smaller slab does not
-                 * pay for the second instance: on 2,1147+ (RTX 4090) two at
-                 * 2^30 took 110.0 s against 108.2 s for one at 2^31, while on
-                 * c187 two at the same default slab took 30.1 s against 33.8.
-                 * Three measured slower than two, so auto stops at two. */
-                choice_t c1, c2;
-                choose(1, &c1);
-                choose(2, &c2);
-                ninst = c2.fits && c2.idx == c1.idx ? 2 : 1;
-                /* A second instance costs its own setup and pays back a
-                 * share of the band, so a short band loses. Whole process,
-                 * c187, RTX 4090, one against two: 12 q 5.23/5.76 s, 65 q
-                 * 7.24/7.55, 109 q 8.77/8.69, 281 q 14.83/14.13, 570 q
-                 * 24.95/23.12 -- even near 100 q. PIPE_INST_AUTO_MIN_Q
-                 * leaves margin for a host whose setup costs more. */
-                const int short_band = ninst == 2 &&
-                                       nq_est < PIPE_INST_AUTO_MIN_Q;
-                if (short_band) ninst = 1;
-                printf("  --instances auto: %d (%.2f GB free%s)\n", ninst,
-                       freeB / 1073741824.0,
-                       short_band ? "; the band is too short for two" : "");
-            }
-            choose(ninst, &ch);
+        const int have_mem = cudaMemGetInfo(&freeB, &totalB) == cudaSuccess;
+        /* The chooser is OFF unless --slab-vram asks for it, so N footprints
+         * usually do not change the plan -- but they still have to fit, and
+         * auto still has to decide. Both arms below need the same two
+         * numbers, so take them from the chooser either way and apply its
+         * plan only when the flag is set. */
+        pipe_slab_choice_t ch;
+        const int want = pipe_slab_vram_enabled(cfg);
+        if (have_mem && ninst == 0) {
+            /* auto: two instances only when each still gets the slab one
+             * would, and two footprints fit. A smaller slab does not pay for
+             * the second instance: on 2,1147+ (RTX 4090) two at 2^30 took
+             * 110.0 s against 108.2 s for one at 2^31, while on c187 two at
+             * the same default slab took 30.1 s against 33.8. Three measured
+             * slower than two, so auto stops at two. */
+            pipe_slab_choice_t c1, c2;
+            pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax, &plan, 1,
+                             freeB, totalB, &c1);
+            pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax, &plan, 2,
+                             freeB, totalB, &c2);
+            /* Without --slab-vram neither call's plan is used, so the rung
+             * test is vacuously true and only `fits` decides -- which is the
+             * right question there: the plan is the default for any N. */
+            ninst = c2.fits && (!want || c2.regions == c1.regions) ? 2 : 1;
+            /* A second instance costs its own setup and pays back a share of
+             * the band, so a short band loses. Whole process, c187, RTX 4090,
+             * one against two: 12 q 5.23/5.76 s, 65 q 7.24/7.55, 109 q
+             * 8.77/8.69, 281 q 14.83/14.13, 570 q 24.95/23.12 -- even near
+             * 100 q. PIPE_INST_AUTO_MIN_Q leaves margin for a host whose
+             * setup costs more. */
+            const int short_band = ninst == 2 && nq_est < PIPE_INST_AUTO_MIN_Q;
+            if (short_band) ninst = 1;
+            printf("  --instances auto: %d (%.2f GB free%s)\n", ninst,
+                   freeB / 1073741824.0,
+                   short_band ? "; the band is too short for two" : "");
+            runlog_note("instances", "auto: %d", ninst);
+        }
+        if (ninst < 1) ninst = 1;      /* auto without a free-memory reading */
+        if (have_mem) {
+            const int up = pipe_slab_choose(fb1, fbs1, fb0, fbs0, cfg, pmax,
+                                            &plan, ninst, freeB, totalB, &ch);
+            m_inst = want && up ? ch.model : ch.model_default;
             if (ninst > 1 && !ch.fits)
-                fprintf(stderr, "  warning: --instances %d: %d x %.2f GB modelled"
-                        " plus %.2f GB headroom exceeds the %.2f GB free; an"
-                        " instance may fail to allocate\n", ninst, ninst,
-                        ch.m / 1073741824.0, headroom / 1073741824.0,
+                fprintf(stderr, "  warning: --instances %d: %d x %.2f GB"
+                        " modelled plus headroom exceeds the %.2f GB free;"
+                        " an instance may fail to allocate\n",
+                        ninst, ninst, m_inst / 1073741824.0,
                         freeB / 1073741824.0);
-            if (ch.idx < 2)
-                printf("  slab size from VRAM: %.2f GB free, modelled"
-                       " %.2f GB at %u rows/slab%s (%.2f GB at the default"
-                       " %u); using %u bucket regions/slab\n",
-                       freeB / 1073741824.0, ch.m / 1073741824.0, ch.P.jmax,
-                       ninst > 1 ? " per instance" : "",
-                       m0 / 1073741824.0, plan.jmax, ch.regions);
-            else
+            if (want && up) {
+                printf("  slab size from VRAM: %.2f GB free, modelled %.2f GB"
+                       " at %u rows/slab%s (%.2f GB at the default %u); using"
+                       " %u bucket regions/slab\n",
+                       freeB / 1073741824.0, ch.model / 1073741824.0,
+                       ch.plan.jmax, ninst > 1 ? " per instance" : "",
+                       ch.model_default / 1073741824.0, plan.jmax, ch.regions);
+                runlog_note("slab-vram", "%u rows/slab, modelled %.2f GB of"
+                            " %.2f GB free", ch.plan.jmax,
+                            ch.model / 1073741824.0, freeB / 1073741824.0);
+                plan = ch.plan;
+                perf_regions = ch.regions;
+            } else if (want) {
                 printf("  slab size from VRAM: %.2f GB free, modelled %.2f GB"
                        " at the default %u rows/slab%s; keeping it\n",
-                       freeB / 1073741824.0, m0 / 1073741824.0, plan.jmax,
-                       ninst > 1 ? " per instance" : "");
-            plan = ch.P;
-            perf_regions = ch.regions;
+                       freeB / 1073741824.0, ch.model_default / 1073741824.0,
+                       plan.jmax, ninst > 1 ? " per instance" : "");
+                runlog_note("slab-vram", "default %u rows/slab, modelled"
+                            " %.2f GB of %.2f GB free", plan.jmax,
+                            ch.model_default / 1073741824.0,
+                            freeB / 1073741824.0);
+            }
         }
     }
-    if (ninst == 0) ninst = 1;     /* auto without a VRAM reading */
+    /* Saved tuning's slab check, here because this is the first point the
+     * real plan exists (it depends on the largest small-factor-base prime),
+     * and against the plan the run executes with, so the two cannot
+     * disagree. tune.sh records the plan's slab count from this line. */
+    {
+        const uint32_t nsl = plan.enabled ? plan.nslab : 1u;
+        printf("tuned-plan: %u slab%s per q\n", nsl, nsl == 1 ? "" : "s");
+        if (cfg->tuned_nslab > 0 && ((uint32_t)cfg->tuned_nslab > 1) != (nsl > 1)) {
+            printf("tuned: note: the saved entry was tuned on a plan of %d"
+                   " slab%s per q and this one has %u; a re-tune for this shape"
+                   " may find other settings\n", cfg->tuned_nslab,
+                   cfg->tuned_nslab == 1 ? "" : "s", nsl);
+            runlog_note("tuned-plan", "tuned on %d slabs per q, this plan %u",
+                        cfg->tuned_nslab, nsl);
+        }
+    }
     /* The A/B record path leaves no other trace: the stage label is the same on
      * both branches and the checkpoint job text does not carry the flag, so a
      * sweep log that mixes the two kernels would have no tell. Finding 78's
@@ -5588,16 +8987,24 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
         printf("  recording pass: SCALAR (one thread per candidate,"
                " --td-record-scalar) -- the pre-finding-77 path, for A/B only\n");
 
-    /* run_pipeline_impl reads the decision from the flag it already tests;
-     * its own free-memory check stays behind it as a second line. */
+    /* run_pipeline_impl is one band over one share; the plan belongs to the
+     * caller, so the instances' own copy must not carry it on and recurse. */
     bench_cfg_t cfg_run = *cfg;
     cfg_run.inst = NULL;
 
+    /* The slabbing line for the plan that actually runs -- the retry below
+     * prints its own, because a band reporting a plan it did not use is how
+     * a sweep log loses its meaning. */
     auto slab_line = [&](const slab_plan_t &P, uint32_t regions) {
         if (!P.enabled) return;
         const uint32_t perf_jmax = slab_perf_jmax_r(cfg->logI, cfg->log_region,
                                                     cfg->J, regions);
-        if (!cfg->slab_j && perf_jmax != 0xffffffffu)
+        if (calib_rows)
+            printf("  j-slabbing: %u slab%s, up to %u rows/slab"
+                   " (measured on this card at startup; --no-slab-calib"
+                   " keeps the built-in default)\n",
+                   P.nslab, P.nslab == 1 ? "" : "s", P.jmax);
+        else if (!cfg->slab_j && perf_jmax != 0xffffffffu)
             printf("  j-slabbing: %u slab%s, up to %u rows/slab"
                    " (auto target %u bucket regions at --region %d;"
                    " safety bounds may reduce it further)\n",
@@ -5608,7 +9015,13 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                    " (<=2^31 local-position safety bound)\n",
                    P.nslab, P.nslab == 1 ? "" : "s", P.jmax);
     };
-    slab_line(plan, perf_regions);
+
+    /* One band at whichever instantiation the plan needs. */
+    auto go = [&](const slab_plan_t &P, uint32_t regions) -> int {
+        slab_line(P, regions);
+        return pipe_impl_any(&P, fb1, fbs1, fb0, fbs0, qlist, nq, qgen, POLY,
+                             &cfg_run);
+    };
 
     if (IP && ninst >= 2) {
         if (!IP->n) {
@@ -5636,26 +9049,28 @@ extern "C" int run_pipeline(const fb_t *fb1, const fb_t *fbs1,
                 if (inst_manifest_write(IP->manifest, &m)) return PIPE_RC_FAIL;
             }
         }
+        slab_line(plan, perf_regions);
         return run_pipeline_instances(fb1, fbs1, fb0, fbs0, POLY, &cfg_run, IP,
                                       &plan, &base_plan,
                                       perf_regions != SLAB_PERF_REGIONS,
-                                      ch.m);
+                                      m_inst);
     }
 
-    int rc = pipe_impl_any(&plan, fb1, fbs1, fb0, fbs0, qlist, nq, qgen, POLY,
-                           &cfg_run);
-    /* An up-sized plan whose bucket array did not fit or could not be
-     * allocated -- typically another task took the memory after the free-VRAM
-     * reading above -- runs once more at the default, which is what this
-     * build ran before the slab target became VRAM-driven. */
+    int rc = go(plan, perf_regions);
+    /* The up-sized plan fitted the model and the driver's free figure, and
+     * then did not allocate -- typically another task took the memory after
+     * the check, or (WSL2) the free figure was optimistic. Run the band at
+     * the default plan rather than refuse it, which is what every build
+     * before the target became VRAM-driven did. Reachable only under
+     * --slab-vram, since perf_regions moves nowhere else; not under
+     * --slab-j, where the plan is the operator's and silently running a
+     * different one would be worse than failing. */
     if (rc == PIPE_RC_NOVRAM && perf_regions != SLAB_PERF_REGIONS) {
         printf("  slab size from VRAM: the up-sized plan no longer fits;"
-               " retrying at the default %u rows/slab, one bucket array\n",
-               base_plan.jmax);
-        cfg_run.dual_bucket = 0;
-        slab_line(base_plan, SLAB_PERF_REGIONS);
-        rc = pipe_impl_any(&base_plan, fb1, fbs1, fb0, fbs0, qlist, nq, qgen,
-                           POLY, &cfg_run);
+               " retrying at the default %u rows/slab\n", base_plan.jmax);
+        runlog_note("slab-vram", "up-sized plan did not allocate; retried at"
+                    " the default %u rows/slab", base_plan.jmax);
+        rc = go(base_plan, SLAB_PERF_REGIONS);
     }
     return rc == PIPE_RC_NOVRAM ? PIPE_RC_FAIL : rc;
 }

@@ -44,12 +44,16 @@
 #define WD_POLL_MS 500.0
 #define WD_BT_FRAMES 64
 
-/* One heartbeat per sieving thread. Slot 0 is the thread that called wd_start;
- * --instances N gives each pipeline thread its own (wd_bind), so a stall in
- * one instance is not masked by another instance's progress, and a finished
- * instance -- or the main thread parked in a join -- releases its slot
- * instead of reading as stalled. */
+/* One heartbeat per sieving thread; watchdog.h says why. Slot 0 is the thread
+ * that called wd_start, 1..WD_SLOTS-1 are --instances' pipeline threads.
+ *
+ * Overridable only so the gate can build a control: at WD_SLOTS 1 every bind
+ * clamps to slot 0, which is precisely the single-counter behaviour this
+ * replaces, and wdcheck's masking assertion must then FAIL. Nothing else
+ * should set it -- it is 1 + the --instances maximum. */
+#ifndef WD_SLOTS
 #define WD_SLOTS 5
+#endif
 
 #if defined(_MSC_VER)
 #define WD_TLS __declspec(thread)
@@ -103,6 +107,11 @@ void wd_phase(const char *name)
     WS[wd_my].seq++;
 }
 
+const char *wd_phase_now(void)
+{
+    return (W.armed && wd_my >= 0) ? WS[wd_my].phase : NULL;
+}
+
 void wd_arm_kill(void)
 {
     W.kill_armed = 1;
@@ -121,6 +130,11 @@ void wd_slab(unsigned slab, unsigned nslab)
     WS[wd_my].slab = slab; WS[wd_my].nslab = nslab;
 }
 
+/* Called ON the thread taking the slot, before its first heartbeat: wd_my is
+ * thread-local, so a slot cannot be bound on another thread's behalf. The
+ * initial store leaves the slot looking like a thread that has just made
+ * progress, so the watchdog times it from the bind rather than from whatever
+ * the previous owner left behind. */
 void wd_bind(int slot)
 {
     if (slot < 0) { wd_my = -1; return; }      /* a helper: no heartbeat */
@@ -138,6 +152,8 @@ void wd_bind(int slot)
     WS[slot].active = 1;
 }
 
+/* Idle on purpose, not stalled. The seq bump is what makes the watchdog
+ * notice the transition on its next poll instead of a poll later. */
 void wd_active(int on)
 {
     if (!W.armed || wd_my < 0) return;
@@ -219,6 +235,8 @@ static void wd_report(int s, int nth, double stalled_s, int want_gpu)
     const wd_slot_t *S = &WS[s];
     const char *phase = S->phase ? S->phase : "(none)";
 
+    /* Named only once a second slot has been used: a single-pipeline run's
+     * report should not grow a word that means nothing in it. */
     if (wd_multi)
         snprintf(who, sizeof who, s ? " instance %d" : " main thread", s - 1);
     wd_stamp(ts, sizeof ts);
@@ -350,6 +368,7 @@ static void wd_loop(void)
         nreport[s] = 0;
         stalled_phase[s] = NULL;
     }
+
     while (W.run) {
         wd_sleep_ms(WD_POLL_MS);
         const double now = bench_monotonic_ms();
@@ -444,8 +463,20 @@ int wd_start(double stall_s, double kill_s, const char *logpath)
     if (!W.th) { W.armed = W.run = 0; }
 #else
     WS[0].thread = pthread_self();
-    if (pthread_create(&W.th, NULL, wd_thread, NULL) == 0) W.have_th = 1;
-    else { W.armed = W.run = 0; }
+    {
+        /* Started with every signal blocked, so asynchronous ones stay with
+         * the threads that handle them: BOINC's runtime suspends and quits
+         * from its SIGALRM handler, which must run on the worker thread, and
+         * a process-directed signal goes to any thread not blocking it. The
+         * backtrace request is thread-directed at the stalled slot's own
+         * thread (WS[s].thread), so it is unaffected. */
+        sigset_t all, old;
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, &old);
+        if (pthread_create(&W.th, NULL, wd_thread, NULL) == 0) W.have_th = 1;
+        else { W.armed = W.run = 0; }
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
 #endif
     if (!W.armed) {
         fprintf(stderr, "bench: could not start the watchdog thread;"

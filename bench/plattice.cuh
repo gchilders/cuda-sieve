@@ -5,7 +5,10 @@
  * Ported from CADO-NFS sieve/las-plattice.hpp and
  * sieve/las-reduce-plattice-simplistic.hpp so that the benchmark walks the
  * same positions a real lattice siever does. Marked __host__ __device__ so
- * verify_cpu.c and the GPU kernels run bit-identical code.
+ * verify_cpu.c and the GPU kernels run the same source and get the same bits.
+ * Two primitives are spelled per platform, PL_CLZ32 and PL_MULHI32, with equal
+ * results; the device's are exercised by xftest (make check), not by the CPU
+ * gates.
  *
  * Proposition 1 of [FrKl05]: a basis <(i0,j0),(i1,j1)> of the p-lattice
  * inside the q-lattice with j0,j1 > 0, -I < i0 <= 0 <= i1 < I, i1-i0 >= I.
@@ -25,6 +28,32 @@
 #define PL_FN __host__ __device__ static inline
 #else
 #define PL_FN static inline
+#endif
+
+/* Leading zeros of a nonzero 32-bit word, on the device and on every host
+ * compiler the builds use (MSVC has no __builtin_clz). */
+#if defined(__CUDA_ARCH__)
+#define PL_CLZ32(x) __clz((int)(x))
+#elif defined(__GNUC__) || defined(__clang__)
+#define PL_CLZ32(x) __builtin_clz(x)
+#else
+static inline int pl_clz32_host(uint32_t x)
+{
+    int n = 0;
+    while (!(x & 0x80000000u)) { x <<= 1; n++; }
+    return n;
+}
+#define PL_CLZ32(x) pl_clz32_host(x)
+#endif
+
+/* The high word of a 32x32-bit product. On the device the 64-bit form made
+ * nvcc compare pl_redc's two high words as a 64-bit pair (finding 155): 9
+ * instructions a montmul where 6 do. xftest checks the device's against the
+ * host's. */
+#if defined(__CUDA_ARCH__)
+#define PL_MULHI32(a, b) __umulhi((a), (b))
+#else
+#define PL_MULHI32(a, b) ((uint32_t)(((uint64_t)(a) * (b)) >> 32))
 #endif
 
 /* Walk parameters. The increments must be 64-bit even while a slab-local
@@ -238,7 +267,11 @@ PL_FN uint64_t pl_rows_to_hit(uint32_t off, uint32_t rt, uint32_t q, uint32_t I)
 
 /* Binary extended Euclid. p odd, 0 < a < p. Returns a^-1 mod p, or 0 if
  * a == 0. Divergent by nature; the design doc's recommended replacement is
- * a branch-free 2-adic (Hensel/REDC) inverse, which is variant "TH". */
+ * a branch-free 2-adic (Hensel/REDC) inverse, which is variant "TH".
+ * The halving adds in 64 bits: x + p passes 2^32 when p >= 2^31, and the
+ * 32-bit form lost that carry (q = 3,982,922,849 gave rt 1,330,206,460 for
+ * 662,933,767; finding 117's review). The subtractions need no widening:
+ * x1 + p - x2 wraps back below p. */
 PL_FN uint32_t pl_invmod(uint32_t a, uint32_t p)
 {
     uint32_t u = a, v = p, x1 = 1, x2 = 0;
@@ -246,11 +279,11 @@ PL_FN uint32_t pl_invmod(uint32_t a, uint32_t p)
     while (u != 1 && v != 1) {
         while ((u & 1) == 0) {
             u >>= 1;
-            x1 = (x1 & 1) ? (uint32_t)((x1 + p) >> 1) : (x1 >> 1);
+            x1 = (x1 & 1) ? (uint32_t)(((uint64_t)x1 + p) >> 1) : (x1 >> 1);
         }
         while ((v & 1) == 0) {
             v >>= 1;
-            x2 = (x2 & 1) ? (uint32_t)((x2 + p) >> 1) : (x2 >> 1);
+            x2 = (x2 & 1) ? (uint32_t)(((uint64_t)x2 + p) >> 1) : (x2 >> 1);
         }
         if (u >= v) { u -= v; x1 = (x1 >= x2) ? x1 - x2 : x1 + p - x2; }
         else        { v -= u; x2 = (x2 >= x1) ? x2 - x1 : x2 + p - x1; }
@@ -369,29 +402,6 @@ PL_FN uint32_t pl_gcd32(uint32_t a, uint32_t b)
     return a;
 }
 
-/* Extended Euclid by division: returns a^-1 mod m when gcd(a, m) == 1 (else 0),
- * and gcd(a, m) through *g. Requires a < m. One loop of ~0.84 ln m divisions
- * yields both the gcd and the inverse -- the transform used to run pl_gcd32
- * and then pl_invmod_any's binary extended gcd, ~64 branchy iterations, on
- * every entry of every special-q (glas uses this same form). Any modulus,
- * odd or a power of two; the inverse is unique, so the result is exact.
- * |q_k * t_k| <= m throughout, so int64 cannot overflow. */
-PL_FN uint32_t pl_inv_euclid(uint32_t a, uint32_t m, uint32_t *g)
-{
-    int64_t t = 0, nt = 1;
-    uint32_t r = m, nr = a;
-    while (nr) {
-        const uint32_t qq = r / nr;
-        const int64_t t2 = t - (int64_t)qq * nt;
-        t = nt; nt = t2;
-        const uint32_t r2 = r - qq * nr;
-        r = nr; nr = r2;
-    }
-    *g = r;
-    if (r != 1) return 0;
-    return (uint32_t)(t < 0 ? t + (int64_t)m : t);
-}
-
 /* Returns the modulus m; writes the root and the row divisor g. */
 PL_FN uint32_t pl_transform_gen(uint32_t q, uint32_t r, int is_proj,
                                 int64_t a0, int64_t a1, int64_t b0, int64_t b1,
@@ -403,17 +413,7 @@ PL_FN uint32_t pl_transform_gen(uint32_t q, uint32_t r, int is_proj,
     uint32_t g, m, dg;
     if (D < 0) D += Q;
     if (N < 0) N += Q;
-    {
-        /* The common case, gcd 1: one Euclid gives g and the inverse, and
-         * m = q, dg = D, N < q make the general expression below reduce to
-         * exactly this. Otherwise fall through with g already in hand. */
-        const uint32_t inv = pl_inv_euclid((uint32_t)D, q, &g);
-        if (g == 1u) {
-            *rt_out = (uint32_t)(((uint64_t)(uint32_t)N * inv) % (uint64_t)q);
-            *g_out = 1u;
-            return q;
-        }
-    }
+    g = pl_gcd32((uint32_t)D, q);
     m = q / g;
     if (m == 1) { *rt_out = 0; *g_out = g; return 1; }
     dg = (uint32_t)((uint64_t)D / g);
@@ -434,6 +434,270 @@ PL_FN uint32_t pl_transform_enc(uint32_t q, uint32_t r_enc,
     const int isp = (r_enc >= q);
     return pl_transform_gen(q, isp ? r_enc - q : r_enc, isp,
                             a0, a1, b0, b1, rt_out, g_out);
+}
+
+/* ---- the transform's fast path: Montgomery residues, Fermat inverse ---- *
+ *
+ * Measured at I16 (ncu, NFS@Home lpba-34 job): pl_transform_enc spends 63% of
+ * k_transform's instructions in pl_invmod's binary Euclid and 14% in
+ * pl_gcd32, with 13.8 of 32 lanes active -- both loops run a data-dependent
+ * number of iterations with data-dependent branches inside. For an odd
+ * modulus whose denominator is invertible (every prime entry but the
+ * special-q's own ideal) this computes the same (m, rt, g) = (q, N/D, 1)
+ * without either loop:
+ *
+ *   - REDC(T) = T * 2^-32 (mod q) for T < q * 2^32 replaces the 64-bit `%`.
+ *     The four lattice terms reduce to D * 2^-32 and N * 2^-32, and the
+ *     factors 2^-32 cancel in N/D.
+ *   - the inverse is D^(q-2) by Montgomery exponentiation in fixed 2-bit
+ *     windows, every window's multiply computed and selected, so lanes stay
+ *     converged (finding 155; finding 116's version went a bit at a time).
+ *   - D * D^-1 == 1 is then CHECKED. That check, not primality, is what
+ *     admits the result. It passes ONLY when D is invertible mod q -- always,
+ *     for a prime q; for a prime power p^k only when D^(q-1) == 1, so an
+ *     invertible D can still fall through (q = 9, D = 2) -- and whenever it
+ *     passes, g == gcd(D, q) == 1, m == q and rt = N * D^-1 is the unique
+ *     residue pl_transform_gen also returns. A failed check, D == 0, an even
+ *     modulus or a lattice coefficient of 2^32 or more falls through to
+ *     pl_transform_enc, unchanged. fbtest's gates compare the two exactly. */
+PL_FN uint32_t pl_redc(uint64_t T, uint32_t q, uint32_t qinv)
+{
+    /* T < q * 2^32. The low words of T and m*q agree, so (T - m*q) / 2^32 is
+     * the difference of the high words: no 65-bit intermediate for q >= 2^31. */
+    const uint32_t m = (uint32_t)T * qinv;
+    const uint32_t u = PL_MULHI32(m, q);
+    const uint32_t h = (uint32_t)(T >> 32);
+    return (h >= u) ? h - u : h - u + q;
+}
+
+PL_FN uint32_t pl_montmul(uint32_t a, uint32_t b, uint32_t q, uint32_t qinv)
+{
+    return pl_redc((uint64_t)a * b, q, qinv);
+}
+
+/* x * |c| * 2^-32 (mod q), negated when c < 0. x < q and |c| < 2^32. */
+PL_FN uint32_t pl_redc_term(uint32_t x, int64_t c, uint32_t q, uint32_t qinv)
+{
+    const uint32_t v = pl_redc((uint64_t)x * (uint32_t)(c < 0 ? -c : c), q, qinv);
+    return (c < 0 && v) ? q - v : v;
+}
+
+PL_FN uint32_t pl_subq(uint32_t a, uint32_t b, uint32_t q)
+{
+    return (a >= b) ? a - b : a + (q - b);
+}
+
+/* The exponent window's table entry, w in {1, 2, 3} (w == 0 gives d, which
+ * the caller drops). Two plain selects: written as one nested ?: nvcc made it
+ * a branch, which diverges, since every lane has its own q. One copy, so that
+ * shape cannot come back in one of its two uses. */
+PL_FN uint32_t pl_sel3(uint32_t w, uint32_t d, uint32_t d2, uint32_t d3)
+{
+    uint32_t t = d;
+    t = (w == 2u) ? d2 : t;
+    t = (w == 3u) ? d3 : t;
+    return t;
+}
+
+/* The fast path alone: returns 1 and writes rt when it applies (then
+ * m == q and g == 1), 0 when the caller must use pl_transform_enc. */
+PL_FN int pl_transform_fast_try(uint32_t q, uint32_t r_enc,
+                                int64_t a0, int64_t a1, int64_t b0, int64_t b1,
+                                uint32_t *rt_out)
+{
+    const int isp = (r_enc >= q);
+    const uint32_t r = isp ? r_enc - q : r_enc;
+    const int64_t LIM = (int64_t)1 << 32;
+    if ((q & 1u) && q > 1u && r < q &&
+        a0 > -LIM && a0 < LIM && a1 > -LIM && a1 < LIM &&
+        b0 > -LIM && b0 < LIM && b1 > -LIM && b1 < LIM) {
+        uint32_t qinv = q, d, n, d2, d3, acc, t, e, w;
+        int bit;
+        /* q^-1 mod 2^32 by Newton: q*q == 1 (mod 8) for odd q, and each
+         * step doubles the correct bits, 3 -> 48. */
+        qinv *= 2u - q * qinv; qinv *= 2u - q * qinv;
+        qinv *= 2u - q * qinv; qinv *= 2u - q * qinv;
+        /* D and N times 2^-32, in pl_transform_gen's two encodings */
+        if (isp) {
+            d = pl_subq(pl_redc_term(r, a0, q, qinv), pl_redc_term(1u, a1, q, qinv), q);
+            n = pl_subq(pl_redc_term(1u, b1, q, qinv), pl_redc_term(r, b0, q, qinv), q);
+        } else {
+            d = pl_subq(pl_redc_term(1u, a0, q, qinv), pl_redc_term(r, a1, q, qinv), q);
+            n = pl_subq(pl_redc_term(r, b1, q, qinv), pl_redc_term(1u, b0, q, qinv), q);
+        }
+        if (d) {
+            /* acc = d^(q-2) * 2^(-32(q-3)), each montmul dropping a 2^32:
+             * d^-1 * 2^64 for prime q. Read as Montgomery forms, d stands for
+             * x = d * 2^-32 and acc for x^m, so any chain of montmuls that
+             * reaches m = q-2 gives the same residue (pl_redc returns [0, q)).
+             * Left to right in fixed 2-bit windows over a table {d, d^2, d^3}:
+             * two squares and one multiply per window, against two of each
+             * per pair of bits a bit at a time. For q-2 of nb bits that is
+             * 2 + 3(nb-2)/2 montmuls (nb even) or 2 + 3(nb-1)/2 (odd) against
+             * 2(nb-1): 21-24% fewer at q near 2^30 (44 v 58 at nb = 30, 47 v
+             * 60 at 31). The first window takes the top one or two bits, so
+             * the windows below it align to bit 0; no 2^32 mod q is needed to
+             * start. Window 00 computes its multiply and drops it, so lanes
+             * stay converged (pl_sel3 says how the entry is picked). */
+            e = q - 2u;
+            d2 = pl_montmul(d, d, q, qinv);
+            d3 = pl_montmul(d2, d, q, qinv);
+            bit = (31 - (int)PL_CLZ32(e)) & ~1;      /* bits below the top window */
+            w = e >> bit;                            /* 1, 2 or 3 */
+            acc = pl_sel3(w, d, d2, d3);
+            for (bit -= 2; bit >= 0; bit -= 2) {
+                acc = pl_montmul(acc, acc, q, qinv);
+                acc = pl_montmul(acc, acc, q, qinv);
+                w = (e >> bit) & 3u;
+                t = pl_montmul(acc, pl_sel3(w, d, d2, d3), q, qinv);
+                acc = w ? t : acc;
+            }
+            /* REDC(REDC(d * acc)) == 1  <=>  acc * 2^-64 is d's inverse */
+            if (pl_redc(pl_montmul(d, acc, q, qinv), q, qinv) == 1u) {
+                *rt_out = pl_redc(pl_montmul(n, acc, q, qinv), q, qinv);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Same contract and outputs as pl_transform_enc. */
+PL_FN uint32_t pl_transform_fast(uint32_t q, uint32_t r_enc,
+                                 int64_t a0, int64_t a1, int64_t b0, int64_t b1,
+                                 uint32_t *rt_out, uint32_t *g_out)
+{
+    if (pl_transform_fast_try(q, r_enc, a0, a1, b0, b1, rt_out)) {
+        *g_out = 1u;
+        return q;
+    }
+    return pl_transform_enc(q, r_enc, a0, a1, b0, b1, rt_out, g_out);
+}
+
+/* q^-1 mod 2^32 for odd q > 1 (0 otherwise), precomputed once per band for
+ * pl_transform_batch8. Four Newton steps double 3 -> 48 accurate bits. */
+static inline uint32_t pl_qinv32(uint32_t q)
+{
+    uint32_t qinv;
+    if (!(q & 1u) || q <= 1u) return 0u;
+    qinv = q;
+    qinv *= 2u - q * qinv;
+    qinv *= 2u - q * qinv;
+    qinv *= 2u - q * qinv;
+    qinv *= 2u - q * qinv;
+    return qinv;
+}
+
+/* Host 8-way interleaved Montgomery transform: exact bit-for-bit equivalent of
+ * calling pl_transform_fast on i = 0..n-1. Uses precomputed qinv[i] = pl_qinv32(primes[i])
+ * and interleaves 8 independent exponentiation chains to hide 64-bit multiply
+ * latency on the host CPU. Falls back to pl_transform_fast / pl_transform_enc
+ * on any even modulus, projective root, window-bit boundary, lattice coefficient
+ * >= 2^32, or failed d*d^-1 == 1 check. */
+static inline void pl_transform_batch8(const uint32_t *primes,
+                                       const uint32_t *roots,
+                                       const uint32_t *pre_qinv, uint32_t n,
+                                       int64_t a0, int64_t a1,
+                                       int64_t b0, int64_t b1,
+                                       uint32_t *out_m, uint32_t *out_rt,
+                                       uint32_t *out_g)
+{
+    const int64_t LIM = (int64_t)1 << 32;
+    const int ok_lat = (a0 > -LIM && a0 < LIM && a1 > -LIM && a1 < LIM &&
+                        b0 > -LIM && b0 < LIM && b1 > -LIM && b1 < LIM);
+    uint32_t i = 0;
+    if (!ok_lat || !pre_qinv) {
+        for (i = 0; i < n; i++) {
+            uint32_t rt, g;
+            out_m[i] = pl_transform_fast(primes[i], roots[i], a0, a1, b0, b1, &rt, &g);
+            out_rt[i] = rt;
+            out_g[i] = g;
+        }
+        return;
+    }
+    {
+        const uint32_t ua0 = (uint32_t)(a0 < 0 ? -a0 : a0);
+        const uint32_t ua1 = (uint32_t)(a1 < 0 ? -a1 : a1);
+        const uint32_t ub0 = (uint32_t)(b0 < 0 ? -b0 : b0);
+        const uint32_t ub1 = (uint32_t)(b1 < 0 ? -b1 : b1);
+        const int sa0 = a0 < 0, sa1 = a1 < 0, sb0 = b0 < 0, sb1 = b1 < 0;
+        for (i = 0; i + 8u <= n; i += 8u) {
+            uint32_t q[8], rr[8], qinv[8], e[8];
+            uint32_t d[8], num[8], d2[8], d3[8], acc[8];
+            int same_win = 1, bit0 = -1, k, bit;
+            for (k = 0; k < 8; k++) {
+                int bk;
+                q[k] = primes[i + (uint32_t)k];
+                rr[k] = roots[i + (uint32_t)k];
+                qinv[k] = pre_qinv[i + (uint32_t)k];
+                if (!(q[k] & 1u) || q[k] <= 1u || rr[k] >= q[k]) {
+                    same_win = 0;
+                    break;
+                }
+                e[k] = q[k] - 2u;
+                bk = (31 - (int)PL_CLZ32(e[k])) & ~1;
+                if (k == 0) bit0 = bk;
+                else if (bk != bit0) { same_win = 0; break; }
+            }
+            if (!same_win) {
+                for (k = 0; k < 8; k++) {
+                    uint32_t rt, g;
+                    out_m[i + (uint32_t)k] = pl_transform_fast(
+                        primes[i + (uint32_t)k], roots[i + (uint32_t)k],
+                        a0, a1, b0, b1, &rt, &g);
+                    out_rt[i + (uint32_t)k] = rt;
+                    out_g[i + (uint32_t)k] = g;
+                }
+                continue;
+            }
+            for (k = 0; k < 8; k++) {
+                uint32_t va0 = pl_redc((uint64_t)ua0, q[k], qinv[k]);
+                uint32_t va1 = pl_redc((uint64_t)rr[k] * ua1, q[k], qinv[k]);
+                uint32_t vb1 = pl_redc((uint64_t)rr[k] * ub1, q[k], qinv[k]);
+                uint32_t vb0 = pl_redc((uint64_t)ub0, q[k], qinv[k]);
+                if (sa0 && va0) va0 = q[k] - va0;
+                if (sa1 && va1) va1 = q[k] - va1;
+                if (sb1 && vb1) vb1 = q[k] - vb1;
+                if (sb0 && vb0) vb0 = q[k] - vb0;
+                d[k] = pl_subq(va0, va1, q[k]);
+                num[k] = pl_subq(vb1, vb0, q[k]);
+                d2[k] = pl_montmul(d[k], d[k], q[k], qinv[k]);
+                d3[k] = pl_montmul(d2[k], d[k], q[k], qinv[k]);
+                acc[k] = pl_sel3(e[k] >> bit0, d[k], d2[k], d3[k]);
+            }
+            for (bit = bit0 - 2; bit >= 0; bit -= 2) {
+                for (k = 0; k < 8; k++) acc[k] = pl_montmul(acc[k], acc[k], q[k], qinv[k]);
+                for (k = 0; k < 8; k++) acc[k] = pl_montmul(acc[k], acc[k], q[k], qinv[k]);
+                for (k = 0; k < 8; k++) {
+                    const uint32_t w = (e[k] >> bit) & 3u;
+                    const uint32_t t = pl_montmul(acc[k], pl_sel3(w, d[k], d2[k], d3[k]),
+                                                  q[k], qinv[k]);
+                    acc[k] = w ? t : acc[k];
+                }
+            }
+            for (k = 0; k < 8; k++) {
+                if (d[k] && pl_redc(pl_montmul(d[k], acc[k], q[k], qinv[k]),
+                                    q[k], qinv[k]) == 1u) {
+                    out_m[i + (uint32_t)k] = q[k];
+                    out_rt[i + (uint32_t)k] = pl_redc(pl_montmul(num[k], acc[k], q[k], qinv[k]),
+                                                      q[k], qinv[k]);
+                    out_g[i + (uint32_t)k] = 1u;
+                } else {
+                    uint32_t rt, g;
+                    out_m[i + (uint32_t)k] = pl_transform_enc(q[k], rr[k],
+                                                              a0, a1, b0, b1, &rt, &g);
+                    out_rt[i + (uint32_t)k] = rt;
+                    out_g[i + (uint32_t)k] = g;
+                }
+            }
+        }
+        for (; i < n; i++) {
+            uint32_t rt, g;
+            out_m[i] = pl_transform_fast(primes[i], roots[i], a0, a1, b0, b1, &rt, &g);
+            out_rt[i] = rt;
+            out_g[i] = g;
+        }
+    }
 }
 
 /* Projective factor-base root (GGNFS and CADO both encode it as root >= p):

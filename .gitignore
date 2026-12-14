@@ -55,6 +55,10 @@ bench/stoptest
 bench/stoptest.exe
 bench/slabtest
 bench/slabtest.exe
+bench/tunedtest
+bench/multest
+bench/xftest
+bench/symcheck
 # wintest.bat outputs (cross-platform byte-comparison harness)
 bench/wintest.dat*
 bench/wintest.out
@@ -66,6 +70,7 @@ bench/.git.stamp
 bench/.defs.stamp
 bench/.cflmax.stamp
 bench/.bnlimbs.stamp
+bench/.pipek.stamp
 *.d
 
 # All per-job working state lives under work/: poly, factor base, relations,
@@ -73,6 +78,9 @@ bench/.bnlimbs.stamp
 # file runs to several GB. One rule rather than a pattern per job name, so a
 # new job directory cannot be committed by being named something unexpected.
 /work/
+
+# Local aliquot-tracker sieve helper (experimental, not committed yet).
+/sievelocal.sh
 
 # Root-finder scratch. Named NAME.tmp.PID and renamed on success, so a stray
 # one is the residue of an interrupted makefb-side run, never an input.
@@ -97,3 +105,17 @@ __pycache__/
 *.poly
 *.log
 
+# Frozen C143 comparison input; full relation outputs remain local.
+!oracle/c143.poly
+/c143-timing.*/
+
+
+# Frozen measurement binaries. A finding that quotes ms/q is only reproducible
+# against the binary that produced it, so those get copied aside as
+# bench.<tag>-<date> and kept on disk until the finding is superseded -- but a
+# 53 MB fat binary does not belong in the history.
+bench/bench.*-[0-9]*
+
+# bench/tune.sh's default output directory, made in the working directory.
+# Untracked, it would set the build stamp's -dirty flag on the next make.
+tune.*/

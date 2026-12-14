@@ -20,17 +20,50 @@ I15 -> 1 slab, I16 -> 4, I17 -> 16, I18 -> 64, I19 -> 256, and I20 -> 1024.
 The `2^29` target is a robust performance/memory default, not a universal
 speed optimum: an L40 benchmark preferred `2^30` positions per slab by 4.6%
 in complete time, while the `2^29` default still beat the former `2^31`
-behavior by 1.5% and reduced steady VRAM from 7.76 GB to 3.20 GB. Large-L2
-GPUs need more measurements before any cache-aware automatic policy is added.
+behavior by 1.5% and reduced steady VRAM from 7.76 GB to 3.20 GB. The quantity
+that target really tunes is a bucket-region count rather than an area, so it
+moves with `--region`; a per-card automatic policy is still open work.
+There is no cap on the total pipeline area: `--pipeline` slabs any geometry
+through `logI 20`, and `2^32` has been sieved on a 5070 and an L40.
 `lpb <= 64`,
-`mfb <= 128`, and at most three large primes per side remain checked limits.
+`mfb <= 127`, at most three large primes per side, and an exact norm within
+this build's `BN_LIMBS * 32` bits (384 by default) remain checked limits.
 Cofactor arithmetic width and
 factorisation method are both chosen **per side, automatically**, from that
-side's `mfb` and `lpb`: 3 limbs (96-bit residuals) or 4 (128-bit), and
-Pollard-Brent rho for a two-large-prime side or ECM for a three-large-prime
-one. The separate representation, memory,
+side's `mfb` and `lpb`: 2 limbs (64-bit residuals, the rational side of most
+GNFS jobs), 3 (96-bit) or 4 (up to 127-bit), and Pollard-Brent rho for a
+two-large-prime side or ECM for a three-large-prime one. Rho and ECM are
+Montgomery-domain algorithms whose sequence does not depend on `R = 2^(32L)`,
+so the narrower width changes the cost and nothing else; `--cof-limbs0` and
+`--cof-limbs` force a width upward, which is what makes a same-job comparison
+of two widths possible. The separate representation, memory,
 cofactor-performance, and filtering implications of lifting them are laid out
-in [Current size limits, and what lifting them entails](bench/STATUS.md#current-size-limits-and-what-lifting-them-entails).
+in [Current size limits and j-slabbing](bench/STATUS.md#current-size-limits-and-j-slabbing).
+
+ECM stage 2 (`mz_ecm_stage2_pass`) holds its baby steps on a **shared
+denominator** rather than one per point: `bx[k] = X_k * prod_{j!=k} Z_j`
+against a single `bz = prod_j Z_j`, so `(bx[k] : bz)` is still the same
+projective point `(X_k : Z_k)` was, just rescaled by `prod_{j!=k} Z_j`. Every
+cross product below is therefore the old one scaled by that factor; what this
+does to `gcd(d, n)` is spelled out at the end of this paragraph, and it is
+weaker than "unchanged". The payoff is in the inner loop: with one
+denominator, the
+`X_G * Z` term is common to every selected `k` and hoists out, turning two
+multiplies per pair into one (roughly 540 fewer `mz_mul` per curve at
+`B1=200`/`B2=6000`). This started as an AMD-side discovery (RDNA has no
+integer-divide instruction, so removing arithmetic there matters more), but
+the change is architecture-neutral algebra, not an AMD trick, and it measures
+as a real win on NVIDIA too: **-4.46%** on the algebraic (ECM) queue on an
+RTX 4090 (n=5 interleaved runs, `oracle/c183`, non-overlapping ranges), with
+the rational (rho-only) queue flat as a same-job control. Relations came out
+byte-identical with and without it on every job tested (logI 15 and 16 on
+`oracle/c183`). Note that is a measurement, not a guarantee: the rescale is
+by `prod_{j!=k} Z_j`, which preserves `gcd(d, n)` exactly when that product
+is a unit mod `n`. When it is not -- a baby-step `Z` sharing a factor with
+`n`, the lucky-hit case stage 1 normally catches -- the returned factor can
+differ. It can never be a WRONG factor (any `gcd` with `n` divides `n`, and
+`g == n` is rejected), so the change is safe; it simply is not the identity
+that phrasing would imply.
 
 ## Build and test
 
@@ -64,9 +97,12 @@ target. `make -C bench GPU_ARCH=native` builds only for the card in this machine
 — much faster on an Ampere or Ada host, and the resulting binary will not run
 anywhere else.
 
-`make -C bench CF_LMAX=3` builds a narrower binary carrying only the 3-limb
-cofactor kernels: `mfb` is then capped at 96 rather than 128, the device code
-halves (8.99 MB to 4.02 MB), and `ptxas` has roughly half as much to do. Its
+`make -C bench CF_LMAX=3` builds a narrower binary carrying only the 2- and
+3-limb cofactor kernels: `mfb` is then capped at 96 rather than 127, and
+`ptxas` has less to do. On a single-architecture build (sm_61) the device
+code goes from 8.97 MB to 7.74 MB, **-13.7%** -- it used to halve, and older
+notes still say so, but `CF_LMIN` is 2 now, so dropping the 4-limb kernels
+removes one width of three rather than one of two. Its
 relations are byte-identical to a full build's on any job both can run, so it
 is a shippable variant rather than a debug one.
 
@@ -106,6 +142,10 @@ supported inputs, output handling, parameter precedence, stopping and resuming,
 logging, verification, and msieve handoff.
 
 ## Optional BOINC application build
+
+The NFS@Home release recipe -- Rocky 8, CUDA 12.8, BOINC built from source,
+`GPU_ARCH=full` -- is in
+[`RUNBOOK.md`](RUNBOOK.md#building-the-nfshome-boinc-binary).
 
 BOINC integration is compiled only when `HAVE_BOINC=1`. The normal build has no
 BOINC header or library dependency; its wrappers compile to no-ops and the
@@ -189,9 +229,16 @@ If a host's tasks all report the same card, read the task's stderr first:
   does not consider this a GPU app version. That is a project-side plan class
   or `<coproc>` declaration to fix; no application change can work around it.
 
-This integration does not yet add checkpoint files. BOINC can suspend and
-resume a live process, but a process that exits and is restarted begins the
-current band again.
+This integration reports progress but does not use BOINC's checkpoint API.
+`bench_boinc_fraction_done` (`boinc_support.cpp:276`) calls `boinc_fraction_done`
+on a ~1 s cadence, so the client's progress bar is live; what is never called is
+`boinc_time_to_checkpoint`/`boinc_checkpoint_completed`, so BOINC's *scheduler*
+still treats a restart as starting over. The application's **own** sidecar checkpointing is
+live and independent of that: a task that exits and is restarted recovers from
+the `.part` and its sidecar rather than re-sieving the band, subject to the
+staging-identity gate described under "Relations, candidate files and
+checkpoints" below. On Windows, note that a `TerminateProcess` stop cannot
+write one on the way out — use `--stop-file` for a clean stop there.
 
 ## Repository map
 

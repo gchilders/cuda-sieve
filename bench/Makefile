@@ -401,7 +401,7 @@ CXXFLAGS   = -O3 $(HOST_TUNE) -Wall -Wextra -std=c++17 -MMD -MP \
              $(DEFS) $(CF_LMAX_DEF) $(BOINC_DEFS) $(BOINC_CPPFLAGS)
 
 CU_SRCS  = bench_main.cu bench_kernels.cu
-C_SRCS   = fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c
+C_SRCS   = fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c tuned.c sym.c
 CPP_SRCS = boinc_support.cpp
 
 CU_OBJS  = $(CU_SRCS:.cu=.o)
@@ -515,16 +515,22 @@ fbtest: fbtest.c $(C_OBJS)
 
 # Native algebraic factor-base generator; deliberately CPU-only and free of
 # CADO/GMP dependencies. It shares the job/poly parser and prime enumerator.
-fbgen: fbgen.c poly.o primes.o
-	$(CC) $(CFLAGS) -o $@ fbgen.c poly.o primes.o -lm -pthread
+# sqgen groups a q's roots into symmetry orbits (--sym), so EVERY target
+# that links the generator now links sym.o too.  sym.c needs nothing but
+# bench.h, so this costs a few hundred bytes; omitting it is a link error,
+# which is the right failure -- the silent one was a STALE fbgen_lib.o left
+# behind by an interrupted build, calling an int-returning declaration
+# against the void-returning definition it was compiled from.
+fbgen: fbgen.c poly.o primes.o sym.o
+	$(CC) $(CFLAGS) -o $@ fbgen.c poly.o primes.o sym.o -lm -pthread
 
 # Standalone GPU factor-base generator and benchmark.  It can either price the
 # ordinary-root kernels or write a reusable native roots file with --out.
 # In `all` since 2026-08-27; see the note there for why compiling this
 # translation unit twice turned out to be free.
-fbgen_gpu: fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o $(ARCH_STAMP) $(LINK_STAMP)
+fbgen_gpu: fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o sym.o $(ARCH_STAMP) $(LINK_STAMP)
 	$(NVCC) $(NVCC_ARCH) --cudart $(CUDART_LINK) -o $@ \
-		fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o -lm
+		fbgen_gpu.o fbgen_lib.o fb_load.o fb_cado.o poly.o primes.o platform.o sym.o -lm
 
 fbgen_gpu.o: $(ARCH_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
@@ -542,14 +548,25 @@ fbgen_gpu_lib.o: fbgen_gpu.cu bench.h $(ARCH_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAM
 fbgen_lib.o: fbgen.c bench.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -DFBGEN_LIBRARY -c $< -o $@
 
-sqgentest: sqgentest.c fbgen_lib.o poly.o primes.o
+sqgentest: sqgentest.c fbgen_lib.o poly.o primes.o sym.o
 	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ $^ -ldl -lm
 
 # Planning-time norm-width survey. Same objects the siever uses -- sqgen for
 # (q,rho), qlat_build/norm_setup for the bound -- so it cannot drift from what
 # pipe_side_prepare_q will actually enforce. CPU only, no CUDA.
-normscan: normscan.c fbgen_lib.o poly.o primes.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
-	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ normscan.c fbgen_lib.o poly.o primes.o -ldl -lm
+normscan: normscan.c fbgen_lib.o poly.o primes.o sym.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -Wl,--gc-sections -o $@ normscan.c fbgen_lib.o poly.o primes.o sym.o -ldl -lm
+
+# Symmetry gate. It links sym.o -- the module the pipeline itself calls -- so
+# this is a check on the product's own code, not on a copy of it. CPU only.
+# `map` mode is the one that matters: it re-derives, independently, that the
+# mapped basis really is a basis of the image lattice and that it equals
+# qlat_build's own reduction of that lattice up to (eps,sigma).
+# fbgen_lib.o and primes.o are here for sqgen: the "resume" mode walks the
+# real special-q generator, because --sym's resume contract is a property of
+# the SOURCE's emission order and of nothing else.
+symcheck: symcheck.c poly.o sym.o fbgen_lib.o primes.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -o $@ symcheck.c poly.o sym.o fbgen_lib.o primes.o -ldl -lm
 
 dumpcmp: dumpcmp.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 	$(CC) $(CFLAGS) -o $@ $< -lm
@@ -562,6 +579,23 @@ ckpttest: ckpttest.c ckpt.h bench.h platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(
 
 stoptest: stoptest.c platform.h platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 	$(CC) $(CFLAGS) -o $@ stoptest.c platform.o -ldl -lm
+
+# The watchdog's per-thread heartbeat slots. CPU-only, like stoptest, and the
+# only thing in the tree that runs them: a single-pipeline run uses slot 0 and
+# nothing else, so without this they ship untried until --instances lands.
+wdtest: wdtest.c watchdog.h watchdog.o runlog.o platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -o $@ wdtest.c watchdog.o runlog.o platform.o -ldl -lm -pthread
+
+# The run log under several writers. CPU-only. --instances gives every
+# pipeline thread its own record clock, so concurrent writers to one FILE* are
+# the design, and stdio locks per call rather than per record.
+runlogtest: runlogtest.c runlog.h runlog.o platform.o $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(CC) $(CFLAGS) -o $@ runlogtest.c runlog.o platform.o -ldl -lm -pthread
+
+# Saved tuning's rules (tuned.c): the file format, the allowlist, the key, each
+# family's explicit-flag rule and the declines. CPU-only, like stoptest.
+tunedtest: tunedtest.c tuned.h tuned.o
+	$(CC) $(CFLAGS) -o $@ tunedtest.c tuned.o
 
 # joins the two per-side --emit-cof files into cofactorisation batch input
 mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
@@ -579,15 +613,38 @@ mkcofbatch: mkcofbatch.c $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE
 -include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d) fbgen_gpu.d
 
 clean:
-	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest slabtest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	rm -f bench fbtest fbgen fbgen_gpu sqgentest normscan dumpcmp mkcofbatch ckpttest stoptest wdtest runlogtest tunedtest slabtest multest xftest *.o *.d $(ARCH_STAMP) $(BOINC_STAMP) $(LINK_STAMP) $(GIT_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
 
-.PHONY: all clean check ckptcheck stopcheck cofcheck instcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
+.PHONY: all clean check ckptcheck stopcheck wdcheck runlogcheck tunedcheck tunecheck mulcheck xfcheck cofcheck instcheck chunkcheck chunksimcheck fbgencheck fbgpucheck sqgencheck walkcheck slabcheck skipcheck degradecheck
 
 # `check` depended on fbtest alone, so the whole CUDA path -- kernels, the
 # cofactoriser, the pipeline -- could fail to compile while the gates reported
 # "all gates passed". Depend on `all`.
-check: all ckptcheck stopcheck cofcheck instcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
+check: all ckptcheck stopcheck wdcheck runlogcheck tunedcheck tunecheck symcheck-gate mulcheck xfcheck cofcheck instcheck chunksimcheck fbgencheck sqgencheck walkcheck slabcheck
 	./fbtest --fb1 ../oracle/c183.fb1
+
+# The cofactor products' gate (finding 153): cofac_arith.cuh's PTX mz_mul<3>
+# and mz_mul<4> -- the code k_cofac runs -- against a bit-serial reference, on
+# every size up to the widths' limits, near those limits and on structured
+# words, where random moduli miss the top word's carries. Needs a card, like
+# cofcheck. Rerun work/eomul/mutants.py against it after changing the chains.
+multest: multest.cu cofac_arith.cuh bench.h $(ARCH_STAMP) $(DEFS_STAMP) $(CF_LMAX_STAMP) $(BN_LIMBS_STAMP) $(PIPE_K_STAMP)
+	$(NVCC) $(NVCC_FLAGS) -o $@ multest.cu
+
+mulcheck: multest
+	./multest
+
+# The transform fast path's device half (finding 155): pl_transform_fast_try
+# and its device-only primitives (PL_MULHI32, PL_CLZ32) as compiled for the
+# card, against the host's. A device-only fault there is silent in a run -- the
+# self-check fails, every entry falls through, relations stay identical -- and
+# no CPU gate compiles the device spelling. Needs a card, like mulcheck. Rerun
+# work/twin/xfmutants.py against it after changing those primitives.
+xftest: xftest.cu plattice.cuh $(ARCH_STAMP) $(DEFS_STAMP)
+	$(NVCC) $(NVCC_FLAGS) -o $@ xftest.cu
+
+xfcheck: xftest
+	./xftest
 
 ckptcheck: ckpttest
 	./ckpttest
@@ -597,6 +654,49 @@ ckptcheck: ckpttest
 # whose regression is silent until an operator asks a real run to stop.
 stopcheck: stoptest
 	./stoptest
+
+# One case per process: W, WS and wd_multi are statics with no reset, and a
+# case that inherited wd_multi from the one before would pass for the wrong
+# reason. ~3 s each, no GPU, no job data.
+#
+# THE CONTROL IS `make wdcheck DEFS=-DWD_SLOTS=1`, which collapses every bind
+# onto slot 0 -- the single-counter watchdog the slots replace -- and must
+# FAIL on `mask`, with `solo` still passing to show a one-pipeline run is
+# unchanged.
+wdcheck: wdtest
+	@for c in solo mask idle helper; do ./wdtest $$c || exit 1; done
+	@echo "wdcheck: all four cases passed"
+
+# Four threads hammering runlog_record, then every record checked for being
+# ONE whole line. ~1 s, no GPU.
+#
+# THE CONTROL IS `make runlogcheck DEFS=-DRUNLOG_SPLIT_WRITE`, which restores
+# the prefix/body/newline form this replaced and must FAIL. Without it the
+# gate asserts a property that three separate stdio calls can satisfy by luck
+# on a quiet machine.
+# THE LOG GOES TO A LOCAL TEMP DIRECTORY, NOT THE SOURCE TREE, and that is
+# load-bearing rather than tidiness: with the log on a shared network
+# filesystem the control spliced zero of 16,000 records and PASSED. Each
+# record ends in an fflush, so a slow write holds the stream lock far longer
+# than the gaps between the three calls, and the race has no window left.
+# runlogtest.c carries the measurement.
+runlogcheck: runlogtest
+	@d=`mktemp -d`; ./runlogtest $$d/runlog.log; rc=$$?; \
+	 rm -f $$d/runlog.log; rmdir $$d; exit $$rc
+
+# --sym's basis machinery (sym.c), against an independent re-derivation of
+# each mapped basis plus a control that must refuse every one.  CPU only: no
+# card, and no job data beyond oracle/sym.
+symcheck-gate: symcheck
+	sh ./symcheck.sh
+
+# Saved tuning (tuned.h). A CPU gate: no card.
+tunedcheck: tunedtest
+	./tunedtest
+
+# tune.sh's saving rules against a fake bench (tunecheck.sh). No card.
+tunecheck:
+	sh ./tunecheck.sh
 
 # The lattice-walk gate, which nothing used to run. `--verify` is refused under
 # --pipeline (harness_only), and cofcheck/testsieve/every band run use
@@ -704,6 +804,14 @@ instcheck: bench
 chunkcheck: bench
 	@./chunkcheck.sh ./bench ../oracle/c183.poly $(CHUNKCHECK_NQ) $(CHUNKCHECK_CURVES)
 
+# The startup slab calibration (slabcal.cuh): what must hold on every card --
+# it reports once, the band runs what it reported, its probes print nothing on
+# stdout, --no-slab-calib and --slab-j turn it off, and the plan never changes
+# a relation. Needs a card and ../oracle/c183.fb1. Not in `check`, like
+# chunkcheck: the plan it picks is the card's, and a few minutes of GPU.
+calibcheck: bench
+	@./calibcheck.sh
+
 # The same controller with NO GPU AT ALL. gen_chunksim.py lifts it verbatim out
 # of cofq_flush and compiles it for the host, so it cannot drift from the code
 # it reports on, and it drives every device response on purpose instead of
@@ -711,5 +819,6 @@ chunkcheck: bench
 # it needs no nvcc -- which is the point: chunkcheck above needs an NVIDIA card,
 # and the branches that matter never fire on healthy hardware.
 .PHONY: chunksimcheck
+.PHONY: calibcheck
 chunksimcheck:
 	@./chunksimcheck.sh

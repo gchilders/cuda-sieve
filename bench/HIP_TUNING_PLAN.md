@@ -597,6 +597,19 @@ platform.
 
 ## Item 7 (new): startup slab-size auto-calibration -- DONE
 
+> **Superseded at the 101cbfc sync (2026-12-13).** This fork's
+> `calibrate_slab_rows()` is gone. Main's `slabcal.cuh` (shared, unmodified
+> here) now does the job for both builds: it walks DOWN from the auto plan,
+> best of two timings per rung, keeping a smaller slab only on a 2% margin, with
+> the cofactoriser off and the probes muted. On HIP the auto plan starts from
+> item 6's 8192 regions (2^27 at --region 14), so calibration can choose 2^27
+> or smaller but never 2^28 or 2^29, the range this item probed. That is a
+> narrower search than this item's, chosen because item 6's sweep had 2^29 at
+> +45.6% here; a discrete card with a large L2 that wants a bigger slab cannot
+> get one without `--slab-j`. The fleet's `BOINC: slab plan:` stderr line
+> (pipeline_hip.cuh) is how to find out whether that matters. The history
+> below is kept for its measurements.
+
 Item 6 found that gfx1103's optimum (2^27) is 45.6% faster than the CUDA
 default (2^29), and reasoned that the cause -- a 2 MB L2 much smaller than
 any of the NVIDIA cards the CUDA constant was tuned on -- is a cache-size

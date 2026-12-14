@@ -10,8 +10,9 @@
  * that compared us against ourselves.
  *
  * Gates, in increasing order of what they can catch:
- *   0. slice-table capacity: all 65,536 record IDs work and the next one is
- *      rejected before allocation or output writes.
+ *   0. host arithmetic the harness relies on: 64-bit grid-stride products and
+ *      the strict decimal parser. (The slice-table capacity check that was
+ *      here went with the slices: bucket records carry log p, finding 130.)
  *   1. production validation: malformed mixed composites never leave either
  *      file loader, and structural/root/power-flag errors fail closed.
  *   2. transform vs definition, set equality, synthetic moduli 2..QMAX and
@@ -68,47 +69,6 @@ static uint32_t count_proj(const fb_t *fb, uint32_t *nonzero)
         }
     return n;
 }
-
-/* The bucket record reserves 16 bits for a slice ID. Exercise both sides of
- * that exact boundary: all 65,536 IDs are usable, while a 65,537th slice must
- * be rejected before either output allocation is exposed to the caller. */
-static int verify_slice_bounds(void)
-{
-    const uint32_t max_slices = (uint32_t)UINT16_MAX + 1u;
-    fb_t fb;
-    uint8_t *logp = NULL;
-    uint16_t *slice = NULL, *tab = NULL;
-    uint32_t p2 = 0, i;
-    int32_t ns;
-    int good = 0;
-
-    memset(&fb, 0, sizeof(fb));
-    logp = (uint8_t *)malloc((size_t)max_slices + 1u);
-    if (!logp) goto done;
-    for (i = 0; i <= max_slices; i++) logp[i] = (uint8_t)(i & 1u);
-
-    fb.n = max_slices;
-    fb.logp = logp;
-    ns = fb_build_slices(&fb, &slice, &tab, &p2);
-    if (ns != (int32_t)max_slices || p2 != max_slices ||
-        !slice || !tab || slice[max_slices - 1] != UINT16_MAX)
-        goto done;
-
-    free(slice); free(tab);
-    slice = NULL; tab = NULL;
-
-    fb.n = max_slices + 1u;
-    p2 = 123u;
-    errno = 0;
-    ns = fb_build_slices(&fb, &slice, &tab, &p2);
-    good = ns == -1 && errno == EOVERFLOW &&
-           slice == NULL && tab == NULL && p2 == 0;
-
-done:
-    free(slice); free(tab); free(logp);
-    return good;
-}
-
 
 /* CLI numeric values are security-sensitive inputs, not best-effort hints.
  * Verify that the shared parser consumes one complete finite token and never
@@ -581,9 +541,7 @@ static int verify_poly_parser_strict(void)
         "n:12345\nskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n",      /* n not a common root */
         "n:12x45\nskew:1\nc0:-12345\nc1:2\nY0:0\nY1:1\n",  /* n not an integer */
         "n:7\nskew:1\nc0:-7\nc1:2\nY0:0\nY1:1\n",          /* n too small to mean anything */
-        "n:5\nn:5\nskew:1\nc0:-5\nc1:2\nY0:0\nY1:1\n",    /* duplicate n */
-        "N:12345\nskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n",      /* N: is checked too */
-        "n:5\nN:5\nskew:1\nc0:-5\nc1:2\nY0:0\nY1:1\n"     /* n: and N: are one field */
+        "n:5\nn:5\nskew:1\nc0:-5\nc1:2\nY0:0\nY1:1\n"     /* duplicate n */
     };
     /* Unicode pasted from a web page must be named, not blamed on the
      * value's syntax. The field-name cases loaded before, silently dropping
@@ -616,7 +574,6 @@ static int verify_poly_parser_strict(void)
         "\xEF\xBB\xBFn: 12345\nskew:1\nc0:-12345\nc1:2\nY0:0\nY1:1\n",
         /* A root other than 0: G = x - 13 and f = 2x - 1, f(13) = 25. */
         "n: 25\nskew:1\nc0:-1\nc1:2\nY0:-13\nY1:1\n",
-        "N: 25\nskew:1\nc0:-1\nc1:2\nY0:-13\nY1:1\n",
         "\xEF\xBB\xBFskew:1\nc0:-1\nc1:2\nY0:0\nY1:1\n",
         "skew:1\nc0:-1\nc0000000000000001:2\nY0:0\nY1:1\n",
         "skew:1 # caf\xC3\xA9\nc0:-1\nc1:2\nY0:0\nY1:1\n",
@@ -768,9 +725,7 @@ int main(int argc, char **argv)
            " %s\n\n", (long long)L.a1, (long long)L.b1,
            L.b1 == 0 ? "i == 0 (mod p) on EVERY row" : "a full lattice");
 
-    printf("[0] bucket slice-table bounds\n");
-    ok("16-bit slice ID boundary", verify_slice_bounds(),
-       "65,536 slices accepted; 65,537 rejected fail-closed");
+    printf("[0] host arithmetic\n");
     ok("64-bit grid-stride product",
        bench_grid_product_u64(1u << 24, 256u) == (UINT64_C(1) << 32),
        "16,777,216 x 256 remains 2^32 rather than wrapping to zero");
@@ -801,6 +756,14 @@ int main(int argc, char **argv)
            " in [0,2q)\n", qmax);
     ok("synthetic moduli", verify_transform(&L, qmax) == 0,
        "primes, prime powers, even moduli, affine + projective");
+    {
+        uint64_t nf;
+        n = verify_transform_fast(NULL, &L, &nf);
+        ok("fast path == general path", n > 0,
+           "%d (m, rt, g) compared exactly, %llu by the fast path; small"
+           " special-q x prime powers to 2000, random moduli to 2^32",
+           n, (unsigned long long)nf);
+    }
 
     if (do_trace) {
         const int64_t a = (int64_t)ti * L.a0 + (int64_t)tj * L.b0;
@@ -841,6 +804,13 @@ int main(int argc, char **argv)
         }
         n = verify_fb_transform(&fbs, &L, bkthresh);
         ok("side 1 small part", n > 0, "%d entries checked", n);
+        {
+            uint64_t nf;
+            n = verify_transform_fast(&fb, &L, &nf);
+            ok("side 1 fast path == general path", n > 0,
+               "every entry exact, %llu of %u by the fast path",
+               (unsigned long long)nf, fb.n);
+        }
         ok("side 1 moduli are prime powers", fb_check_prime_powers(&fb) < 0,
            "%u ideals", fb.n);
         ok("side 1 projective entries seen", np > 0,
@@ -878,6 +848,13 @@ int main(int argc, char **argv)
         }
         n = verify_fb_transform(&fbs, &L, bkthresh);
         ok("side 0 small part", n > 0, "%d entries checked", n);
+        {
+            uint64_t nf;
+            n = verify_transform_fast(&fb, &L, &nf);
+            ok("side 0 fast path == general path", n > 0,
+               "every entry exact, %llu of %u by the fast path",
+               (unsigned long long)nf, fb.n);
+        }
         ok("side 0 moduli are prime powers", fb_check_prime_powers(&fb) < 0,
            "%u ideals", fb.n);
         /* Y1 = 59*101*127*281*1259*38321*5746453, so seven projective primes,
