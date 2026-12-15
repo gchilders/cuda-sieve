@@ -191,7 +191,10 @@ set "CFLAGS=/nologo /O2 /W3 /MT -D_CRT_SECURE_NO_WARNINGS %CF_LMAX_DEF% %DEFS%"
 set "CXXFLAGS=/nologo /O2 /W3 /MT /EHsc -D_CRT_SECURE_NO_WARNINGS %CF_LMAX_DEF% %DEFS%"
 
 echo Building host C objects with cl.exe... (GPU_ARCH=%GPU_ARCH% CF_LMAX=%CF_LMAX% build=%GIT_DESC%)
-for %%F in (fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c watchdog.c tuned.c) do (
+rem sym.c (--sym) is needed by BOTH executables: fbgen.c's special-q
+rem generator calls sym_order_roots, so fbgen_lib.obj does not link without
+rem it -- the same reason the Makefile adds sym.o to every generator target.
+for %%F in (fb_load.c verify_cpu.c poly.c primes.c rfb.c fb_cado.c platform.c watchdog.c tuned.c sym.c) do (
     cl %CFLAGS% /std:c11 /c %%F || exit /b 1
 )
 
@@ -223,7 +226,7 @@ echo Linking bench.exe...
 nvcc %NVCC_ARCH% --cudart static -ccbin cl -Xlinker "/OPT:REF" -o bench.exe ^
     bench_main.obj bench_kernels.obj fbgen_gpu_lib.obj fb_load.obj verify_cpu.obj poly.obj ^
     primes.obj rfb.obj fb_cado.obj platform.obj runlog.obj watchdog.obj fbgen_lib.obj ^
-    tuned.obj boinc_support.obj || exit /b 1
+    tuned.obj sym.obj boinc_support.obj || exit /b 1
 
 echo Built %CD%\bench.exe (GPU_ARCH=%GPU_ARCH% CF_LMAX=%CF_LMAX% build=%GIT_DESC%)
 
@@ -234,7 +237,8 @@ nvcc %NVCC_ARCH% --threads 0 -O3 -std=c++17 -lineinfo -ccbin cl %CF_LMAX_DEF% %D
     -Xcompiler "/O2 /W3 /EHsc /MT -D_CRT_SECURE_NO_WARNINGS" ^
     -c fbgen_gpu.cu -o fbgen_gpu.obj || exit /b 1
 nvcc %NVCC_ARCH% --cudart static -ccbin cl -Xlinker "/OPT:REF" -o fbgen_gpu.exe ^
-    fbgen_gpu.obj fbgen_lib.obj fb_load.obj fb_cado.obj poly.obj primes.obj platform.obj || exit /b 1
+    fbgen_gpu.obj fbgen_lib.obj fb_load.obj fb_cado.obj poly.obj primes.obj platform.obj ^
+    sym.obj || exit /b 1
 echo Built %CD%\fbgen_gpu.exe
 exit /b 0
 

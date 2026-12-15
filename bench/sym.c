@@ -37,6 +37,7 @@
  * by the algebraic side's share of the sieve, measured at 59-63%.
  */
 #include "bench.h"
+#include "platform.h"   /* bench_mul_u64_wide, bench_div_u128_u64 */
 #include <stdio.h>
 #include <string.h>
 
@@ -218,6 +219,57 @@ int sym_group_qlist(unsigned have, qsel_t *list, uint32_t n)
 
 /* ---- the group action on a reduced basis ----------------------------- */
 
+/* Exact 128-bit arithmetic without __int128, which MSVC does not have: this
+ * file is compiled by cl.exe in build_windows.bat. platform.h supplies the
+ * unsigned 64x64->128 product and 128/64 division on both compilers (the
+ * __int128 spelling on GCC/Clang, _umul128/_udiv128 on MSVC x64). A value is
+ * held as two's complement in (hi, lo), and hi is unsigned so that no step
+ * relies on signed overflow. */
+typedef struct { uint64_t lo, hi; } sym_s128_t;
+
+/* a*b as a signed 128-bit value. The unsigned product of the two's-complement
+ * bit patterns is right in the low word; the high word is corrected by
+ * subtracting b when a < 0 and a when b < 0 (both mod 2^64). */
+static sym_s128_t sym_smul64(int64_t a, int64_t b)
+{
+    const bench_u128_t p = bench_mul_u64_wide((uint64_t)a, (uint64_t)b);
+    sym_s128_t r;
+    r.lo = p.lo;
+    r.hi = p.hi;
+    if (a < 0) r.hi -= (uint64_t)b;
+    if (b < 0) r.hi -= (uint64_t)a;
+    return r;
+}
+
+static sym_s128_t sym_s128_sub(sym_s128_t x, sym_s128_t y)
+{
+    sym_s128_t r;
+    r.lo = x.lo - y.lo;
+    r.hi = x.hi - y.hi - (x.lo < y.lo);
+    return r;
+}
+
+/* v mod m in [0, m), for m > 0. */
+static uint64_t sym_mod_s64(int64_t v, uint64_t m)
+{
+    if (v >= 0) return (uint64_t)v % m;
+    /* -(v+1) is representable for every int64 v, INT64_MIN included. */
+    {
+        const uint64_t mag = (uint64_t)(-(v + 1)) + 1u;   /* |v| */
+        const uint64_t r = mag % m;
+        return r ? m - r : 0;
+    }
+}
+
+/* a*b mod m for a, b in [0, m). */
+static uint64_t sym_mulmod64(uint64_t a, uint64_t b, uint64_t m)
+{
+    const bench_u128_t p = bench_mul_u64_wide(a, b);
+    uint64_t rem;
+    (void)bench_div_u128_u64(p.hi % m, p.lo, m, &rem);   /* hi < m: no overflow */
+    return rem;
+}
+
 /* SYM_RECIP first, then SYM_EVEN -- the order sym_image_root composes in.
  * The two orders differ by an overall sign, which names the same relations
  * ((a,b) and (-a,-b) are one relation), so either is a correct basis; they
@@ -226,7 +278,7 @@ int sym_group_qlist(unsigned have, qsel_t *list, uint32_t n)
 int sym_map_qlat(const qlat_t *L, unsigned map, uint64_t rho_image, qlat_t *out)
 {
     qlat_t M = *L;
-    __int128 det;
+    sym_s128_t det;
 
     if (map & SYM_RECIP) {                   /* (a,b) -> (b,a) */
         int64_t t;
@@ -245,18 +297,23 @@ int sym_map_qlat(const qlat_t *L, unsigned map, uint64_t rho_image, qlat_t *out)
      * leader's algebraic sieve as this q's, so if the basis is wrong every
      * relation from it is wrong.  The two vectors of the q-lattice of
      * rho_image are exactly those with a = rho_image * b (mod q). */
-    det = (__int128)M.a0 * M.b1 - (__int128)M.a1 * M.b0;
-    if (det != (__int128)L->q && det != -(__int128)L->q) return -1;
+    if (L->q == 0 || L->q > (uint64_t)INT64_MAX) return -1;
+    det = sym_s128_sub(sym_smul64(M.a0, M.b1), sym_smul64(M.a1, M.b0));
     {
-        const int64_t qq = (int64_t)L->q;
-        const int64_t r  = (int64_t)(rho_image % L->q);
-        /* ((a - r*b) mod q) on int64 without overflow: |a|,|b| ~ sqrt(q*skew)
-         * and q < 2^32 here, so a - r*b can exceed int64 only if r*b does.
-         * Reduce b first. */
-        const int64_t b1m = M.a1 % qq, b2m = M.b1 % qq;
-        const int64_t v1 = (M.a0 - (int64_t)(((__int128)r * b1m) % qq)) % qq;
-        const int64_t v2 = (M.b0 - (int64_t)(((__int128)r * b2m) % qq)) % qq;
-        if (v1 || v2) return -1;
+        /* det == q, or det == -q (two's complement: hi all ones, lo = -q). */
+        const int is_q  = det.hi == 0 && det.lo == L->q;
+        const int is_mq = det.hi == ~(uint64_t)0 && det.lo == (uint64_t)0 - L->q;
+        if (!is_q && !is_mq) return -1;
+    }
+    {
+        /* a == rho_image * b (mod q) for both vectors, exactly: every term is
+         * reduced into [0, q) first and the product taken mod q in 128 bits,
+         * so no bound on |a|, |b| or q is assumed. */
+        const uint64_t qq = L->q;
+        const uint64_t r  = rho_image % qq;
+        if (sym_mod_s64(M.a0, qq) != sym_mulmod64(r, sym_mod_s64(M.a1, qq), qq) ||
+            sym_mod_s64(M.b0, qq) != sym_mulmod64(r, sym_mod_s64(M.b1, qq), qq))
+            return -1;
     }
     *out = M;
     return 0;
