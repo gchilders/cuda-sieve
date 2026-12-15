@@ -553,8 +553,8 @@ int sqgen_set_symmetry(sqgen_t *G, unsigned have)
     /* A q has at most deg roots and deg <= BENCH_MAX_DEGREE, so sym[] is
      * always wide enough for sym_order_roots' output; the generator can
      * never hit the split a --qlist run can. */
-    _Static_assert(FBGEN_MAX_DEG + 1 <= SYM_MAX_ROOTS,
-                   "sqgen's root array must fit sym_order_roots' output");
+    BENCH_STATIC_ASSERT(FBGEN_MAX_DEG + 1 <= SYM_MAX_ROOTS,
+                        "sqgen's root array must fit sym_order_roots' output");
     if (!G) return -1;
     if (G->emitted || G->nroot) {
         fprintf(stderr, "sqgen: the symmetry must be set before the first"

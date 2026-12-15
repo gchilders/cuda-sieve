@@ -7,6 +7,36 @@
 #include <math.h>
 #include "slab.h"
 
+/* ---- compile-time assertions ------------------------------------------ */
+
+/* BENCH_STATIC_ASSERT(cond, msg) for the C translation units.  C++ has
+ * static_assert and C11 has _Static_assert, but MSVC's C mode has neither in
+ * the versions this project's Windows build has met: cl parses a bare
+ * _Static_assert as a call to an undeclared function (warning C4013) under
+ * /W3, which is NOT fatal, so the check silently becomes a runtime call to a
+ * symbol that does not exist -- the assertion stops holding and the failure
+ * surfaces only as an unresolved external at link time.  A dropped
+ * compile-time bound is exactly the kind of check this code cannot afford to
+ * lose quietly, so the fallback is a typedef of an array whose length is
+ * negative when the condition is false; every C compiler refuses that, and
+ * the identifier carries the line number so the diagnostic points at it.
+ *
+ * The fallback is deliberately used for ALL of MSVC rather than gated on a
+ * version: a newer cl that does support _Static_assert loses nothing but the
+ * message text, while a version test would have to be revised every time the
+ * Windows toolchain moves. */
+#if defined(__cplusplus)
+#  define BENCH_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
+      !defined(_MSC_VER)
+#  define BENCH_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#  define BENCH_SA_JOIN_(a, b) a##b
+#  define BENCH_SA_JOIN(a, b)  BENCH_SA_JOIN_(a, b)
+#  define BENCH_STATIC_ASSERT(cond, msg) \
+      typedef char BENCH_SA_JOIN(bench_static_assert_, __LINE__)[(cond) ? 1 : -1]
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

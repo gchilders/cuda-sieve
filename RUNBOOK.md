@@ -1973,6 +1973,7 @@ yum install -y libstdc++-static
 
 git clone https://github.com/BOINC/boinc.git
 cd boinc
+git checkout 7f8c67fce4a1082b1e056dbc9e6dc146555ce87d   # pinned: see below
 ./_autosetup
 
 ./configure --disable-server --disable-client --disable-manager
@@ -1989,6 +1990,13 @@ make -C bench bench HAVE_BOINC=1 GPU_ARCH=full \
 cp bench/bench ../cudasieve
 ```
 
+- **BOINC is pinned to `7f8c67f` (2026-10-17).** BOINC master no longer builds
+  in this image: by `01c613b` (2026-12-13) its `configure` requires the `fmt`
+  library ("fmt development files not found"), which the image lacks. Adding
+  it would also add a shared `libfmt` to `ldd`, against the check below.
+  `7f8c67f` built both the 2026-10-17 and 2026-12-14 Linux releases. A newer
+  BOINC needs `fmt` provided without a shared library (untried), and the
+  release re-validated.
 - **`which` is required.** BOINC's `_autosetup` calls it, and the CUDA image
   does not ship it, so without it `_autosetup` exits 127. `configure` and
   `make` then fail, and the cuda-sieve build has no `libboinc` to link.

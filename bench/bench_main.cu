@@ -4095,9 +4095,13 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
          * a composite q could become a relation factor, and rho>=2^63 was
          * narrowed before it was canonicalised. */
         if (!cfg.qlist && !qrange_set) {
-            ql = (qsel_t *)malloc(sizeof(*ql));
+            /* calloc, not malloc: only q and rho are set below, and the
+             * zeroed sym_map/sym_leader_rho are what mark this selection as
+             * sieved in full.  (This was `*ql = (qsel_t){}`, a C99 compound
+             * literal, which GCC and clang accept in C++ as an extension but
+             * MSVC rejects -- and nvcc compiles a .cu as C++.) */
+            ql = (qsel_t *)calloc(1, sizeof(*ql));
             if (!ql) return 1;
-            *ql = (qsel_t){};
             ql[0].q = q;
             ql[0].rho = rho;
             if (validate_qsel_or_report(ql, &POLY, cfg.sq_side,
