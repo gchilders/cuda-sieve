@@ -2233,7 +2233,24 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
                                     BENCH_BLOCKS_MAX,
                                     &cfg.slab_fill_blocks)) return 1;
         }
-        else if (!strcmp(argv[i], "--td-ahead")) { cfg.td_ahead = 1; }
+        else parsed = 0;
+
+        /* CHAIN BREAK 1 of 2.  MSVC counts an else-if chain toward its C1061
+         * block-nesting limit, and it counts more than one block per link: a
+         * single chain of 89 links was refused outright -- "blocks nested too
+         * deeply", a FATAL error, not a warning -- at about link 80, while
+         * GCC, clang and nvcc on Linux took the whole chain without comment.
+         * The parser is therefore three independent chains of roughly 45
+         * links, each ending in `else parsed = 0` so that the arm which
+         * matched leaves the iteration at the `continue` below.
+         *
+         * WHEN A CHAIN PASSES ABOUT 60 LINKS, BREAK IT AGAIN rather than
+         * letting it grow: the Windows build is the only thing that enforces
+         * this, and it is the build least often run. */
+        if (parsed) continue;
+        parsed = 1;
+
+        if (!strcmp(argv[i], "--td-ahead")) { cfg.td_ahead = 1; }
         else if (!strcmp(argv[i], "--no-td-ahead")) { cfg.td_ahead = 0; }
         else if (!strcmp(argv[i], "--fill-gate-shift") && i + 1 < argc) {
             if (parse_int_range_arg("--fill-gate-shift", argv[++i], 0, 5,
@@ -2372,9 +2389,8 @@ static int bench_main_impl(int argc, char **argv, enum bench_outcome *outcome)
         else if (!strcmp(argv[i], "--pipeline")) cfg.pipeline = 1;
         else parsed = 0;
 
-        /* MSVC counts a long else-if chain toward its C1061 block-nesting
-         * limit.  Keep the option parser in two independent chains so the
-         * native Windows build has ample nesting headroom. */
+        /* CHAIN BREAK 2 of 2; the first break above says why, and what to do
+         * when this chain grows. */
         if (parsed) continue;
 
         if (!strcmp(argv[i], "--no-td-verify")) cfg.td_verify = 0;
