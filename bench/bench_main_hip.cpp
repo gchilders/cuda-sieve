@@ -1436,13 +1436,20 @@ static void bench_log_amd_driver_version(void)
     static const char *const class_key =
         "SYSTEM\\CurrentControlSet\\Control\\Class\\"
         "{4d36e968-e325-11ce-bfc1-08002be10318}";
+    /* "BOINC:" only where a client can be involved; this also runs in a
+     * plain build whenever HIP finds no device. */
+#ifdef HAVE_BOINC
+#define DRV_LOG "BOINC: "
+#else
+#define DRV_LOG "bench: "
+#endif
     HKEY hClass;
     DWORD i;
     int logged = 0;
 
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, class_key, 0, KEY_READ, &hClass)
         != ERROR_SUCCESS) {
-        fprintf(stderr, "BOINC: could not open the display-adapter registry"
+        fprintf(stderr, DRV_LOG "could not open the display-adapter registry"
                 " key to report a driver version\n");
         return;
     }
@@ -1462,7 +1469,7 @@ static void bench_log_amd_driver_version(void)
             bench_reg_str(hSub, "DriverVersion", ver, sizeof ver);
             bench_reg_str(hSub, "DriverDate", date, sizeof date);
             fprintf(stderr,
-                    "BOINC: installed AMD display driver: \"%s\", version"
+                    DRV_LOG "installed AMD display driver: \"%s\", version"
                     " %s, dated %s\n", desc, ver[0] ? ver : "(unknown)",
                     date[0] ? date : "(unknown)");
             logged = 1;
@@ -1471,8 +1478,9 @@ static void bench_log_amd_driver_version(void)
     }
     RegCloseKey(hClass);
     if (!logged)
-        fprintf(stderr, "BOINC: no AMD/Radeon display adapter found in the"
+        fprintf(stderr, DRV_LOG "no AMD/Radeon display adapter found in the"
                 " registry to report a driver version for\n");
+#undef DRV_LOG
 #endif
 }
 

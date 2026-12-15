@@ -56,7 +56,7 @@ static int cuda_check_impl(hipError_t err, const char *expr,
                            const char *file, int line)
 {
     if (err == hipSuccess) return 0;
-    fprintf(stderr, "CUDA %s: %s at %s:%d\n",
+    fprintf(stderr, "HIP %s: %s at %s:%d\n",
             expr, hipGetErrorString(err), file, line);
     return -1;
 }

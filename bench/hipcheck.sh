@@ -17,12 +17,13 @@
 #    with every --pipeline run forced to --fill-s0-dyn by a wrapper `bench`
 #    in a scratch directory beside bench/ (so fillcheck's ../oracle paths
 #    still resolve). fillcheck's own byte-identity checks then apply to it.
-# 2. --instances auto's short-band rule, asked for by name on a one-q band:
-#    it must say it ran one. Written when the HIP default was --instances 1,
-#    which made instcheck's "default on a short band" case pass without auto
-#    running; the default is auto again (per-thread default stream,
-#    2026-12-14), so this now repeats that case by name and stays as a guard
-#    against the default changing back.
+# 2. The --instances default, and auto's short-band rule. The default is auto
+#    only in a per-thread-default-stream build (bench_main_hip.cpp keys it on
+#    clang's HIP_API_PER_THREAD_DEFAULT_STREAM); a legacy-stream build, or a
+#    ROCm that stopped defining that macro, defaults to 1, and instcheck's
+#    "default on a short band" case passes either way. So this section first
+#    requires --help to show [auto] as the default, then asks for auto by name
+#    on a one-q band, which must say it ran one.
 # 3. --sym in THIS binary. sym.c uses __int128, so the HIP build compiles it
 #    with ROCm's clang-cl, not the compiler symcheck.sh's own build used.
 #    --sym is on by default for symmetric polynomials, and its relations are
@@ -94,8 +95,15 @@ else
 fi
 fi
 
-# ---- 2. --instances auto on a one-q band ----------------------------------
+# ---- 2. the --instances default, and auto on a one-q band -----------------
 if want 2; then
+"$REAL" --help > "$TMP/help.out" 2>&1
+if grep -q "keeps its N (NAME.instances) *\[auto\]" "$TMP/help.out"; then
+    pass "--instances defaults to auto" "per-thread default stream build"
+else
+    bad "--instances defaults to auto" "--help shows another default (legacy-stream build?)"
+    grep -A1 "keeps its N (NAME.instances)" "$TMP/help.out" | head -2
+fi
 "$REAL" --pipeline --cadofb ../oracle/c183.fb1 --poly ../oracle/c183.poly \
     --qrange 120000053:120000053 --cofactor --instances auto \
     --relations "$TMP/auto.rel" > "$TMP/auto.out" 2>&1

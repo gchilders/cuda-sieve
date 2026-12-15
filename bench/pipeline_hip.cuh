@@ -1460,7 +1460,13 @@ static int pipe_side_sieve_issue(const fb_t *fb, const bench_cfg_t *cfg,
      * only, which the serial-vs-concurrent identity gate is the one test that
      * could catch and the serial gates could not. Wait on the transform's own
      * end event instead, so the dependency is stated rather than inherited.
-     * Costs nothing on stream 0, or on the stream the transform ran on. */
+     * Costs nothing on stream 0, or on the stream the transform ran on.
+     *
+     * HIP fork: not hypothetical here. This build IS compiled with a
+     * per-thread default stream (HIP_STREAM in build_windows_hip*.bat), so
+     * "stream 0" above is the band thread's own stream and no blocking stream
+     * synchronises with it. This wait is the only ordering between the
+     * transform and the concurrent arm's fill; do not remove it. */
     if (st) SLAB_CK(hipStreamWaitEvent(st, S->ev[4], 0));
     SLAB_CK(hipEventRecord(part ? part->t0 : S->ev[1], st));
     SLAB_CK(hipMemsetAsync(bk->cursor, 0, (size_t)nregion * 4, st));
@@ -3339,7 +3345,7 @@ static int pipe_mem_info_optional(const char *where,
 {
     const hipError_t err = hipMemGetInfo(free_bytes, total_bytes);
     if (err == hipSuccess) return 0;
-    fprintf(stderr, "warning: CUDA memory diagnostic '%s' unavailable: %s\n",
+    fprintf(stderr, "warning: HIP memory diagnostic '%s' unavailable: %s\n",
             where, hipGetErrorString(err));
     return -1;
 }
@@ -8800,7 +8806,7 @@ static int run_pipeline_instances(const fb_t *fb1, const fb_t *fbs1,
      * the client assigned, and on top of whatever task owns device 0. */
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) {
-        fprintf(stderr, "--instances: cannot read the current CUDA device\n");
+        fprintf(stderr, "--instances: cannot read the current HIP device\n");
         return PIPE_RC_FAIL;
     }
     /* One stop hook for all of them, owned here: an instance that finishes
@@ -8824,7 +8830,7 @@ static int run_pipeline_instances(const fb_t *fb1, const fb_t *fbs1,
             snprintf(tag, sizeof tag, "inst%d", k);
             runlog_thread_tag(tag);
             if (hipSetDevice(dev) != hipSuccess) {
-                fprintf(stderr, "  instance %d: cannot select CUDA device %d\n",
+                fprintf(stderr, "  instance %d: cannot select HIP device %d\n",
                         k, dev);
                 rc[k] = PIPE_RC_FAIL;
             } else {

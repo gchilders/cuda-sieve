@@ -48,6 +48,10 @@ distribution to BOINC volunteers on Windows and Linux.
   | 2026-12-13 | `cofac_arith.cuh` (shared, new in main) | line 15's device-code guard gains `\|\| defined(__HIPCC__)`; the PTX block's `__CUDACC__` (line ~297) left alone on purpose | CUDA preprocessor output unchanged (hipcc never defines `__CUDACC__`) |
   | 2026-12-13 | `bench.h`, `slab.h` (shared) | `\|\| defined(__HIPCC__)` on `bench_grid_product_u64`, the grid helpers and `norm_interp_shape_ok`; `SLAB_PERF_REGIONS` 8192 under `BENCH_HIP_BUILD` (CUDA branch keeps main's 32768 and comment) | CUDA preprocessor output unchanged |
   | pre-2026-12 (recorded 2026-12-13) | `boinc_support.cpp`, `bench.h` (shared) | `bench_boinc_log_gpu_assignment()` and its prototype: compiled into the CUDA build, never called there. The vendor check reads `BENCH_GPU_VENDOR` ("ATI" under `BENCH_HIP_BUILD`, else "NVIDIA"). Until 2026-12-13 its refusal message also changed the CUDA wording, to "a NVIDIA application ... not a NVIDIA one"; now restored to main's exact text via `BENCH_GPU_APP`/`BENCH_GPU_AN` | found by the 101cbfc sync's review; CUDA message text checked against `git show origin/main:bench/boinc_support.cpp`; no NVIDIA compile here |
+  | 2026-08-31, `ea36810` (recorded 2026-12-14) | `bigint.cuh`, `plattice.cuh`, `prp.cuh` (shared) | `\|\| defined(__HIPCC__)` on `BN_FN`/`PL_FN`/`PRP_FN`; bigint.cuh's `BN_MULHI64` checks `__HIP_DEVICE_COMPILE__` before `_MSC_VER` (see "Header port") | CUDA preprocessor output unchanged (nvcc defines neither macro); HIP side by probe_headers.hip and every gate since |
+  | 2026-08-31, `ea36810` (recorded 2026-12-14) | `platform.h` (shared) | `_udiv128` path gains `&& !defined(__clang__)` (hipcc's clang lacks the intrinsic); the portable fallback now aborts on `hi >= d` instead of returning a wrong quotient; `_WIN32`-only `bench_open_memstream`/`bench_close_memstream` shim | cl.exe never defines `__clang__`, so build_windows.bat still takes `_udiv128`; the abort is reachable only in the fallback; the shim is called only from fbgen.c's CLI worker. No NVIDIA compile here |
+  | 2026-08-31, `ea36810` (recorded 2026-12-14) | `fbgen.c` (shared) | `#include "platform.h"`; `worker_main` uses the memstream shim under `_WIN32` | `worker_main` is inside `#ifndef FBGEN_LIBRARY`, and both CUDA builds compile fbgen.c with `-DFBGEN_LIBRARY`, so neither compiles the change; the Linux CLI keeps `open_memstream` |
+  | 2026-09-01, `fed81eb` (recorded 2026-12-14) | `cofcheck.sh` (shared test script) | detects the build from `--help` ("select HIP device" / "select CUDA device", refusing if neither) and SKIPs `large B1 with derived B2` on HIP only | the CUDA arm runs that case as before; the new refusal fires only if `--help` prints neither line |
 
   The soft-failure entry was carried for a day as "UNTESTED ON NVIDIA -- not
   even compiled, only diffed line-for-line against the HIP version". That is no
@@ -1024,8 +1028,10 @@ way.
 
 ## Drift ledger: what the HIP fork has that the CUDA build does not
 
-The CUDA build is deliberately frozen (ground rule at the top of this file),
-so every HIP-side fix and speedup since the port is a divergence. This is the
+The CUDA build was frozen when this ledger began; it no longer is (ground
+rule at the top of this file: changes are allowed, each recorded in its
+table). A HIP-side fix or speedup that was never carried over is still a
+divergence. This is the
 list, kept here because otherwise it lives only in commit messages. It is what
 someone with NVIDIA hardware would need in order to port them back.
 
@@ -1604,8 +1610,10 @@ modifying those scripts:
 - instcheck's "default on a short band" case is vacuous on HIP (the default
   is 1, so auto never runs). hipcheck asks for `--instances auto` on a one-q
   band and requires "auto: 1 ... too short for two". (Not vacuous since
-  2026-12-14, when the default became auto again; hipcheck keeps the check
-  by name as a guard against the default changing back.)
+  2026-12-14, when the default became auto again. instcheck's case passes
+  whatever the default is, so since then hipcheck also requires `--help` to
+  show `[auto]` for `--instances`: that is what catches a legacy-stream
+  build, or a ROCm that stops defining HIP_API_PER_THREAD_DEFAULT_STREAM.)
 - sym.c is compiled with ROCm's clang-cl in the HIP build (`__int128`), not
   the compiler symcheck.sh's own build uses, and nothing ran `--sym` in
   bench_hip.exe. hipcheck runs sym4e and sym4r with and without `--sym` and

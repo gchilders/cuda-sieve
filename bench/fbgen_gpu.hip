@@ -161,7 +161,7 @@ extern "C" int fbgen_write_prime_entries(FILE *out,
 #define CUDA_OR_DIE(x) do {                                                     \
     hipError_t _e = (x);                                                       \
     if (_e != hipSuccess) {                                                    \
-        fprintf(stderr, "fbgen_gpu: CUDA %s failed at %s:%d: %s\n",           \
+        fprintf(stderr, "fbgen_gpu: HIP %s failed at %s:%d: %s\n",            \
                 #x, __FILE__, __LINE__, hipGetErrorString(_e));                \
         goto fail;                                                              \
     }                                                                           \
@@ -1692,11 +1692,11 @@ static int gpu_fb_generate_complete(const poly_t *P, uint32_t lim, int maxbits,
             return -1;
         }
     } else if (hipGetDevice(&dev) != hipSuccess) {
-        fprintf(stderr, "%s: cannot query current CUDA device\n", who);
+        fprintf(stderr, "%s: cannot query current HIP device\n", who);
         return -1;
     }
     if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
-        fprintf(stderr, "%s: cannot query CUDA device %d\n", who, dev);
+        fprintf(stderr, "%s: cannot query HIP device %d\n", who, dev);
         return -1;
     }
     CUDA_OR_DIE(hipMemcpyToSymbol(HIP_SYM_ADDR(c_alg), h_alg, sizeof(h_alg)));
@@ -2444,7 +2444,7 @@ int main(int argc, char **argv)
 
     CUDA_OR_DIE(hipSetDevice(dev));
     CUDA_OR_DIE(hipGetDeviceProperties(&prop, dev));
-    if (timer_init(&T)) { fprintf(stderr, "fbgen_gpu: cannot create CUDA events\n"); goto fail; }
+    if (timer_init(&T)) { fprintf(stderr, "fbgen_gpu: cannot create HIP events\n"); goto fail; }
     CUDA_OR_DIE(hipMemcpyToSymbol(HIP_SYM_ADDR(c_alg), h_alg, sizeof(h_alg)));
     CUDA_OR_DIE(hipMemcpyToSymbol(HIP_SYM_ADDR(c_alg_deg), &P.deg, sizeof(P.deg)));
     CUDA_OR_DIE(hipMemcpyToSymbol(HIP_SYM_ADDR(c_y0), &h_y0, sizeof(h_y0)));
@@ -2737,7 +2737,7 @@ int main(int argc, char **argv)
     printf("primes through max bound             %12llu\n", (unsigned long long)prime_total);
     printf("rational prime ideals                %12llu\n", (unsigned long long)rat_ideal_total);
     printf("algebraic prime ideals               %12llu\n", (unsigned long long)alg_ideal_total);
-    printf("\n--- GPU stage time (summed CUDA events) ---\n");
+    printf("\n--- GPU stage time (summed HIP events) ---\n");
     printf("candidate generation                 %10.3f ms\n", ms_make);
     printf("segmented composite marking          %10.3f ms\n", ms_mark);
     printf("prime compaction                      %10.3f ms\n", ms_select);

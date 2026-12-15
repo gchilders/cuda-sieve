@@ -300,9 +300,12 @@ exit /b 0
 :do_clean
 rem Deliberately does NOT touch the shared host C objects (fb_load.obj,
 rem platform.obj, etc.) or bench.exe -- those belong to build_windows.bat's
-rem CUDA build too (identical source, identical cl.exe flags, so they're
-rem safely shared/reused either way) and this script must not clobber that
-rem build's own clean state.
+rem CUDA build too, and this script must not clobber that build's own clean
+rem state. The names are shared but the flags are NOT: this script adds
+rem -DBENCH_HIP_BUILD (slab.h, through bench.h) and build_windows_hip_boinc.bat
+rem adds -DHAVE_BOINC. Each build script recompiles every host object before
+rem it links, so that is safe; relinking by hand from objects another script
+rem left behind is not.
 del /q *_hip.obj *_hip_lib.obj bench_hip.exe 2>nul
 echo Cleaned Windows HIP build products in %CD%
 exit /b 0
